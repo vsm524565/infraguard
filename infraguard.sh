@@ -9,9 +9,14 @@ set -o nounset
 set -o pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+RUN_TIMESTAMP=$(date '+%Y-%m-%d %H:%M:%S')
 
 # Configuration
 source "$SCRIPT_DIR/config/infraguard.conf"
+
+# Core
+source "$SCRIPT_DIR/core/results.sh"
+source "$SCRIPT_DIR/formatters/terminal.sh"
 
 # Configuration validation
 source "$SCRIPT_DIR/modules/config.sh"
