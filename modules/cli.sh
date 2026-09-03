@@ -56,12 +56,13 @@ run_service_checks() {
 
 
 run_network_checks() {
-
     print_section "NETWORK"
     check_network
+    format_result
 
     print_section "CONNECTIVITY"
     check_connectivity
+    format_result
 
     print_section "PORTS"
     check_listening_ports
