@@ -1,0 +1,15 @@
+# Temporary files
+*.tmp
+*.swp
+*.swo
+
+# Logs
+*.log
+logs/
+
+# OS/editor files
+.DS_Store
+Thumbs.db
+
+# Backup files
+*~
