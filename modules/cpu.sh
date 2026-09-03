@@ -23,3 +23,5 @@ check_cpu() {
         "usage_percent" \
         "$CPU_USAGE"
 }
+
+

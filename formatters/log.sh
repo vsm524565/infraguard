@@ -3,14 +3,24 @@
 # InfraGuard
 # Log Formatter
 
-log_cpu_result() {
+log_result() {
+
+    local component="${RESULT_METADATA["component"]}"
+    local timestamp="${RESULT_METADATA["timestamp"]}"
+    local status="${RESULT_METADATA["status"]}"
+    local log_file="$SCRIPT_DIR/logs/${component}.log"
 
     mkdir -p "$SCRIPT_DIR/logs"
 
     {
-        echo "[$RUN_TIMESTAMP]"
-        echo "CPU Usage  : ${RESULT_METRICS["usage_percent"]}%"
-        echo "CPU Status : ${RESULT_METADATA["status"]}"
+        echo "[$timestamp]"
+        echo "Component : $component"
+        echo "Status    : $status"
+
+        for metric in "${!RESULT_METRICS[@]}"; do
+            echo "$metric : ${RESULT_METRICS[$metric]}"
+        done
+
         echo
-    } >> "$SCRIPT_DIR/logs/cpu.log"
+    } >> "$log_file"
 }

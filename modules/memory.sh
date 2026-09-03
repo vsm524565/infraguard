@@ -17,8 +17,12 @@ check_memory() {
         MEM_STATUS="CRITICAL"
     fi
 
-    echo "Memory Total : ${MEM_TOTAL} MB"
-    echo "Memory Used  : ${MEM_USED} MB"
-    echo "Memory Usage : ${MEM_USAGE}%"
-    echo "Memory Status: ${MEM_STATUS}"
+    create_result \
+        "memory" \
+        "$RUN_TIMESTAMP" \
+        "$MEM_STATUS"
+
+    set_result_metric "total_mb" "$MEM_TOTAL"
+    set_result_metric "used_mb" "$MEM_USED"
+    set_result_metric "usage_percent" "$MEM_USAGE"
 }

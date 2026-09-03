@@ -3,8 +3,16 @@
 # InfraGuard
 # Terminal Formatter
 
-format_cpu_result() {
+format_result() {
 
-    echo "CPU Usage  : ${RESULT_METRICS["usage_percent"]}%"
-    echo "CPU Status : ${RESULT_METADATA["status"]}"
+    local component="${RESULT_METADATA["component"]}"
+    local status="${RESULT_METADATA["status"]}"
+
+    echo "Component : $component"
+
+    for metric in "${!RESULT_METRICS[@]}"; do
+        echo "$metric : ${RESULT_METRICS[$metric]}"
+    done
+
+    echo "Status    : $status"
 }

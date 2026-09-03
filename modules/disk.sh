@@ -15,9 +15,15 @@ check_disk() {
         DISK_STATUS="CRITICAL"
     fi
 
-    echo "Disk Total     : ${DISK_TOTAL}"
-    echo "Disk Used      : ${DISK_USED}"
-    echo "Disk Available : ${DISK_AVAILABLE}"
-    echo "Disk Usage     : ${DISK_USAGE}%"
-    echo "Disk Status    : ${DISK_STATUS}"
+    create_result \
+        "disk" \
+        "$RUN_TIMESTAMP" \
+        "$DISK_STATUS"
+
+    set_result_metric "total" "$DISK_TOTAL"
+    set_result_metric "used" "$DISK_USED"
+    set_result_metric "available" "$DISK_AVAILABLE"
+    set_result_metric "usage_percent" "$DISK_USAGE"
+    
+    
 }

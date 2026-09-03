@@ -34,11 +34,18 @@ check_processes() {
     else
         PROCESS_STATUS="OK"
     fi
-    echo "CPU Cores         : ${CPU_CORES}"
-    echo "Load Average      : ${LOAD_1}, ${LOAD_5}, ${LOAD_15}"
-    echo "Load per CPU      : ${LOAD_PER_CPU}"
-    echo "Total Processes   : ${TOTAL_PROCESSES}"
-    echo "Running Processes : ${RUNNING_PROCESSES}"
-    echo "Zombie Processes  : ${ZOMBIE_PROCESSES}"
-    echo "Process Status    : ${PROCESS_STATUS}"
+
+    create_result \
+        "processes" \
+        "$RUN_TIMESTAMP" \
+        "$PROCESS_STATUS"
+
+    set_result_metric "cpu_cores" "$CPU_CORES"
+    set_result_metric "load_1" "$LOAD_1"
+    set_result_metric "load_5" "$LOAD_5"
+    set_result_metric "load_15" "$LOAD_15"
+    set_result_metric "load_per_cpu" "$LOAD_PER_CPU"
+    set_result_metric "total_processes" "$TOTAL_PROCESSES"
+    set_result_metric "running_processes" "$RUNNING_PROCESSES"
+    set_result_metric "zombie_processes" "$ZOMBIE_PROCESSES"
 }

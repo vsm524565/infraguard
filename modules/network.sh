@@ -18,10 +18,15 @@ check_network() {
         NETWORK_STATUS="WARNING"
     fi
 
-    echo "Total Interfaces  : ${TOTAL_INTERFACES}"
-    echo "Active Interfaces : ${ACTIVE_INTERFACES}"
-    echo "Default Interface : ${DEFAULT_INTERFACE:-NONE}"
-    echo "IP Address        : ${DEFAULT_IP:-NONE}"
-    echo "Default Gateway   : ${DEFAULT_GATEWAY:-NONE}"
-    echo "Network Status    : ${NETWORK_STATUS}"
+    create_result \
+        "network" \
+        "$RUN_TIMESTAMP" \
+        "$NETWORK_STATUS"
+
+    set_result_metric "total_interfaces" "$TOTAL_INTERFACES"
+    set_result_metric "active_interfaces" "$ACTIVE_INTERFACES"
+    set_result_metric "default_interface" "$DEFAULT_INTERFACE"
+    set_result_metric "ip_address" "$DEFAULT_IP"
+    set_result_metric "default_gateway" "$DEFAULT_GATEWAY"
+    set_result_metric "network_status" "$NETWORK_STATUS"
 }
