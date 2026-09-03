@@ -17,6 +17,7 @@ source "$SCRIPT_DIR/config/infraguard.conf"
 # Core
 source "$SCRIPT_DIR/core/results.sh"
 source "$SCRIPT_DIR/formatters/terminal.sh"
+source "$SCRIPT_DIR/formatters/log.sh"
 
 # Configuration validation
 source "$SCRIPT_DIR/modules/config.sh"

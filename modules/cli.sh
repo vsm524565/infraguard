@@ -108,6 +108,7 @@ run_check() {
             print_section "CPU"
             check_cpu
             format_cpu_result
+            log_cpu_result
             calculate_status "$CPU_STATUS"
             set_exit_code
             ;;
