@@ -42,3 +42,9 @@ get_agent_hostname() {
 get_agent_version() {
     echo "$AGENT_VERSION"
 }
+initialize_agent_identity() {
+
+    AGENT_RUNTIME_ID="$(get_agent_id)"
+    AGENT_RUNTIME_HOSTNAME="$(get_agent_hostname)"
+    AGENT_RUNTIME_VERSION="$(get_agent_version)"
+}
