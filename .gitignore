@@ -13,3 +13,6 @@ Thumbs.db
 
 # Backup files
 *~
+
+# Agent runtime state
+state/

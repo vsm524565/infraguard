@@ -19,6 +19,9 @@ source "$SCRIPT_DIR/core/results.sh"
 source "$SCRIPT_DIR/formatters/terminal.sh"
 source "$SCRIPT_DIR/formatters/log.sh"
 
+# Agent
+source "$SCRIPT_DIR/agent/identity.sh"
+
 # Configuration validation
 source "$SCRIPT_DIR/modules/config.sh"
 
