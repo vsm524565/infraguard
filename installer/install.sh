@@ -295,7 +295,7 @@ validate_package() {
 
 
     if ! tar -tzf "$package_file" |
-        grep -qx "$expected_root/VERSION"; then
+        grep -Fx "$expected_root/VERSION">/dev/null; then
 
         echo "ERROR: Agent package has an invalid structure." >&2
         return 1
