@@ -1,4 +1,4 @@
-#!/usr/bin/env python3
+#/usr/bin/env python3
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
@@ -43,10 +43,10 @@ class InfraGuardHandler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
 
     server = HTTPServer(
-        ("127.0.0.1", 8080),
+        ("0.0.0.0", 8080),
         InfraGuardHandler
     )
 
-    print("InfraGuard test Master listening on 127.0.0.1:8080")
+    print("InfraGuard test Master listening on 0.0.0.0:8080")
 
     server.serve_forever()

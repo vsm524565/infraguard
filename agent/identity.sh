@@ -5,34 +5,45 @@
 
 AGENT_VERSION="0.3.0"
 
-AGENT_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-
-# Development-time state location.
-# Production will eventually use /etc/infraguard.
-AGENT_STATE_DIR="${INFRAGUARD_STATE_DIR:-$AGENT_SCRIPT_DIR/state}"
-AGENT_CONFIG_FILE="$AGENT_STATE_DIR/agent.conf"
+AGENT_CONFIG_DIR="${INFRAGUARD_CONFIG_DIR:-/etc/infraguard}"
+AGENT_CONFIG_FILE="$AGENT_CONFIG_DIR/agent.conf"
 
 get_agent_id() {
 
     if [[ ! -f "$AGENT_CONFIG_FILE" ]]; then
 
-        mkdir -p "$AGENT_STATE_DIR"
+        mkdir -p "$AGENT_CONFIG_DIR"
 
         if command -v uuidgen >/dev/null 2>&1; then
-            AGENT_ID=$(uuidgen)
+            local new_agent_id
+            new_agent_id="$(uuidgen)"
         else
-            AGENT_ID=$(cat /proc/sys/kernel/random/uuid)
+            local new_agent_id
+            new_agent_id="$(cat /proc/sys/kernel/random/uuid)"
         fi
 
-        printf 'AGENT_ID=%s\n' "$AGENT_ID" > "$AGENT_CONFIG_FILE"
+        printf 'AGENT_ID=%s\n' "$new_agent_id" > "$AGENT_CONFIG_FILE"
 
         chmod 600 "$AGENT_CONFIG_FILE"
     fi
 
-    # Load only the agent identity configuration.
-    source "$AGENT_CONFIG_FILE"
+    local agent_id
 
-    echo "$AGENT_ID"
+    agent_id="$(
+        awk -F= '
+            $1 == "AGENT_ID" {
+                print $2
+                exit
+            }
+        ' "$AGENT_CONFIG_FILE"
+    )"
+
+    if [[ -z "$agent_id" ]]; then
+        echo "ERROR: Invalid Agent identity configuration." >&2
+        return 1
+    fi
+
+    printf '%s\n' "$agent_id"
 }
 
 get_agent_hostname() {
@@ -42,6 +53,7 @@ get_agent_hostname() {
 get_agent_version() {
     echo "$AGENT_VERSION"
 }
+
 initialize_agent_identity() {
 
     AGENT_RUNTIME_ID="$(get_agent_id)"

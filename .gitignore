@@ -16,3 +16,13 @@ Thumbs.db
 
 # Agent runtime state
 state/
+
+# Python cache
+__pycache__/
+*.pyc
+
+# Build artifacts
+packaging/build/
+packaging/dist/
+packaging/*.tar.gz
+packaging/repository/

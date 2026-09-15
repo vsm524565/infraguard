@@ -58,7 +58,39 @@ create_heartbeat_message() {
         "$timestamp" \
         "$payload"
 }
+create_enrollment_request_message() {
+    local agent_id="$1"
+    local hostname="$2"
+    local agent_version="$3"
+    local public_key="$4"
+    local enrollment_token="$5"
+    local timestamp="$6"
 
+    local hostname_json
+    local agent_version_json
+    local public_key_json
+    local enrollment_token_json
+
+    hostname_json=$(printf '%s' "$hostname" | json_escape)
+    agent_version_json=$(printf '%s' "$agent_version" | json_escape)
+    public_key_json=$(printf '%s' "$public_key" | json_escape)
+    enrollment_token_json=$(printf '%s' "$enrollment_token" | json_escape)
+
+    local payload
+
+    payload=$(printf \
+        '{"hostname":%s,"agent_version":%s,"public_key":%s,"enrollment_token":%s}' \
+        "$hostname_json" \
+        "$agent_version_json" \
+        "$public_key_json" \
+        "$enrollment_token_json")
+
+    create_message \
+        "enrollment_request" \
+        "$agent_id" \
+        "$timestamp" \
+        "$payload"
+}
 create_diagnostic_result_message() {
 
     local agent_id="$1"
