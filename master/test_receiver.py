@@ -120,6 +120,7 @@ def register_agent(message):
     return True, None
 
 def verify_message_signature(message):
+
     agent_id = message.get("agent_id")
     authentication = message.get("authentication")
 
@@ -233,6 +234,47 @@ def verify_message_signature(message):
 
     if result.returncode != 0:
         return False, "Invalid message signature."
+
+    return True, None
+
+def update_agent_heartbeat(message):
+    agent_id = message["agent_id"]
+    agent_file = REGISTRY_DIR / agent_id
+
+    if not agent_file.is_file():
+        return False, "Agent is not registered."
+
+    try:
+        registry_data = json.loads(
+            agent_file.read_text(encoding="utf-8")
+        )
+    except (OSError, json.JSONDecodeError):
+        return False, "Invalid Agent registry record."
+
+    if registry_data.get("agent_id") != agent_id:
+        return False, "Agent registry identity mismatch."
+
+    registry_data["last_seen"] = message["timestamp"]
+    registry_data["agent_status"] = "online"
+
+    temp_file = agent_file.with_suffix(".tmp")
+
+    try:
+        temp_file.write_text(
+            json.dumps(registry_data, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        os.chmod(temp_file, 0o600)
+        os.replace(temp_file, agent_file)
+
+    except OSError:
+        try:
+            temp_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+        return False, "Failed to update Agent registry."
 
     return True, None
 
@@ -361,6 +403,17 @@ class InfraGuardHandler(BaseHTTPRequestHandler):
             )
             return
 
+        updated, reason = update_agent_heartbeat(message)
+
+        if not updated:
+            self.send_json(
+                500,
+                {
+                    "status": "error",
+                    "reason": reason,
+                },
+            )
+            return
         print("\n=== Verified InfraGuard Message ===")
         print(json.dumps(message, indent=2))
 
