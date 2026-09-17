@@ -403,6 +403,15 @@ rollback_installation() {
     if mv \
         "$BACKUP_DIR" \
         "$AGENT_INSTALL_DIR"; then
+        echo "=== BEFORE ACTIVATION ==="
+        echo "STAGING: $STAGING_DIR"
+        echo "ACTIVE:  $AGENT_INSTALL_DIR"
+
+        sha256sum "$STAGING_DIR/agent/send_heartbeat.sh"
+        sed -n '1,10p' "$STAGING_DIR/agent/send_heartbeat.sh"
+
+        echo "Active directory:"
+        ls -ld "$AGENT_INSTALL_DIR" 2>/dev/null || echo "ACTIVE DOES NOT EXIST"
 
         BACKUP_DIR=""
         BACKUP_STATUS="RESTORED"
@@ -445,7 +454,13 @@ install_package() {
 
         return 1
     fi
+    echo "=== AFTER ACTIVATION ==="
 
+    sha256sum "$AGENT_INSTALL_DIR/agent/send_heartbeat.sh"
+    sed -n '1,10p' "$AGENT_INSTALL_DIR/agent/send_heartbeat.sh"
+
+    echo "Active directory:"
+    ls -ld "$AGENT_INSTALL_DIR"
     STAGING_DIR=""
 
     rm -rf "$BACKUP_DIR"

@@ -2,9 +2,9 @@
 
 # InfraGuard
 # Agent Protocol Messages
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MESSAGES_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-source "$SCRIPT_DIR/json.sh"
+source "$MESSAGES_SCRIPT_DIR/json.sh"
 
 PROTOCOL_VERSION="1"
 

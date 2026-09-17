@@ -3,6 +3,9 @@
 # InfraGuard
 # Agent Heartbeat
 
+HEARTBEAT_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$HEARTBEAT_SCRIPT_DIR/../protocol/messages.sh"
+
 create_agent_heartbeat() {
 
     local timestamp

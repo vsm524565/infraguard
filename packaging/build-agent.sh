@@ -48,6 +48,8 @@ cp "$PROJECT_ROOT/protocol/json.sh" \
 cp "$PROJECT_ROOT/transport/http.sh" \
     "$PACKAGE_ROOT/transport/"
 
+cp "$PROJECT_ROOT/agent/runtime.sh" "$PACKAGE_ROOT/agent/"
+
 printf '%s\n' "$AGENT_VERSION" > "$PACKAGE_ROOT/VERSION"
 
 find "$PACKAGE_ROOT" -type d -exec chmod 755 {} +
