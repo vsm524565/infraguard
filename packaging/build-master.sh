@@ -24,8 +24,14 @@ mkdir -p \
 cp "$PROJECT_ROOT/master/enrollment.sh" \
     "$PACKAGE_ROOT/master/"
 
+cp "$PROJECT_ROOT/master/registry.sh" \
+    "$PACKAGE_ROOT/master/"
+
 cp "$PROJECT_ROOT/master/test_receiver.py" \
     "$PACKAGE_ROOT/master/"
+
+cp "$PROJECT_ROOT/master/verification.sh" \
+   "$PACKAGE_ROOT/master/verification.sh"
 
 printf '%s\n' "$MASTER_VERSION" > "$PACKAGE_ROOT/VERSION"
 

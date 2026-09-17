@@ -20,6 +20,8 @@ create_message() {
     MESSAGE_AGENT_ID="$agent_id"
     MESSAGE_TIMESTAMP="$timestamp"
     MESSAGE_PAYLOAD="$payload"
+
+    unset MESSAGE_SIGNATURE
 }
 
 format_message_json() {
@@ -29,9 +31,20 @@ format_message_json() {
     printf '  "message_id": "%s",\n' "$MESSAGE_ID"
     printf '  "agent_id": "%s",\n' "$MESSAGE_AGENT_ID"
     printf '  "timestamp": "%s",\n' "$MESSAGE_TIMESTAMP"
-    printf '  "payload": %s\n' "$MESSAGE_PAYLOAD"
+    printf '  "payload": %s' "$MESSAGE_PAYLOAD"
+
+    if [[ -n "${MESSAGE_SIGNATURE:-}" ]]; then
+        printf ',\n'
+        printf '  "authentication": {\n'
+        printf '    "algorithm": "Ed25519",\n'
+        printf '    "signature": "%s"\n' "$MESSAGE_SIGNATURE"
+        printf '  }'
+    fi
+
+    printf '\n'
     printf '}\n'
 }
+
 create_heartbeat_message() {
 
     local agent_id="$1"
@@ -145,4 +158,21 @@ create_diagnostic_result_message() {
         "$agent_id" \
         "$timestamp" \
         "$payload"
+}
+canonicalize_heartbeat() {
+
+    local message_id="$1"
+    local agent_id="$2"
+    local timestamp="$3"
+    local hostname="$4"
+    local agent_version="$5"
+
+    printf '%s|%s|%s|%s|%s|%s|%s' \
+        "1" \
+        "heartbeat" \
+        "$message_id" \
+        "$agent_id" \
+        "$timestamp" \
+        "$hostname" \
+        "$agent_version"
 }

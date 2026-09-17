@@ -39,6 +39,12 @@ cp "$PROJECT_ROOT/agent/init.sh" \
 cp "$PROJECT_ROOT/agent/keys.sh" \
     "$PACKAGE_ROOT/agent/"
 
+cp "$PROJECT_ROOT/agent/enrollment.sh" \
+    "$PACKAGE_ROOT/agent/"
+
+cp "$PROJECT_ROOT/agent/signing.sh" \
+   "$PACKAGE_ROOT/agent/signing.sh"
+
 cp "$PROJECT_ROOT/protocol/messages.sh" \
     "$PACKAGE_ROOT/protocol/"
 
