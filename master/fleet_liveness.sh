@@ -59,3 +59,6 @@ PY
         printf '%s %s\n' "$agent_id" "$status"
     done
 }
+
+# Run fleet evaluation when executed directly.
+evaluate_registered_agents "$@"
