@@ -136,6 +136,8 @@ import json
 import os
 import sys
 import tempfile
+import pwd
+import grp
 
 agent_file = sys.argv[1]
 new_status = sys.argv[2]
@@ -158,7 +160,10 @@ try:
         json.dump(data, file, indent=2)
         file.write("\n")
 
-    os.chown(temp_file, os.getuid(), os.getgid())
+    master_user = pwd.getpwnam("infraguard-master")
+    master_group = grp.getgrnam("infraguard-master")
+
+    os.chown(temp_file, master_user.pw_uid, master_group.gr_gid)
     os.chmod(temp_file, 0o600)
 
     os.replace(temp_file, agent_file)
