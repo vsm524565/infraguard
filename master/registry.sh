@@ -102,3 +102,69 @@ find_agent() {
 
     cat "$agent_file"
 }
+
+update_agent_status() {
+
+    local agent_id="$1"
+    local new_status="$2"
+
+    if ! validate_agent_id "$agent_id"; then
+        echo "ERROR: Invalid Agent ID." >&2
+        return 1
+    fi
+
+    case "$new_status" in
+        online|stale|offline|unknown)
+            ;;
+        *)
+            echo "ERROR: Invalid Agent status: $new_status" >&2
+            return 1
+            ;;
+    esac
+
+    local agent_file="$REGISTRY_DIR/$agent_id"
+
+    if [[ ! -f "$agent_file" ]]; then
+        echo "ERROR: Agent is not registered: $agent_id" >&2
+        return 1
+    fi
+
+    python3 - \
+        "$agent_file" \
+        "$new_status" <<'PY'
+import json
+import os
+import sys
+import tempfile
+
+agent_file = sys.argv[1]
+new_status = sys.argv[2]
+
+with open(agent_file, encoding="utf-8") as file:
+    data = json.load(file)
+
+data["agent_status"] = new_status
+
+directory = os.path.dirname(agent_file)
+
+fd, temp_file = tempfile.mkstemp(
+    prefix=".registry-",
+    dir=directory,
+    text=True,
+)
+
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as file:
+        json.dump(data, file, indent=2)
+        file.write("\n")
+
+    os.chown(temp_file, os.getuid(), os.getgid())
+    os.chmod(temp_file, 0o600)
+
+    os.replace(temp_file, agent_file)
+
+finally:
+    if os.path.exists(temp_file):
+        os.unlink(temp_file)
+PY
+}
