@@ -9,6 +9,7 @@ Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
 - [x] Installer
 - [x] Package validation
 - [x] Rollback
+- [x] Automated package publishing
 
 ## Agent
 - [x] Persistent identity
@@ -17,6 +18,7 @@ Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
 - [x] Signed transport
 - [x] UTC timestamps
 - [x] Time synchronization
+- [x] Agent runtime foundation
 
 ## Master
 - [x] Enrollment
@@ -25,7 +27,11 @@ Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
 - [x] Heartbeat receiver
 - [x] Fleet liveness
 - [x] Status persistence
-- [-] Receiver status-event integration verification
+- [x] Status transition events
+- [x] Event deduplication
+- [x] Deterministic liveness tests
+- [x] Agent/Master VM integration verification
+- [-] Production receiver/service integration
 
 ## Diagnostics
 - [x] CPU
@@ -34,7 +40,30 @@ Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
 - [x] Processes
 - [x] Services
 - [x] Network
-- [-] Full Agent reporting pipeline
+- [x] Connectivity
+- [x] Ports
+- [x] Shared result model
+- [x] Terminal formatter
+- [x] JSON formatter
+- [x] Persistent diagnostic logging
+- [x] Multi-interface discovery
+- [x] Multiple IPv4 address discovery
+- [x] Multiple IPv6 address discovery
+- [x] IPv4 default-route discovery
+- [x] IPv6 default-route discovery
+- [x] Private/virtual network discovery
+- [-] Agent diagnostic reporting to Master
+- [ ] Master localhost diagnostic integration
+
+## Runtime Reliability
+- [ ] Agent systemd service
+- [ ] Master systemd service
+- [ ] Automatic startup after reboot
+- [ ] Process failure recovery
+- [ ] Reboot recovery verification
+- [ ] Log rotation and retention
+- [ ] Bounded message/audit history
+- [ ] Controlled heartbeat logging
 
 ## Planned
 - [ ] External HTTP/DNS/TLS monitoring
@@ -45,13 +74,11 @@ Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
 - [ ] Controlled remediation
 
 ## Current Milestone
-Reliable authenticated Agent heartbeat state.
+Shared Node Diagnostic Pipeline.
 
-## Rule
-Update this tracker whenever a meaningful milestone changes before the corresponding Git checkpoint.
-Reliable authenticated Agent heartbeat state — COMPLETED
+## Completed Milestones
 
-Completed:
+### Reliable authenticated Agent heartbeat state
 - Agent identity
 - Agent key pair
 - Authenticated heartbeat
@@ -64,3 +91,16 @@ Completed:
 - Event deduplication
 - Deterministic liveness tests
 - Agent/Master VM integration verification
+
+### Shared Node Diagnostic Pipeline
+- CPU, memory, disk and process diagnostics
+- Service and network diagnostics
+- Connectivity and listening-port diagnostics
+- Shared result model
+- Terminal, JSON and logging consumers
+- Multi-interface IPv4/IPv6 discovery
+- Private/virtual network visibility
+- Complete local diagnostic verification
+
+## Rule
+Update this tracker whenever a meaningful milestone changes before the corresponding Git checkpoint.
