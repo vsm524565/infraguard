@@ -18,20 +18,29 @@ OUTPUT_FILE="$PROJECT_ROOT/packaging/$PACKAGE_NAME"
 
 rm -rf "$BUILD_DIR"
 
-mkdir -p \
-    "$PACKAGE_ROOT/master"
+mkdir -p "$PACKAGE_ROOT/master" \
+    "$PACKAGE_ROOT/installer"
 
-cp "$PROJECT_ROOT/master/enrollment.sh" \
-    "$PACKAGE_ROOT/master/"
+MASTER_FILES=(
+    "enrollment.sh"
+    "registry.sh"
+    "test_receiver.py"
+    "verification.sh"
+    "liveness.sh"
+    "fleet_liveness.sh"
+    "events.sh"
+)
 
-cp "$PROJECT_ROOT/master/registry.sh" \
-    "$PACKAGE_ROOT/master/"
+for file in "${MASTER_FILES[@]}"; do
+    cp "$PROJECT_ROOT/master/$file" \
+       "$PACKAGE_ROOT/master/"
+done
 
-cp "$PROJECT_ROOT/master/test_receiver.py" \
-    "$PACKAGE_ROOT/master/"
+cp "$PROJECT_ROOT/master-installer/install.sh" \
+   "$PACKAGE_ROOT/installer/install.sh"
 
-cp "$PROJECT_ROOT/master/verification.sh" \
-   "$PACKAGE_ROOT/master/verification.sh"
+cp "$PROJECT_ROOT/master-installer/time_sync.sh" \
+   "$PACKAGE_ROOT/installer/time_sync.sh"
 
 printf '%s\n' "$MASTER_VERSION" > "$PACKAGE_ROOT/VERSION"
 

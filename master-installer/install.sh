@@ -7,6 +7,9 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/time_sync.sh"
+
 MASTER_VERSION="${MASTER_VERSION:-0.3.0}"
 
 MASTER_USER="infraguard-master"
@@ -432,6 +435,7 @@ main() {
     log_info "Version: $MASTER_VERSION"
 
     run_step "Checking prerequisites" check_prerequisites
+    run_step "Bootstrapping host time synchronization" initialize_time_sync
     run_step "Creating Master account" create_master_account
     run_step "Creating directories" create_directories
     run_step "Downloading Master package" download_package

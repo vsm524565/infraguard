@@ -254,8 +254,35 @@ def update_agent_heartbeat(message):
     if registry_data.get("agent_id") != agent_id:
         return False, "Agent registry identity mismatch."
 
+    previous_status = registry_data.get("agent_status", "unknown")
+    new_status = "online"
+
+    if previous_status != new_status:
+        events_dir = Path(MASTER_STATE_DIR) / "events"
+        event_log = events_dir / "agent-status.jsonl"
+
+        try:
+            events_dir.mkdir(mode=0o750, parents=True, exist_ok=True)
+
+            event = {
+                "event_type": "agent_status_changed",
+                "agent_id": agent_id,
+                "previous_status": previous_status,
+                "new_status": new_status,
+                "timestamp": message["timestamp"],
+            }
+
+            with event_log.open("a", encoding="utf-8") as file:
+                json.dump(event, file, separators=(",", ":"))
+                file.write("\n")
+
+            os.chmod(event_log, 0o640)
+
+        except OSError:
+            return False, "Failed to record Agent status transition."
+
     registry_data["last_seen"] = message["timestamp"]
-    registry_data["agent_status"] = "online"
+    registry_data["agent_status"] = new_status
 
     temp_file = agent_file.with_suffix(".tmp")
 

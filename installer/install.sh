@@ -7,6 +7,9 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+source "$SCRIPT_DIR/time_sync.sh"
+
 AGENT_VERSION="${AGENT_VERSION:-0.3.0}"
 
 AGENT_USER="infraguard"
@@ -403,16 +406,6 @@ rollback_installation() {
     if mv \
         "$BACKUP_DIR" \
         "$AGENT_INSTALL_DIR"; then
-        echo "=== BEFORE ACTIVATION ==="
-        echo "STAGING: $STAGING_DIR"
-        echo "ACTIVE:  $AGENT_INSTALL_DIR"
-
-        sha256sum "$STAGING_DIR/agent/send_heartbeat.sh"
-        sed -n '1,10p' "$STAGING_DIR/agent/send_heartbeat.sh"
-
-        echo "Active directory:"
-        ls -ld "$AGENT_INSTALL_DIR" 2>/dev/null || echo "ACTIVE DOES NOT EXIST"
-
         BACKUP_DIR=""
         BACKUP_STATUS="RESTORED"
 
@@ -454,13 +447,6 @@ install_package() {
 
         return 1
     fi
-    echo "=== AFTER ACTIVATION ==="
-
-    sha256sum "$AGENT_INSTALL_DIR/agent/send_heartbeat.sh"
-    sed -n '1,10p' "$AGENT_INSTALL_DIR/agent/send_heartbeat.sh"
-
-    echo "Active directory:"
-    ls -ld "$AGENT_INSTALL_DIR"
     STAGING_DIR=""
 
     rm -rf "$BACKUP_DIR"
@@ -510,6 +496,7 @@ main() {
     log_info "Version: $AGENT_VERSION"
 
     run_step "Checking prerequisites" check_prerequisites
+    run_step "Bootstrapping host time synchronization" initialize_time_sync
     run_step "Creating Agent account" create_agent_account
     run_step "Creating directories" create_directories
     run_step "Downloading Agent package" download_package

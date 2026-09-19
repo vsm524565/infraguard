@@ -14,8 +14,8 @@ STATUS_EVENT_LOG="$EVENTS_DIR/agent-status.jsonl"
 initialize_events() {
 
     install -d \
-        -o infragard-master \
-        -g infragard-master \
+        -o infraguard-master \
+        -g infraguard-master \
         -m 0750 \
         "$EVENTS_DIR"
 }

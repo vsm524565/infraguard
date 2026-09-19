@@ -13,8 +13,8 @@ REGISTRY_DIR="$MASTER_STATE_DIR/registry"
 initialize_registry() {
 
     install -d \
-        -o infragard-master \
-        -g infragard-master \
+        -o infraguard-master \
+        -g infraguard-master \
         -m 0750 \
         "$REGISTRY_DIR"
 }

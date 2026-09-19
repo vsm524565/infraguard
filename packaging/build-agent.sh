@@ -22,7 +22,8 @@ mkdir -p "$PACKAGE_ROOT"
 mkdir -p \
     "$PACKAGE_ROOT/agent" \
     "$PACKAGE_ROOT/protocol" \
-    "$PACKAGE_ROOT/transport"
+    "$PACKAGE_ROOT/transport" \
+    "$PACKAGE_ROOT/installer"
 
 cp "$PROJECT_ROOT/agent/identity.sh" \
     "$PACKAGE_ROOT/agent/"
@@ -53,6 +54,12 @@ cp "$PROJECT_ROOT/protocol/json.sh" \
 
 cp "$PROJECT_ROOT/transport/http.sh" \
     "$PACKAGE_ROOT/transport/"
+
+cp "$PROJECT_ROOT/installer/install.sh" \
+    "$PACKAGE_ROOT/installer/"
+
+cp "$PROJECT_ROOT/installer/time_sync.sh" \
+    "$PACKAGE_ROOT/installer/"
 
 cp "$PROJECT_ROOT/agent/runtime.sh" "$PACKAGE_ROOT/agent/"
 
