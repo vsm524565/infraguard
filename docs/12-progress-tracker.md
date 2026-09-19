@@ -49,3 +49,18 @@ Reliable authenticated Agent heartbeat state.
 
 ## Rule
 Update this tracker whenever a meaningful milestone changes before the corresponding Git checkpoint.
+Reliable authenticated Agent heartbeat state — COMPLETED
+
+Completed:
+- Agent identity
+- Agent key pair
+- Authenticated heartbeat
+- Master registry
+- Online state
+- Stale detection
+- Offline detection
+- Offline→online recovery
+- Status transition events
+- Event deduplication
+- Deterministic liveness tests
+- Agent/Master VM integration verification
