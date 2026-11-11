@@ -35,4 +35,22 @@ InfraGuard/
 ```
 
 ## Current Milestone
-Reliable authenticated Agent heartbeat state: signed heartbeat → authentication → registry → liveness → transition event → no duplicate event.
+
+InfraGuard v0.3.0 — Agent/Master Runtime Integration and Installer Reliability.
+
+Completed and verified:
+- Authenticated Agent heartbeat and Master liveness processing.
+- Shared diagnostic collection and reporting.
+- Eight diagnostic categories delivered to Master.
+- Persistent diagnostic storage and history.
+- Agent and Master systemd service operation.
+- Agent installer backup, rollback and recovery integration.
+- Controlled Agent same-version upgrade on the Ubuntu test VM.
+
+Current priorities:
+- Installer resilience and failure-injection validation on disposable VMs.
+- Automatic reboot and process-failure recovery.
+- Master localhost diagnostics.
+- Log rotation, retention and bounded message history.
+
+Controlled remediation remains a future milestone.

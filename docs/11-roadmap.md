@@ -18,22 +18,25 @@
 - Multi-interface IPv4/IPv6 network discovery
 - Private/virtual network visibility
 - Terminal, JSON and logging result consumers
+- Agent diagnostic reporting to Master — integration verified.
+- Master receiver running under systemd — integration verified.
+- Agent systemd service — deployed and operational.
+- Master systemd service — deployed and operational.
+- Agent installer backup and rollback — local tests and successful upgrade verified.
 
 ## In Progress
 
-- Agent diagnostic reporting to Master
 - Production Master receiver/service integration
 
 ## Next
 
-- Master localhost diagnostic integration
-- Agent systemd service
-- Master systemd service
-- Automatic reboot recovery
-- Process failure recovery
-- Log rotation and retention
-- Bounded message/audit history
-- Controlled heartbeat logging
+- Master localhost diagnostic integration.
+- Automatic reboot recovery verification.
+- Process-failure recovery verification.
+- Real installer rollback failure-injection on disposable VMs.
+- Log rotation and retention.
+- Bounded message/audit history.
+- Controlled heartbeat logging.
 
 ## Future
 

@@ -31,7 +31,7 @@ Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
 - [x] Event deduplication
 - [x] Deterministic liveness tests
 - [x] Agent/Master VM integration verification
-- [-] Production receiver/service integration
+- [x] Production receiver/service integration — operational on test VM.
 
 ## Diagnostics
 - [x] CPU
@@ -52,18 +52,18 @@ Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
 - [x] IPv4 default-route discovery
 - [x] IPv6 default-route discovery
 - [x] Private/virtual network discovery
-- [-] Agent diagnostic reporting to Master
+- [x] Agent diagnostic reporting to Master — eight categories persisted.
 - [ ] Master localhost diagnostic integration
 
 ## Runtime Reliability
-- [ ] Agent systemd service
-- [ ] Master systemd service
-- [ ] Automatic startup after reboot
-- [ ] Process failure recovery
-- [ ] Reboot recovery verification
-- [ ] Log rotation and retention
-- [ ] Bounded message/audit history
-- [ ] Controlled heartbeat logging
+- [x] Agent systemd service — installed, active and enabled.
+- [x] Master systemd service — installed, active and receiving.
+- [ ] Automatic startup after reboot — validation pending.
+- [ ] Process failure recovery — validation pending.
+- [ ] Reboot recovery verification.
+- [ ] Log rotation and retention.
+- [ ] Bounded message/audit history.
+- [ ] Controlled heartbeat logging.
 
 ## Planned
 - [ ] External HTTP/DNS/TLS monitoring
@@ -74,9 +74,30 @@ Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
 - [ ] Controlled remediation
 
 ## Current Milestone
-Shared Node Diagnostic Pipeline.
+
+Runtime Reliability — Reboot Recovery, Process Failure Recovery and Log Retention.
 
 ## Completed Milestones
+### Agent Installer Recovery and Runtime Integration — November 2026
+
+- Agent software backup and rollback.
+- External runtime configuration backup and restoration.
+- Recovery manifest and SHA-256 integrity checks.
+- Original systemd service-state restoration.
+- Fresh-install failure handling.
+- Package structure and unsafe archive validation.
+- 51 regression/unit test cases passed.
+- 5 installer integration scenarios passed.
+- Controlled same-version upgrade completed on Agent VM.
+- Existing Agent identity and configuration retained.
+- Master received HTTP 200 messages after upgrade.
+- Eight diagnostic categories persisted successfully.
+- Post-upgrade Agent service health verified.
+
+Remaining:
+- Real rollback failure-injection on disposable VMs.
+- Reboot and process-failure recovery testing.
+- Master-side installer deployment validation.
 
 ### Reliable authenticated Agent heartbeat state
 - Agent identity

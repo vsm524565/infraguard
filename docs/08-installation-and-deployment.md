@@ -128,24 +128,17 @@ The bootstrap retrieves the versioned Master package and invokes the packaged in
 
 Do not manually extract production packages, copy production files, locate installers inside extracted archives, or restart the package HTTP servers.
 
-## Temporary Master Receiver
+## Master Receiver Service
 
-The current receiver is an integration-test harness rather than the final production API service.
+InfraGuard v0.3.0 uses the Master receiver under systemd in the integration lab.
 
-```bash
-screen -S infraguard-master
-cd /usr/local/lib/infraguard-master/master
-python3 test_receiver.py
-```
-
-Detach with `Ctrl+A,D`.
-
-Reattach with:
+Service:
 
 ```bash
-screen -r infraguard-master
-```
+systemctl status infraguard-master.service
 
+## The Master accepts Agent messages at:
+http://<master-host>:8080/api/v1/messages
 ## Deployment Verification
 
 After building:
@@ -170,6 +163,24 @@ install-master.sh
 ```
 
 The HTTP package servers should return `200 OK` for the published bootstrap and package artifacts.
+## Agent Installer Recovery
+
+The Agent installer protects existing software and external runtime files during upgrades.
+
+Recovery covers:
+- Previous Agent software directory.
+- Agent runtime configuration.
+- Agent systemd service definition.
+- Time-sync runtime script and systemd definition.
+- Original Agent service activation and enablement state.
+
+Recovery uses a private, root-owned directory and validates manifests and SHA-256 checksums before restoration.
+
+Failed installations preserve recovery evidence for investigation.
+
+The installer does not roll back pre-transaction host preparation operations such as Chrony configuration or package installation.
+
+A successful controlled same-version Agent upgrade has been verified on the Ubuntu lab VM. Real failure-injection rollback remains a separate acceptance requirement.
 
 ## Future Deployment Hardening
 
