@@ -16,32 +16,42 @@ BUILD_DIR="$PROJECT_ROOT/packaging/build"
 PACKAGE_ROOT="$BUILD_DIR/infraguard-master-${MASTER_VERSION}"
 OUTPUT_FILE="$PROJECT_ROOT/packaging/$PACKAGE_NAME"
 DIST_DIR="$PROJECT_ROOT/packaging/dist-master"
+MANIFEST_FILE="$PROJECT_ROOT/packaging/manifests/master.files"
 
 rm -rf "$BUILD_DIR"
-mkdir -p "$PACKAGE_ROOT/master" \
-    "$PACKAGE_ROOT/installer" \
-    "$DIST_DIR"
+mkdir -p "$PACKAGE_ROOT" "$DIST_DIR"
 
-MASTER_FILES=(
-    "enrollment.sh"
-    "registry.sh"
-    "test_receiver.py"
-    "verification.sh"
-    "liveness.sh"
-    "fleet_liveness.sh"
-    "events.sh"
-)
+if [[ ! -f "$MANIFEST_FILE" ]]; then
+    echo "ERROR: Master package manifest not found: $MANIFEST_FILE" >&2
+    exit 1
+fi
 
-for file in "${MASTER_FILES[@]}"; do
-    cp "$PROJECT_ROOT/master/$file" \
-       "$PACKAGE_ROOT/master/"
-done
+while IFS= read -r manifest_line; do
 
-cp "$PROJECT_ROOT/master-installer/install.sh" \
-   "$PACKAGE_ROOT/installer/install.sh"
+    [[ -z "$manifest_line" ]] && continue
+    [[ "$manifest_line" == \#* ]] && continue
 
-cp "$PROJECT_ROOT/master-installer/time_sync.sh" \
-   "$PACKAGE_ROOT/installer/time_sync.sh"
+    if [[ "$manifest_line" == *" -> "* ]]; then
+        source_file="${manifest_line%% -> *}"
+        destination_file="${manifest_line#* -> }"
+    else
+        source_file="$manifest_line"
+        destination_file="$manifest_line"
+    fi
+
+    source_path="$PROJECT_ROOT/$source_file"
+    destination_path="$PACKAGE_ROOT/$destination_file"
+
+    if [[ ! -f "$source_path" ]]; then
+        echo "ERROR: Manifest source file does not exist: $source_file" >&2
+        exit 1
+    fi
+
+    mkdir -p "$(dirname "$destination_path")"
+
+    cp "$source_path" "$destination_path"
+
+done < "$MANIFEST_FILE"
 
 printf '%s\n' "$MASTER_VERSION" > "$PACKAGE_ROOT/VERSION"
 
@@ -69,8 +79,31 @@ then
     exit 1
 fi
 
+while IFS= read -r manifest_line; do
+
+    [[ -z "$manifest_line" ]] && continue
+    [[ "$manifest_line" == \#* ]] && continue
+
+    if [[ "$manifest_line" == *" -> "* ]]; then
+        destination_file="${manifest_line#* -> }"
+    else
+        destination_file="$manifest_line"
+    fi
+
+    if ! tar -tzf "$OUTPUT_FILE" |
+        grep -Fx "infraguard-master-${MASTER_VERSION}/$destination_file" >/dev/null
+    then
+        echo "ERROR: Manifest file missing from Master package: $destination_file" >&2
+        exit 1
+    fi
+
+done < "$MANIFEST_FILE"
+
 cp "$OUTPUT_FILE" "$DIST_DIR/$PACKAGE_NAME"
-cp "$PROJECT_ROOT/packaging/install-master.sh" "$DIST_DIR/install-master.sh"
+
+cp "$PROJECT_ROOT/packaging/install-master.sh" \
+    "$DIST_DIR/install-master.sh"
+
 chmod 755 "$DIST_DIR/install-master.sh"
 
 rm -rf "$BUILD_DIR"

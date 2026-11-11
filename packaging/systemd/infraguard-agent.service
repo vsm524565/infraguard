@@ -1,0 +1,22 @@
+[Unit]
+Description=InfraGuard Agent
+After=network-online.target infraguard-time-sync.service
+Wants=network-online.target
+Requires=infraguard-time-sync.service
+
+[Service]
+Type=simple
+User=infraguard
+Group=infraguard
+
+EnvironmentFile=/etc/infraguard/agent.conf
+ExecStart=/usr/local/lib/infraguard-agent/agent/runtime.sh
+
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

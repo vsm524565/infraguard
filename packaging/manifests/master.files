@@ -1,0 +1,16 @@
+core/diagnostics.sh
+master/enrollment.sh
+master/registry.sh
+master/receiver.py
+master/diagnostic_storage.py
+master/verification.sh
+master/liveness.sh
+master/fleet_liveness.sh
+master/events.sh
+
+master-installer/install.sh -> installer/install.sh
+installer/time_sync.sh
+packaging/systemd/infraguard-master.service -> systemd/infraguard-master.service
+
+installer/time_sync.sh -> infraguard-time-sync/time_sync.sh
+packaging/systemd/infraguard-time-sync.service -> systemd/infraguard-time-sync.service

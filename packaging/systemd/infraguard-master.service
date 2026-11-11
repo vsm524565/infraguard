@@ -1,0 +1,22 @@
+[Unit]
+Description=InfraGuard Master
+After=network-online.target infraguard-time-sync.service
+Wants=network-online.target
+Requires=infraguard-time-sync.service
+
+[Service]
+Type=simple
+User=infraguard-master
+Group=infraguard-master
+
+EnvironmentFile=/etc/infraguard-master/master.conf
+ExecStart=/usr/bin/python3 /usr/local/lib/infraguard-master/master/receiver.py
+
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,45 @@
+agent/identity.sh
+agent/heartbeat.sh
+agent/send_heartbeat.sh
+agent/diagnostic.sh
+agent/send_diagnostic.sh
+agent/init.sh
+agent/keys.sh
+agent/enrollment.sh
+agent/signing.sh
+agent/runtime.sh
+
+core/results.sh
+core/diagnostics.sh
+
+modules/config.sh
+modules/system_info.sh
+modules/cpu.sh
+modules/memory.sh
+modules/disk.sh
+modules/processes.sh
+modules/services.sh
+modules/network.sh
+modules/connectivity.sh
+modules/ports.sh
+modules/status.sh
+modules/cli.sh
+
+formatters/terminal.sh
+formatters/json.sh
+formatters/log.sh
+
+config/infraguard.conf
+
+protocol/messages.sh
+protocol/json.sh
+
+transport/http.sh
+
+installer/install.sh
+installer/time_sync.sh
+
+packaging/systemd/infraguard-agent.service -> systemd/infraguard-agent.service
+
+installer/time_sync.sh -> infraguard-time-sync/time_sync.sh
+packaging/systemd/infraguard-time-sync.service -> systemd/infraguard-time-sync.service

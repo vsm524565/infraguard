@@ -16,31 +16,42 @@ BUILD_DIR="$PROJECT_ROOT/packaging/build"
 PACKAGE_ROOT="$BUILD_DIR/infraguard-agent-${AGENT_VERSION}"
 OUTPUT_FILE="$PROJECT_ROOT/packaging/$PACKAGE_NAME"
 DIST_DIR="$PROJECT_ROOT/packaging/dist"
+MANIFEST_FILE="$PROJECT_ROOT/packaging/manifests/agent.files"
 
 rm -rf "$BUILD_DIR"
 mkdir -p "$PACKAGE_ROOT" "$DIST_DIR"
 
-mkdir -p \
-    "$PACKAGE_ROOT/agent" \
-    "$PACKAGE_ROOT/protocol" \
-    "$PACKAGE_ROOT/transport" \
-    "$PACKAGE_ROOT/installer"
+if [[ ! -f "$MANIFEST_FILE" ]]; then
+    echo "ERROR: Agent package manifest not found: $MANIFEST_FILE" >&2
+    exit 1
+fi
 
-cp "$PROJECT_ROOT/agent/identity.sh" "$PACKAGE_ROOT/agent/"
-cp "$PROJECT_ROOT/agent/heartbeat.sh" "$PACKAGE_ROOT/agent/"
-cp "$PROJECT_ROOT/agent/send_heartbeat.sh" "$PACKAGE_ROOT/agent/"
-cp "$PROJECT_ROOT/agent/init.sh" "$PACKAGE_ROOT/agent/"
-cp "$PROJECT_ROOT/agent/keys.sh" "$PACKAGE_ROOT/agent/"
-cp "$PROJECT_ROOT/agent/enrollment.sh" "$PACKAGE_ROOT/agent/"
-cp "$PROJECT_ROOT/agent/signing.sh" "$PACKAGE_ROOT/agent/signing.sh"
-cp "$PROJECT_ROOT/agent/runtime.sh" "$PACKAGE_ROOT/agent/"
+while IFS= read -r manifest_line; do
 
-cp "$PROJECT_ROOT/protocol/messages.sh" "$PACKAGE_ROOT/protocol/"
-cp "$PROJECT_ROOT/protocol/json.sh" "$PACKAGE_ROOT/protocol/"
-cp "$PROJECT_ROOT/transport/http.sh" "$PACKAGE_ROOT/transport/"
+    [[ -z "$manifest_line" ]] && continue
+    [[ "$manifest_line" == \#* ]] && continue
 
-cp "$PROJECT_ROOT/installer/install.sh" "$PACKAGE_ROOT/installer/"
-cp "$PROJECT_ROOT/installer/time_sync.sh" "$PACKAGE_ROOT/installer/"
+    if [[ "$manifest_line" == *" -> "* ]]; then
+        source_file="${manifest_line%% -> *}"
+        destination_file="${manifest_line#* -> }"
+    else
+        source_file="$manifest_line"
+        destination_file="$manifest_line"
+    fi
+
+    source_path="$PROJECT_ROOT/$source_file"
+    destination_path="$PACKAGE_ROOT/$destination_file"
+
+    if [[ ! -f "$source_path" ]]; then
+        echo "ERROR: Manifest source file does not exist: $source_file" >&2
+        exit 1
+    fi
+
+    mkdir -p "$(dirname "$destination_path")"
+
+    cp "$source_path" "$destination_path"
+
+done < "$MANIFEST_FILE"
 
 printf '%s\n' "$AGENT_VERSION" > "$PACKAGE_ROOT/VERSION"
 
@@ -67,8 +78,31 @@ then
     exit 1
 fi
 
+while IFS= read -r manifest_line; do
+
+    [[ -z "$manifest_line" ]] && continue
+    [[ "$manifest_line" == \#* ]] && continue
+
+    if [[ "$manifest_line" == *" -> "* ]]; then
+        destination_file="${manifest_line#* -> }"
+    else
+        destination_file="$manifest_line"
+    fi
+
+    if ! tar -tzf "$OUTPUT_FILE" |
+        grep -Fx "infraguard-agent-${AGENT_VERSION}/$destination_file" >/dev/null
+    then
+        echo "ERROR: Manifest file missing from Agent package: $destination_file" >&2
+        exit 1
+    fi
+
+done < "$MANIFEST_FILE"
+
 cp "$OUTPUT_FILE" "$DIST_DIR/$PACKAGE_NAME"
-cp "$PROJECT_ROOT/packaging/install-agent.sh" "$DIST_DIR/install-agent.sh"
+
+cp "$PROJECT_ROOT/packaging/install-agent.sh" \
+    "$DIST_DIR/install-agent.sh"
+
 chmod 755 "$DIST_DIR/install-agent.sh"
 
 rm -rf "$BUILD_DIR"
