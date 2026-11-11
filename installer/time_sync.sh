@@ -114,46 +114,143 @@ activate_chrony() {
     systemctl restart "$CHRONY_SERVICE"
 }
 
+is_time_synchronized() {
+
+    if [[ "$(timedatectl show -p NTPSynchronized --value 2>/dev/null || true)" == "yes" ]]; then
+        return 0
+    fi
+
+    return 1
+}
+
 verify_time_sync() {
 
     log_time_sync "Waiting for time synchronization."
 
+    if chronyc waitsync 10; then
+        if is_time_synchronized; then
+            log_time_sync "Time synchronization verified."
+            chronyc tracking
+            return 0
+        fi
+    fi
+
+    log_time_sync "Chrony did not report synchronized system time."
+
+    chronyc tracking >&2 || true
+    chronyc sources -v >&2 || true
+
+    return 1
+}
+
+synchronize_time() {
+
+    if is_time_synchronized; then
+        log_time_sync "System clock is already synchronized."
+        return 0
+    fi
+
+    log_time_sync "System clock is not synchronized."
+
+    if ! chronyc makestep; then
+        echo "ERROR: Failed to step system clock using chrony." >&2
+        return 1
+    fi
+
+    verify_time_sync
+}
+
+ensure_time_synchronized() {
+    if is_time_synchronized; then
+        log_time_sync "System clock is synchronized."
+        return 0
+    fi
+
+    log_time_sync "System clock is not synchronized."
+    log_time_sync "Attempting time synchronization."
+
+    if ! chronyc makestep; then
+        echo "ERROR: Time synchronization failed." >&2
+        return 1
+    fi
+
+    log_time_sync "Waiting for chrony to confirm synchronization."
+
     if ! chronyc waitsync 10; then
-        echo "ERROR: Chrony did not synchronize within the expected time." >&2
+        echo "ERROR: Chrony did not reach synchronization state." >&2
         chronyc tracking >&2 || true
         chronyc sources -v >&2 || true
         return 1
     fi
 
-    log_time_sync "Time synchronization verified."
-
-    chronyc tracking
-}
-
-initialize_time_sync() {
-
-    if [[ -f "$TIME_SYNC_MARKER" ]]; then
-        log_time_sync "Time-sync bootstrap already completed."
+    if is_time_synchronized; then
+        log_time_sync "Time synchronization verified."
         return 0
     fi
 
-    install_chrony
-    configure_chrony
-    activate_chrony
-    verify_time_sync
+    echo "ERROR: System clock is still not synchronized." >&2
+    chronyc tracking >&2 || true
+    chronyc sources -v >&2 || true
+    return 1
+}
+
+# Bootstrap host time synchronization before Agent installation.
+initialize_time_sync() {
+    # Reject unsafe bootstrap state paths.
+    if [[ -L "$TIME_SYNC_STATE_DIR" ||
+          -L "$TIME_SYNC_MARKER" ]]; then
+        log_time_sync "ERROR: Bootstrap state path contains a symlink."
+        return 1
+    fi
+
+    # Every prerequisite operation must report its failure.
+    install_chrony || return 1
+    configure_chrony || return 1
+    activate_chrony || return 1
+
+    if [[ -f "$TIME_SYNC_MARKER" ]]; then
+        log_time_sync "Existing bootstrap marker found; checking synchronization."
+    else
+        log_time_sync "First-time synchronization bootstrap."
+    fi
+
+    synchronize_time || return 1
+
+    # Validate state paths again before writing the marker.
+    if [[ -L "$TIME_SYNC_STATE_DIR" ||
+          -L "$TIME_SYNC_MARKER" ]]; then
+        log_time_sync "ERROR: Unsafe bootstrap state path."
+        return 1
+    fi
 
     install -d \
         -o root \
         -g root \
-        -m 0750 \
-        "$TIME_SYNC_STATE_DIR"
+        -m 0700 \
+        "$TIME_SYNC_STATE_DIR" || return 1
 
     printf '%s\n' \
         "InfraGuard time-sync bootstrap completed." \
-        > "$TIME_SYNC_MARKER"
+        > "$TIME_SYNC_MARKER" || return 1
 
-    chmod 0640 "$TIME_SYNC_MARKER"
+    chmod 0640 "$TIME_SYNC_MARKER" || return 1
 
     log_time_sync "Time-sync bootstrap completed."
 }
 
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    case "${1:-}" in
+        runtime)
+            ensure_time_synchronized
+            ;;
+
+        install)
+            initialize_time_sync
+            ;;
+
+        *)
+            echo "ERROR: Usage: $0 {install|runtime}" >&2
+            exit 1
+            ;;
+    esac
+fi

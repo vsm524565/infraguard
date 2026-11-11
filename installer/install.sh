@@ -19,6 +19,11 @@ AGENT_INSTALL_DIR="/usr/local/lib/infraguard-agent"
 AGENT_CONFIG_DIR="/etc/infraguard"
 AGENT_STATE_DIR="/var/lib/infraguard"
 AGENT_LOG_DIR="${INFRAGUARD_LOG_DIR:-/var/log/infraguard-agent}"
+AGENT_SERVICE_WAS_INSTALLED="unknown"
+
+MASTER_ENDPOINT="${INFRAGUARD_MASTER_ENDPOINT:-${MASTER_ENDPOINT:-}}"
+RUNTIME_INTERVAL="${INFRAGUARD_RUNTIME_INTERVAL:-${RUNTIME_INTERVAL:-}}"
+DIAGNOSTIC_INTERVAL="${INFRAGUARD_DIAGNOSTIC_INTERVAL:-${DIAGNOSTIC_INTERVAL:-}}"
 
 INSTALL_LOG="$AGENT_LOG_DIR/install.log"
 
@@ -34,6 +39,454 @@ STAGING_DIR=""
 BACKUP_DIR=""
 PACKAGE_MANAGER=""
 
+# Track external runtime files and service state during upgrades.
+RECOVERY_DIR=""
+RECOVERY_STATUS="NOT_CREATED"
+AGENT_RECOVERY_ROOT="${INFRAGUARD_AGENT_RECOVERY_ROOT:-/var/lib/infraguard-agent-installer/recovery}"
+AGENT_SERVICE_WAS_ACTIVE="unknown"
+AGENT_SERVICE_WAS_ENABLED="unknown"
+TRANSACTION_STARTED="false"
+AGENT_SOFTWARE_WAS_PRESENT="false"
+AGENT_SOFTWARE_ACTIVATED="false"
+ROLLBACK_ATTEMPTED="false"
+ROLLBACK_SUCCEEDED="false"
+
+RECOVERY_FILES=(
+    "/etc/infraguard/agent.conf"
+    "/etc/systemd/system/infraguard-agent.service"
+    "/usr/local/lib/infraguard-time-sync/time_sync.sh"
+    "/etc/systemd/system/infraguard-time-sync.service"
+)
+# Reject unsafe path components before preparing recovery storage.
+validate_recovery_ancestors() {
+    local recovery_path="$1"
+    local current_path=""
+    local component
+    local -a components
+
+    if [[ "$recovery_path" != /* ]]; then
+        log_error "Recovery path must be absolute."
+        return 1
+    fi
+
+    IFS='/' read -r -a components <<< "$recovery_path"
+
+    for component in "${components[@]}"; do
+        [[ -z "$component" ]] && continue
+
+        if [[ "$component" == "." || "$component" == ".." ]]; then
+            log_error "Recovery path contains an unsafe component."
+            return 1
+        fi
+
+        current_path="$current_path/$component"
+
+        if [[ -L "$current_path" ]]; then
+            log_error "Recovery path contains a symlink: $current_path"
+            return 1
+        fi
+
+        if [[ -e "$current_path" && ! -d "$current_path" ]]; then
+            log_error "Recovery path contains a non-directory: $current_path"
+            return 1
+        fi
+    done
+}
+# Require a root-owned private recovery directory.
+validate_recovery_directory() {
+    local directory="$1"
+    local owner_uid
+    local owner_gid
+    local permissions
+
+    if [[ -L "$directory" || ! -d "$directory" ]]; then
+        log_error "Invalid recovery directory: $directory"
+        return 1
+    fi
+
+    owner_uid="$(stat -c '%u' -- "$directory")" || return 1
+    owner_gid="$(stat -c '%g' -- "$directory")" || return 1
+    permissions="$(stat -c '%a' -- "$directory")" || return 1
+
+    if [[ "$owner_uid" != "0" ||
+          "$owner_gid" != "0" ||
+          "$permissions" != "700" ]]; then
+        log_error "Unsafe recovery directory ownership or permissions: $directory"
+        return 1
+    fi
+}
+# Preserve external Agent runtime files before upgrading software.
+backup_external_runtime() {
+    local recovery_root="$AGENT_RECOVERY_ROOT"
+    local recovery_parent
+    local file
+    local backup_target
+    local manifest
+    local checksums
+
+    recovery_parent="$(dirname -- "$recovery_root")" || return 1
+
+    validate_recovery_ancestors "$recovery_root" || return 1
+
+    if [[ -L "$recovery_parent" || -L "$recovery_root" ]]; then
+        log_error "Recovery path contains a symlink."
+        return 1
+    fi
+
+    if [[ -e "$recovery_parent" && ! -d "$recovery_parent" ]]; then
+        log_error "Recovery parent is not a directory."
+        return 1
+    fi
+
+    if [[ -e "$recovery_root" && ! -d "$recovery_root" ]]; then
+        log_error "Recovery root is not a directory."
+        return 1
+    fi
+
+    install -d -o root -g root -m 0700 "$recovery_parent" || return 1
+    install -d -o root -g root -m 0700 "$recovery_root" || return 1
+
+    validate_recovery_directory "$recovery_parent" || return 1
+    validate_recovery_directory "$recovery_root" || return 1
+
+    RECOVERY_STATUS="IN_PROGRESS"
+
+    RECOVERY_DIR="$(mktemp -d "$recovery_root/external.XXXXXXXX")" ||
+        return 1
+
+    chmod 0700 "$RECOVERY_DIR" || return 1
+
+    manifest="$RECOVERY_DIR/files.manifest"
+    checksums="$RECOVERY_DIR/files.sha256"
+
+    : > "$manifest" || return 1
+    : > "$checksums" || return 1
+
+    for file in "${RECOVERY_FILES[@]}"; do
+        if [[ -f "$file" && ! -L "$file" ]]; then
+            backup_target="$RECOVERY_DIR$file"
+
+            mkdir -p "$(dirname "$backup_target")" || return 1
+            cp -p -- "$file" "$backup_target" || return 1
+
+            (
+                cd "$RECOVERY_DIR" || exit 1
+                sha256sum -- "${file#/}"
+            ) >> "$checksums" || return 1
+
+            printf 'PRESENT %s\n' "$file" >> "$manifest" || return 1
+
+        elif [[ ! -e "$file" && ! -L "$file" ]]; then
+            printf 'ABSENT %s\n' "$file" >> "$manifest" || return 1
+
+        else
+            log_error "Unsupported external runtime file type: $file"
+            return 1
+        fi
+    done
+
+    RECOVERY_STATUS="CREATED"
+
+    log_info "External Agent runtime backup prepared: $RECOVERY_DIR"
+}
+# Validate an external runtime restoration target.
+validate_restore_target() {
+    local target="$1"
+    local allowed_file
+    local is_allowed="false"
+
+    # Restoration may only operate on explicitly approved files.
+    for allowed_file in "${RECOVERY_FILES[@]}"; do
+        if [[ "$target" == "$allowed_file" ]]; then
+            is_allowed="true"
+            break
+        fi
+    done
+
+    if [[ "$is_allowed" != "true" ]]; then
+        log_error "Unauthorized recovery target: $target"
+        return 1
+    fi
+
+    # Reject symlinks and non-directory path ancestors.
+    validate_recovery_ancestors "$(dirname -- "$target")" ||
+        return 1
+
+    # Existing targets must be regular files, never symlinks.
+    if [[ -L "$target" ]]; then
+        log_error "Recovery target is a symlink: $target"
+        return 1
+    fi
+
+    if [[ -e "$target" && ! -f "$target" ]]; then
+        log_error "Unsupported recovery target type: $target"
+        return 1
+    fi
+}
+# Restore previously preserved Agent runtime files.
+# Validate and restore the Agent's external runtime files.
+restore_external_runtime() {
+    local manifest
+    local checksums
+    local file
+    local state
+    local expected_entry
+    local backup_source
+    local checksum_entry
+    local expected_checksum
+    local index
+    local checksum_index=0
+    local present_count=0
+
+    local -a manifest_entries=()
+    local -a checksum_entries=()
+
+    if [[ "$RECOVERY_STATUS" != "CREATED" ||
+          -z "$RECOVERY_DIR" ||
+          ! -d "$RECOVERY_DIR" ||
+          -L "$RECOVERY_DIR" ]]; then
+        log_error "External Agent recovery backup is unavailable."
+        return 1
+    fi
+
+    validate_recovery_ancestors "$RECOVERY_DIR" || return 1
+
+    manifest="$RECOVERY_DIR/files.manifest"
+    checksums="$RECOVERY_DIR/files.sha256"
+
+    if [[ ! -f "$manifest" || -L "$manifest" ||
+          ! -f "$checksums" || -L "$checksums" ]]; then
+        log_error "Recovery manifest or checksum file is invalid."
+        return 1
+    fi
+
+    mapfile -t manifest_entries < "$manifest" || return 1
+    mapfile -t checksum_entries < "$checksums" || return 1
+
+    if (( ${#manifest_entries[@]} != ${#RECOVERY_FILES[@]} )); then
+        log_error "Recovery manifest entry count mismatch."
+        return 1
+    fi
+
+    # Preflight every approved target before modifying the filesystem.
+    for index in "${!RECOVERY_FILES[@]}"; do
+        file="${RECOVERY_FILES[$index]}"
+        expected_entry="${manifest_entries[$index]}"
+
+        validate_restore_target "$file" || return 1
+
+        case "$expected_entry" in
+            "PRESENT $file")
+                backup_source="$RECOVERY_DIR$file"
+
+                validate_recovery_ancestors \
+                    "$(dirname -- "$backup_source")" || return 1
+
+                if [[ ! -f "$backup_source" ||
+                      -L "$backup_source" ]]; then
+                    log_error "Missing recovery backup: $file"
+                    return 1
+                fi
+
+                ((present_count += 1))
+                ;;
+
+            "ABSENT $file")
+                ;;
+
+            *)
+                log_error "Invalid recovery manifest entry: $file"
+                return 1
+                ;;
+        esac
+    done
+
+    if (( ${#checksum_entries[@]} != present_count )); then
+        log_error "Recovery checksum entry count mismatch."
+        return 1
+    fi
+
+    # Require exactly one checksum entry for each PRESENT file.
+    for index in "${!RECOVERY_FILES[@]}"; do
+        file="${RECOVERY_FILES[$index]}"
+
+        if [[ "${manifest_entries[$index]}" != "PRESENT $file" ]]; then
+            continue
+        fi
+
+        checksum_entry="${checksum_entries[$checksum_index]}"
+
+        expected_checksum="${checksum_entry:0:64}"
+
+        if [[ ! "$expected_checksum" =~ ^[[:xdigit:]]{64}$ ||
+              "${checksum_entry:64:2}" != "  " ||
+              "${checksum_entry:66}" != "${file#/}" ]]; then
+            log_error "Invalid recovery checksum entry: $file"
+            return 1
+        fi
+
+        ((checksum_index += 1))
+    done
+
+    # Verify backup integrity when original runtime files existed.
+    # An entirely fresh installation may have zero PRESENT entries.
+    if (( present_count > 0 )); then
+        if ! (
+            cd "$RECOVERY_DIR" &&
+            sha256sum -c --status files.sha256
+        ); then
+            log_error "External Agent backup integrity verification failed."
+            return 1
+        fi
+    else
+        # The earlier checksum count validation requires zero entries.
+        # Also ensure the checksum manifest contains no hidden data.
+        if [[ -s "$checksums" ]]; then
+            log_error "Unexpected checksum data for fresh installation."
+            return 1
+        fi
+
+        log_info "No previous external runtime files require checksum verification."
+    fi
+
+    # Apply the previously validated recovery manifest.
+    for index in "${!RECOVERY_FILES[@]}"; do
+        file="${RECOVERY_FILES[$index]}"
+        state="${manifest_entries[$index]%% *}"
+
+        # Recheck targets before modifying them.
+        validate_restore_target "$file" || return 1
+
+        case "$state" in
+            PRESENT)
+                backup_source="$RECOVERY_DIR$file"
+
+                mkdir -p -- "$(dirname -- "$file")" || return 1
+
+                cp -p -- "$backup_source" "$file" || return 1
+                ;;
+
+            ABSENT)
+                rm -f -- "$file" || return 1
+                ;;
+        esac
+    done
+
+    RECOVERY_STATUS="RESTORED"
+
+    log_info "External Agent runtime files restored."
+}
+# Capture the existing installation state before upgrading.
+# Capture the original Agent installation and systemd state.
+begin_agent_transaction() {
+    local load_state
+    local enable_state
+
+    if [[ -e "$AGENT_INSTALL_DIR" || -L "$AGENT_INSTALL_DIR" ]]; then
+        if [[ ! -d "$AGENT_INSTALL_DIR" ||
+              -L "$AGENT_INSTALL_DIR" ]]; then
+            log_error "Existing Agent installation path is unsafe."
+            return 1
+        fi
+
+        AGENT_SOFTWARE_WAS_PRESENT="true"
+    else
+        AGENT_SOFTWARE_WAS_PRESENT="false"
+    fi
+
+    load_state="$(
+        systemctl show \
+            --property=LoadState \
+            --value infraguard-agent.service
+    )" || return 1
+
+    case "$load_state" in
+        loaded)
+            AGENT_SERVICE_WAS_INSTALLED="true"
+            ;;
+        not-found)
+            AGENT_SERVICE_WAS_INSTALLED="false"
+            ;;
+        *)
+            log_error "Unsupported original Agent unit state: $load_state"
+            return 1
+            ;;
+    esac
+
+    if systemctl is-active --quiet infraguard-agent.service; then
+        AGENT_SERVICE_WAS_ACTIVE="true"
+    else
+        AGENT_SERVICE_WAS_ACTIVE="false"
+    fi
+
+    if [[ "$AGENT_SERVICE_WAS_INSTALLED" == "false" ]]; then
+        AGENT_SERVICE_WAS_ENABLED="false"
+    else
+        enable_state="$(
+            systemctl is-enabled infraguard-agent.service 2>/dev/null
+        )" || true
+
+        case "$enable_state" in
+            enabled)
+                AGENT_SERVICE_WAS_ENABLED="true"
+                ;;
+            disabled)
+                AGENT_SERVICE_WAS_ENABLED="false"
+                ;;
+            *)
+                log_error "Unsupported Agent enable state: $enable_state"
+                return 1
+                ;;
+        esac
+    fi
+
+    # Backup must complete before any transactional changes begin.
+    if ! backup_external_runtime; then
+        log_error "Agent transaction preparation failed."
+
+        if [[ -n "$RECOVERY_DIR" ]]; then
+            log_error "Incomplete recovery data preserved: $RECOVERY_DIR"
+        fi
+
+        return 1
+    fi
+
+    TRANSACTION_STARTED="true"
+
+    log_info "Agent installation transaction prepared."
+}
+# Install the Agent's runtime time synchronization components.
+install_time_sync_runtime() {
+    local runtime_source="$AGENT_INSTALL_DIR/infraguard-time-sync/time_sync.sh"
+    local runtime_target_dir="/usr/local/lib/infraguard-time-sync"
+    local runtime_target="$runtime_target_dir/time_sync.sh"
+
+    local unit_source="$AGENT_INSTALL_DIR/systemd/infraguard-time-sync.service"
+    local unit_target="/etc/systemd/system/infraguard-time-sync.service"
+
+    if [[ ! -f "$runtime_source" || -L "$runtime_source" ]]; then
+        log_error "Invalid runtime time-sync source: $runtime_source"
+        return 1
+    fi
+
+    if [[ ! -f "$unit_source" || -L "$unit_source" ]]; then
+        log_error "Invalid runtime time-sync unit: $unit_source"
+        return 1
+    fi
+
+    install -d -o root -g root -m 0755 \
+        "$runtime_target_dir" || return 1
+
+    install -o root -g root -m 0755 \
+        "$runtime_source" "$runtime_target" || return 1
+
+    install -o root -g root -m 0644 \
+        "$unit_source" "$unit_target" || return 1
+
+    systemctl daemon-reload || return 1
+
+    log_info "Agent runtime time synchronization installed."
+}
 log_message() {
     local level="$1"
     local message="$2"
@@ -82,26 +535,23 @@ require_root() {
     fi
 }
 
+# Execute an installation step and recover a failed transaction.
 run_step() {
     local step_name="$1"
+    local exit_code=0
+
     shift
 
     CURRENT_STEP="$step_name"
 
     log_step "$step_name started."
 
-    local exit_code=0
-
     if "$@"; then
-        exit_code=0
-    else
-        exit_code=$?
-    fi
-
-    if [[ "$exit_code" -eq 0 ]]; then
         log_info "$step_name completed successfully."
         CURRENT_STEP=""
         return 0
+    else
+        exit_code=$?
     fi
 
     log_error "$step_name failed."
@@ -109,6 +559,17 @@ run_step() {
 
     report_installation_failure "$exit_code"
 
+    if [[ "$TRANSACTION_STARTED" == "true" &&
+          "$ROLLBACK_ATTEMPTED" == "false" ]]; then
+
+        if rollback_agent_transaction; then
+            log_info "Automatic Agent recovery completed."
+        else
+            log_error "Automatic Agent recovery was incomplete."
+        fi
+    fi
+
+    # Preserve the original installation failure code.
     return "$exit_code"
 }
 
@@ -122,6 +583,11 @@ report_installation_failure() {
     log_error "Staging directory: ${STAGING_DIR:-none}"
     log_error "Backup status: $BACKUP_STATUS"
     log_error "Backup directory: ${BACKUP_DIR:-none}"
+    log_error "Transaction started: $TRANSACTION_STARTED"
+    log_error "Recovery status: $RECOVERY_STATUS"
+    log_error "Recovery directory: ${RECOVERY_DIR:-none}"
+    log_error "Rollback attempted: $ROLLBACK_ATTEMPTED"
+    log_error "Rollback succeeded: $ROLLBACK_SUCCEEDED"
 }
 
 detect_package_manager() {
@@ -288,124 +754,199 @@ create_agent_account() {
     echo "Created Agent user: $AGENT_USER"
 }
 
+# Prepare Agent software, configuration, and persistent state directories.
 create_directories() {
     install -d \
         -o root \
         -g root \
         -m 0755 \
-        "$(dirname "$AGENT_INSTALL_DIR")"
+        "$(dirname "$AGENT_INSTALL_DIR")" || return 1
 
     install -d \
         -o "$AGENT_USER" \
         -g "$AGENT_GROUP" \
         -m 0750 \
-        "$AGENT_CONFIG_DIR"
+        "$AGENT_CONFIG_DIR" || return 1
 
     install -d \
         -o "$AGENT_USER" \
         -g "$AGENT_GROUP" \
         -m 0750 \
-        "$AGENT_STATE_DIR"
+        "$AGENT_STATE_DIR" || return 1
+
+    log_info "Agent directories prepared."
 }
 
+# Download the versioned Agent release package.
 download_package() {
     if [[ -z "$AGENT_PACKAGE_URL" ]]; then
-        echo "ERROR: AGENT_PACKAGE_URL is not set." >&2
+        log_error "AGENT_PACKAGE_URL is not configured."
         return 1
     fi
 
-    TEMP_DIR="$(mktemp -d)"
+    TEMP_DIR="$(mktemp -d)" || return 1
 
-    echo "Downloading Agent package..."
+    log_info "Downloading Agent package."
 
     curl \
         --fail \
         --silent \
         --show-error \
         --location \
+        --connect-timeout 15 \
+        --max-time 180 \
         --output "$TEMP_DIR/$PACKAGE_NAME" \
-        "$AGENT_PACKAGE_URL/$PACKAGE_NAME"
+        "$AGENT_PACKAGE_URL/$PACKAGE_NAME" || return 1
 
-    echo "Package downloaded."
+    if [[ ! -s "$TEMP_DIR/$PACKAGE_NAME" ]]; then
+        log_error "Downloaded Agent package is empty."
+        return 1
+    fi
+
+    log_info "Agent package downloaded."
 }
 
+# Validate archive structure and member types before extraction.
 validate_package() {
     local package_file="$TEMP_DIR/$PACKAGE_NAME"
     local expected_root="infraguard-agent-${AGENT_VERSION}"
 
-    if ! tar -tzf "$package_file" >/dev/null 2>&1; then
-        echo "ERROR: Agent package is not a valid archive." >&2
+    if [[ ! -f "$package_file" || -L "$package_file" ]]; then
+        log_error "Agent package is missing or invalid."
         return 1
     fi
 
-    if ! tar -tzf "$package_file" |
-        grep -Fx "$expected_root/VERSION" >/dev/null; then
-        echo "ERROR: Agent package has an invalid structure." >&2
-        return 1
-    fi
+    # Python's tarfile reader lets us reject unsafe archive members
+    # before GNU tar extracts the package.
+    python3 - "$package_file" "$expected_root" <<'PY'
+import sys
+import tarfile
+from pathlib import PurePosixPath
 
-    echo "Package validation: OK"
+archive_path, expected_root = sys.argv[1:]
+seen = set()
+version_found = False
+
+try:
+    with tarfile.open(archive_path, "r:gz") as archive:
+        members = archive.getmembers()
+
+        if not members:
+            raise ValueError("Empty Agent package")
+
+        for member in members:
+            name = member.name
+            path = PurePosixPath(name)
+            parts = name.split("/")
+
+            if (
+                not name
+                or name.startswith("/")
+                or "\\" in name
+                or any(part in ("", ".", "..") for part in parts)
+            ):
+                # Permit a conventional trailing slash on directories.
+                if not (
+                    member.isdir()
+                    and name.endswith("/")
+                    and all(
+                        part not in ("", ".", "..")
+                        for part in name[:-1].split("/")
+                    )
+                ):
+                    raise ValueError(f"Unsafe archive path: {name}")
+
+            if path.parts[0] != expected_root:
+                raise ValueError(f"Unexpected package root: {name}")
+
+            if not (member.isfile() or member.isdir()):
+                raise ValueError(f"Unsupported archive member: {name}")
+
+            normalized = str(path)
+
+            if normalized in seen:
+                raise ValueError(f"Duplicate archive member: {name}")
+
+            seen.add(normalized)
+
+            if normalized == f"{expected_root}/VERSION":
+                if not member.isfile():
+                    raise ValueError("VERSION is not a regular file")
+                version_found = True
+
+        if not version_found:
+            raise ValueError("Agent VERSION file is missing")
+
+except (tarfile.TarError, OSError, ValueError) as error:
+    print(f"ERROR: Invalid Agent package: {error}", file=sys.stderr)
+    sys.exit(1)
+PY
 }
 
+# Extract, validate, and stage Agent software before activation.
 prepare_staging_install() {
     local extracted_dir="$TEMP_DIR/infraguard-agent-${AGENT_VERSION}"
+    local staging_candidate="$AGENT_INSTALL_DIR.new.$$"
 
-    echo "Preparing new Agent installation..."
+    log_info "Preparing new Agent installation."
 
-    tar \
-        -xzf "$TEMP_DIR/$PACKAGE_NAME" \
-        -C "$TEMP_DIR"
-
-    if [[ ! -d "$extracted_dir" ]]; then
-        echo "ERROR: Extracted Agent directory not found." >&2
+    if [[ -e "$staging_candidate" || -L "$staging_candidate" ]]; then
+        log_error "Staging destination already exists: $staging_candidate"
         return 1
     fi
 
-    if [[ ! -f "$extracted_dir/VERSION" ]]; then
-        echo "ERROR: Agent VERSION file is missing." >&2
+    tar -xzf "$TEMP_DIR/$PACKAGE_NAME" \
+        -C "$TEMP_DIR" || return 1
+
+    if [[ ! -d "$extracted_dir" || -L "$extracted_dir" ]]; then
+        log_error "Extracted Agent directory is invalid."
+        return 1
+    fi
+
+    if [[ ! -f "$extracted_dir/VERSION" ||
+          -L "$extracted_dir/VERSION" ]]; then
+        log_error "Agent VERSION file is missing or invalid."
         return 1
     fi
 
     if [[ "$(cat "$extracted_dir/VERSION")" != "$AGENT_VERSION" ]]; then
-        echo "ERROR: Agent version mismatch." >&2
+        log_error "Agent version mismatch."
         return 1
     fi
 
-    STAGING_DIR="$AGENT_INSTALL_DIR.new.$$"
+    mkdir -- "$staging_candidate" || return 1
+    STAGING_DIR="$staging_candidate"
 
-    rm -rf "$STAGING_DIR"
-    mkdir -p "$STAGING_DIR"
+    cp -a -- "$extracted_dir/." "$STAGING_DIR/" || return 1
 
-    cp -a \
-        "$extracted_dir/." \
-        "$STAGING_DIR/"
+    chown -R root:root -- "$STAGING_DIR" || return 1
 
-    chown -R root:root "$STAGING_DIR"
+    find "$STAGING_DIR" -type d \
+        -exec chmod 755 {} + || return 1
 
-    find "$STAGING_DIR" \
-        -type d \
-        -exec chmod 755 {} +
+    find "$STAGING_DIR" -type f \
+        -exec chmod 644 {} + || return 1
 
-    find "$STAGING_DIR" \
-        -type f \
-        -exec chmod 644 {} +
+    find "$STAGING_DIR" -type f -name '*.sh' \
+        -exec chmod 755 {} + || return 1
 
-    find "$STAGING_DIR" \
-        -type f \
-        -name '*.sh' \
-        -exec chmod 755 {} +
-
-    echo "Staging installation prepared."
+    log_info "Agent staging installation prepared."
 }
 
+# Restore the previous Agent software when a valid backup exists.
 rollback_installation() {
+    if [[ -z "$BACKUP_DIR" || ! -d "$BACKUP_DIR" ]]; then
+        log_error "Rollback unavailable: previous software backup is missing."
+        return 1
+    fi
+
     log_info "Restoring previous Agent installation."
 
-    rm -rf "$AGENT_INSTALL_DIR"
+    if [[ -e "$AGENT_INSTALL_DIR" ]]; then
+        rm -rf -- "$AGENT_INSTALL_DIR" || return 1
+    fi
 
-    if mv \
-        "$BACKUP_DIR" \
-        "$AGENT_INSTALL_DIR"; then
+    if mv -- "$BACKUP_DIR" "$AGENT_INSTALL_DIR"; then
         BACKUP_DIR=""
         BACKUP_STATUS="RESTORED"
 
@@ -416,93 +957,462 @@ rollback_installation() {
     log_error "Failed to restore previous Agent installation."
     return 1
 }
+# Remove software created by a failed fresh installation.
+rollback_fresh_installation() {
+    if [[ "$AGENT_SOFTWARE_WAS_PRESENT" != "false" ]]; then
+        log_error "Fresh-install cleanup refused: previous software existed."
+        return 1
+    fi
 
+    if [[ -L "$AGENT_INSTALL_DIR" ]]; then
+        log_error "Fresh-install cleanup refused: installation path is a symlink."
+        return 1
+    fi
+
+    if [[ -d "$AGENT_INSTALL_DIR" ]]; then
+        rm -rf -- "$AGENT_INSTALL_DIR" || return 1
+    fi
+
+    AGENT_SOFTWARE_ACTIVATED="false"
+
+    log_info "Failed fresh Agent software installation removed."
+}
+# Restore the Agent service to its original state.
+restore_agent_service_state() {
+    local result=0
+
+    systemctl daemon-reload || return 1
+
+    if [[ "$AGENT_SERVICE_WAS_INSTALLED" == "false" ]]; then
+        if systemctl is-active --quiet infraguard-agent.service; then
+            log_error "Agent service remains active after rollback."
+            return 1
+        fi
+
+        if systemctl is-enabled --quiet infraguard-agent.service; then
+            log_error "Agent service remains enabled after rollback."
+            return 1
+        fi
+
+        log_info "Original Agent service was absent; inactive state restored."
+        return 0
+    fi
+
+    if [[ "$AGENT_SERVICE_WAS_ENABLED" == "true" ]]; then
+        systemctl enable infraguard-agent.service || result=1
+    elif [[ "$AGENT_SERVICE_WAS_ENABLED" == "false" ]]; then
+        systemctl disable infraguard-agent.service || result=1
+    else
+        log_error "Original Agent enablement state is unknown."
+        return 1
+    fi
+
+    if [[ "$AGENT_SERVICE_WAS_ACTIVE" == "true" ]]; then
+        systemctl restart infraguard-agent.service || result=1
+    elif [[ "$AGENT_SERVICE_WAS_ACTIVE" == "false" ]]; then
+        systemctl stop infraguard-agent.service || result=1
+    else
+        log_error "Original Agent active state is unknown."
+        return 1
+    fi
+
+    if (( result != 0 )); then
+        log_error "Previous Agent service state restoration failed."
+        return 1
+    fi
+
+    log_info "Previous Agent service state restored."
+}
+# Coordinate recovery of software, runtime files, and service state.
+rollback_agent_transaction() {
+    local result=0
+
+    if [[ "$TRANSACTION_STARTED" != "true" ]]; then
+        log_error "Agent rollback refused: transaction was not started."
+        return 1
+    fi
+
+    ROLLBACK_ATTEMPTED="true"
+
+    log_info "Beginning Agent installation transaction rollback."
+
+    # Stop the potentially activated Agent.
+    # A missing unit on a fresh installation is not itself a rollback failure.
+    if [[ "$AGENT_SERVICE_WAS_INSTALLED" == "true" ]]; then
+        systemctl stop infraguard-agent.service || result=1
+    elif [[ "$AGENT_SERVICE_WAS_INSTALLED" == "false" ]]; then
+        if systemctl is-active --quiet infraguard-agent.service; then
+            systemctl stop infraguard-agent.service || result=1
+        fi
+    else
+        log_error "Original Agent service state is unknown."
+        result=1
+    fi
+
+    if [[ "$AGENT_SOFTWARE_WAS_PRESENT" == "true" ]]; then
+        if [[ "$BACKUP_STATUS" == "CREATED" ]]; then
+            rollback_installation || result=1
+        elif [[ "$BACKUP_STATUS" != "NOT_CREATED" &&
+                "$BACKUP_STATUS" != "RESTORED" ]]; then
+            log_error "Unexpected software backup state."
+            result=1
+        fi
+    else
+        rollback_fresh_installation || result=1
+    fi
+    # Undo enablement introduced by a failed fresh installation.
+    # Do this before restoring the originally absent unit file.
+    if [[ "$AGENT_SERVICE_WAS_INSTALLED" == "false" ]]; then
+        systemctl disable infraguard-agent.service || result=1
+    fi
+    if [[ "$RECOVERY_STATUS" == "CREATED" ]]; then
+        restore_external_runtime || result=1
+    else
+        log_error "External runtime recovery data is unavailable."
+        result=1
+    fi
+
+    # Do not reactivate a service if software or runtime recovery failed.
+    if (( result == 0 )) &&
+    [[ "$RECOVERY_STATUS" == "RESTORED" ]]; then
+        restore_agent_service_state || result=1
+    else
+        log_error "Service restoration skipped: rollback is incomplete."
+        result=1
+    fi
+
+    if (( result != 0 )); then
+        log_error "Agent rollback is incomplete. Manual recovery may be required."
+        return 1
+    fi
+
+    ROLLBACK_SUCCEEDED="true"
+
+    log_info "Agent installation transaction rolled back successfully."
+}
+# Stage and activate Agent software while retaining the previous version.
 install_package() {
-    prepare_staging_install
+    prepare_staging_install || return 1
 
     BACKUP_DIR="$AGENT_INSTALL_DIR.backup.$$"
 
-    rm -rf "$BACKUP_DIR"
+    if [[ -e "$BACKUP_DIR" || -L "$BACKUP_DIR" ]]; then
+        log_error "Software backup destination already exists: $BACKUP_DIR"
+        return 1
+    fi
 
-    echo "Installing Agent package..."
+    log_info "Installing Agent package."
 
-    if [[ -e "$AGENT_INSTALL_DIR" ]]; then
-        echo "Moving current installation to temporary backup..."
+    if [[ "$AGENT_SOFTWARE_WAS_PRESENT" == "true" ]]; then
+        if ! mv -- "$AGENT_INSTALL_DIR" "$BACKUP_DIR"; then
+            log_error "Failed to preserve previous Agent software."
+            return 1
+        fi
 
-        mv \
-            "$AGENT_INSTALL_DIR" \
-            "$BACKUP_DIR"
         BACKUP_STATUS="CREATED"
     fi
 
-    if ! mv \
-        "$STAGING_DIR" \
-        "$AGENT_INSTALL_DIR"; then
-
+    if ! mv -- "$STAGING_DIR" "$AGENT_INSTALL_DIR"; then
         log_error "Failed to activate new Agent installation."
-
-        if ! rollback_installation; then
-            log_error "CRITICAL: Previous Agent installation could not be restored."
-        fi
-
         return 1
     fi
+
     STAGING_DIR=""
+    AGENT_SOFTWARE_ACTIVATED="true"
 
-    rm -rf "$BACKUP_DIR"
-    BACKUP_DIR=""
-    BACKUP_STATUS="REMOVED"
-
-    echo "Agent package installed."
+    log_info "Agent software activated; previous version retained."
 }
 
+# Initialize Agent identity and credentials while preserving existing state.
 initialize_agent() {
-    echo "Initializing Agent identity and credentials..."
+    local init_script="$AGENT_INSTALL_DIR/agent/init.sh"
+
+    log_info "Initializing Agent identity and credentials."
+
+    if [[ ! -f "$init_script" || -L "$init_script" ]]; then
+        log_error "Agent initialization script is missing or invalid."
+        return 1
+    fi
 
     runuser \
         -u "$AGENT_USER" \
         -- \
         env \
         INFRAGUARD_CONFIG_DIR="$AGENT_CONFIG_DIR" \
-        "$AGENT_INSTALL_DIR/agent/init.sh"
+        "$init_script" || return 1
 
-    echo "Agent identity and credentials initialized."
+    log_info "Agent identity and credentials initialized."
+}
+# Normalize the Master messaging endpoint for Agent HTTP transport.
+# Validate and normalize the Master message endpoint.
+normalize_master_endpoint() {
+    local endpoint="$1"
+    local origin
+    local path
+
+    [[ -n "$endpoint" ]] || {
+        echo "ERROR: Master endpoint is empty." >&2
+        return 1
+    }
+
+    endpoint="${endpoint%/}"
+
+    if [[ ! "$endpoint" =~ ^https?://([^/?#]+)(/[^?#]*)?$ ]]; then
+        echo "ERROR: Invalid Master endpoint URL." >&2
+        return 1
+    fi
+
+    origin="${BASH_REMATCH[1]}"
+    path="${BASH_REMATCH[2]:-}"
+
+    if [[ "$origin" =~ [[:space:]@] ]]; then
+        echo "ERROR: Invalid Master endpoint host." >&2
+        return 1
+    fi
+
+    case "$path" in
+        ""|"/api/v1/messages")
+            ;;
+        *)
+            echo "ERROR: Unsupported Master endpoint path: $path" >&2
+            return 1
+            ;;
+    esac
+
+    printf '%s://%s/api/v1/messages\n' \
+        "${endpoint%%://*}" \
+        "$origin"
+}
+# Configure and secure the Agent runtime configuration.
+configure_runtime() {
+    local config_file="$AGENT_CONFIG_DIR/agent.conf"
+    local normalized_endpoint
+
+    log_info "Configuring Agent runtime."
+
+    if [[ -L "$config_file" ]]; then
+        log_error "Agent configuration path is a symlink."
+        return 1
+    fi
+
+    if [[ -e "$config_file" && ! -f "$config_file" ]]; then
+        log_error "Agent configuration path is not a regular file."
+        return 1
+    fi
+
+    touch -- "$config_file" || return 1
+
+    if [[ -n "$MASTER_ENDPOINT" ]]; then
+        normalized_endpoint="$(
+            normalize_master_endpoint "$MASTER_ENDPOINT"
+        )" || return 1
+
+        if grep -q '^MASTER_ENDPOINT=' "$config_file"; then
+            sed -i \
+                "s|^MASTER_ENDPOINT=.*|MASTER_ENDPOINT=$normalized_endpoint|" \
+                "$config_file" || return 1
+        else
+            printf 'MASTER_ENDPOINT=%s\n' "$normalized_endpoint" \
+                >> "$config_file" || return 1
+        fi
+    fi
+
+    if [[ -n "$RUNTIME_INTERVAL" ]]; then
+        if ! [[ "$RUNTIME_INTERVAL" =~ ^[0-9]+$ ]] ||
+           (( RUNTIME_INTERVAL < 1 )); then
+            log_error "RUNTIME_INTERVAL must be a positive integer."
+            return 1
+        fi
+
+        if grep -q '^RUNTIME_INTERVAL=' "$config_file"; then
+            sed -i \
+                "s|^RUNTIME_INTERVAL=.*|RUNTIME_INTERVAL=$RUNTIME_INTERVAL|" \
+                "$config_file" || return 1
+        else
+            printf 'RUNTIME_INTERVAL=%s\n' "$RUNTIME_INTERVAL" \
+                >> "$config_file" || return 1
+        fi
+    fi
+
+    if [[ -n "$DIAGNOSTIC_INTERVAL" ]]; then
+        if ! [[ "$DIAGNOSTIC_INTERVAL" =~ ^[0-9]+$ ]] ||
+           (( DIAGNOSTIC_INTERVAL < 1 )); then
+            log_error "DIAGNOSTIC_INTERVAL must be a positive integer."
+            return 1
+        fi
+
+        if grep -q '^DIAGNOSTIC_INTERVAL=' "$config_file"; then
+            sed -i \
+                "s|^DIAGNOSTIC_INTERVAL=.*|DIAGNOSTIC_INTERVAL=$DIAGNOSTIC_INTERVAL|" \
+                "$config_file" || return 1
+        else
+            printf 'DIAGNOSTIC_INTERVAL=%s\n' "$DIAGNOSTIC_INTERVAL" \
+                >> "$config_file" || return 1
+        fi
+    fi
+
+    chown -- "$AGENT_USER:$AGENT_GROUP" "$config_file" || return 1
+    chmod 600 -- "$config_file" || return 1
+
+    log_info "Agent runtime configuration prepared."
 }
 
+# Install the Agent systemd service definition.
+install_systemd_unit() {
+    local unit_source="$AGENT_INSTALL_DIR/systemd/infraguard-agent.service"
+    local unit_target="/etc/systemd/system/infraguard-agent.service"
+
+    if [[ ! -f "$unit_source" || -L "$unit_source" ]]; then
+        log_error "Invalid Agent systemd unit source: $unit_source"
+        return 1
+    fi
+
+    install -o root -g root -m 0644 \
+        "$unit_source" "$unit_target" || return 1
+
+    systemctl daemon-reload || return 1
+
+    log_info "Agent systemd unit installed."
+}
+
+# Enable and activate the installed Agent runtime.
+enable_agent_service() {
+    if ! grep -q '^MASTER_ENDPOINT=' "$AGENT_CONFIG_DIR/agent.conf"; then
+        echo "ERROR: MASTER_ENDPOINT is not configured." >&2
+        return 1
+    fi
+
+    systemctl enable infraguard-agent.service || return 1
+
+    if systemctl is-active --quiet infraguard-agent.service; then
+        echo "Restarting existing Agent service..."
+        systemctl restart infraguard-agent.service || return 1
+    else
+        echo "Starting Agent service..."
+        systemctl start infraguard-agent.service || return 1
+    fi
+
+    if ! systemctl is-active --quiet infraguard-agent.service; then
+        echo "ERROR: Agent service is not active after activation." >&2
+        return 1
+    fi
+
+    echo "Agent service activated successfully."
+}
+
+# Remove verified temporary resources while preserving failed recovery data.
 cleanup() {
+    local expected_staging="$AGENT_INSTALL_DIR.new.$$"
+    local expected_backup="$AGENT_INSTALL_DIR.backup.$$"
+
+    # Remove only this installer's staging directory.
     if [[ -n "$STAGING_DIR" && -e "$STAGING_DIR" ]]; then
-        log_info "Removing staging directory."
-        rm -rf "$STAGING_DIR"
+        if [[ "$STAGING_DIR" == "$expected_staging" &&
+              -d "$STAGING_DIR" &&
+              ! -L "$STAGING_DIR" ]]; then
+
+            rm -rf -- "$STAGING_DIR" ||
+                log_error "Failed to remove staging directory."
+        else
+            log_error "Unsafe staging cleanup path: $STAGING_DIR"
+        fi
     fi
 
-    if [[ -n "$BACKUP_DIR" && -e "$BACKUP_DIR" ]]; then
-        log_info "Removing backup directory."
-        rm -rf "$BACKUP_DIR"
+    # Preserve the previous version unless installation succeeded.
+    if [[ -n "$BACKUP_DIR" &&
+          ( -e "$BACKUP_DIR" || -L "$BACKUP_DIR" ) ]]; then
+
+        if [[ "$INSTALL_RESULT" == "SUCCESS" &&
+              "$BACKUP_DIR" == "$expected_backup" &&
+              -d "$BACKUP_DIR" &&
+              ! -L "$BACKUP_DIR" ]]; then
+
+            if rm -rf -- "$BACKUP_DIR"; then
+                BACKUP_DIR=""
+                BACKUP_STATUS="REMOVED"
+            else
+                log_error "Failed to remove software backup."
+            fi
+        else
+            log_error "Preserving software backup: $BACKUP_DIR"
+        fi
     fi
 
-    if [[ -n "$TEMP_DIR" && -d "$TEMP_DIR" ]]; then
-        log_info "Removing temporary workspace."
-        rm -rf "$TEMP_DIR"
+    # The download workspace must be a private temporary directory.
+    if [[ -n "$TEMP_DIR" && -d "$TEMP_DIR" &&
+          ! -L "$TEMP_DIR" ]]; then
+        if [[ "$TEMP_DIR" == /tmp/tmp.* ]]; then
+            rm -rf -- "$TEMP_DIR" ||
+                log_error "Failed to remove temporary workspace."
+        else
+            log_error "Unexpected temporary workspace: $TEMP_DIR"
+        fi
+    fi
+
+    # Preserve external recovery data on any failed installation.
+    if [[ -n "$RECOVERY_DIR" && -d "$RECOVERY_DIR" ]]; then
+        if [[ "$INSTALL_RESULT" == "SUCCESS" &&
+              "$RECOVERY_STATUS" == "CREATED" &&
+              ! -L "$RECOVERY_DIR" &&
+              "$RECOVERY_DIR" == "$AGENT_RECOVERY_ROOT"/external.* ]]; then
+
+            if rm -rf -- "$RECOVERY_DIR"; then
+                RECOVERY_DIR=""
+                RECOVERY_STATUS="REMOVED"
+            else
+                log_error "Failed to remove completed recovery data."
+            fi
+        else
+            log_info "Preserving recovery data: $RECOVERY_DIR"
+        fi
     fi
 }
 
+# Run the complete Agent installation transaction.
 main() {
     trap cleanup EXIT
 
-    require_root
-    create_log_directory
+    require_root || return $?
+    create_log_directory || return $?
 
     log_info "InfraGuard Agent installer started."
     log_info "Version: $AGENT_VERSION"
 
-    run_step "Checking prerequisites" check_prerequisites
-    run_step "Bootstrapping host time synchronization" initialize_time_sync
-    run_step "Creating Agent account" create_agent_account
-    run_step "Creating directories" create_directories
-    run_step "Downloading Agent package" download_package
-    run_step "Validating Agent package" validate_package
-    run_step "Installing Agent package" install_package
-    run_step "Initializing Agent" initialize_agent
+    run_step "Checking prerequisites" check_prerequisites || return $?
+
+    run_step \
+        "Bootstrapping host time synchronization" \
+        initialize_time_sync || return $?
+
+    run_step "Creating Agent account" create_agent_account || return $?
+
+    run_step "Creating directories" create_directories || return $?
+
+    run_step "Downloading Agent package" download_package || return $?
+
+    run_step "Validating Agent package" validate_package || return $?
+
+    run_step \
+        "Preparing Agent installation transaction" \
+        begin_agent_transaction || return $?
+
+    run_step "Installing Agent package" install_package || return $?
+
+    run_step \
+        "Installing runtime time synchronization" \
+        install_time_sync_runtime || return $?
+
+    run_step "Initializing Agent" initialize_agent || return $?
+
+    run_step "Configuring Agent runtime" configure_runtime || return $?
+
+    run_step \
+        "Installing Agent systemd unit" \
+        install_systemd_unit || return $?
+
+    run_step \
+        "Enabling Agent service" \
+        enable_agent_service || return $?
 
     INSTALL_RESULT="SUCCESS"
     CURRENT_STEP=""
