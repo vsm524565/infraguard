@@ -104,6 +104,7 @@ create_enrollment_request_message() {
         "$timestamp" \
         "$payload"
 }
+
 create_diagnostic_result_message() {
 
     local agent_id="$1"
@@ -130,9 +131,9 @@ create_diagnostic_result_message() {
 
     metrics_count=${#RESULT_METRICS[@]}
 
-    for metric in "${!RESULT_METRICS[@]}"; do
+    while IFS= read -r metric; do
 
-        ((current++))
+        ((current += 1))
 
         metric_name_json=$(printf '%s' "$metric" | json_escape)
         metric_value_json=$(printf '%s' "${RESULT_METRICS[$metric]}" | json_escape)
@@ -142,7 +143,7 @@ create_diagnostic_result_message() {
         if (( current < metrics_count )); then
             metrics_json+=","
         fi
-    done
+    done < <(printf '%s\n' "${!RESULT_METRICS[@]}" | LC_ALL=C sort)
 
     local payload
 
@@ -159,6 +160,7 @@ create_diagnostic_result_message() {
         "$timestamp" \
         "$payload"
 }
+
 canonicalize_heartbeat() {
 
     local message_id="$1"
@@ -175,4 +177,27 @@ canonicalize_heartbeat() {
         "$timestamp" \
         "$hostname" \
         "$agent_version"
+}
+
+canonicalize_diagnostic_result() {
+
+    local message_id="$1"
+    local agent_id="$2"
+    local timestamp="$3"
+    local result_component="$4"
+    local result_timestamp="$5"
+    local result_status="$6"
+    local metrics_json="$7"
+
+    printf '%s|%s|%s|%s|%s|%s|%s|%s' \
+        "1" \
+        "diagnostic_result" \
+        "$message_id" \
+        "$agent_id" \
+        "$timestamp" \
+        "$result_component" \
+        "$result_timestamp" \
+        "$result_status"
+
+    printf '|%s' "$metrics_json"
 }

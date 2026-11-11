@@ -18,6 +18,8 @@ source "$SCRIPT_DIR/config/infraguard.conf"
 source "$SCRIPT_DIR/core/results.sh"
 source "$SCRIPT_DIR/formatters/terminal.sh"
 source "$SCRIPT_DIR/formatters/log.sh"
+source "$SCRIPT_DIR/formatters/json.sh"
+source "$SCRIPT_DIR/protocol/json.sh"
 
 # Agent
 source "$SCRIPT_DIR/agent/identity.sh"

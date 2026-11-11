@@ -160,28 +160,68 @@ def verify_message_signature(message):
     if not isinstance(payload, dict):
         return False, "Invalid message payload."
 
-    if message.get("message_type") != "heartbeat":
+    message_type = message.get("message_type")
+
+    if message_type == "heartbeat":
+        required_fields = {
+            "hostname",
+            "agent_version",
+        }
+
+        if not required_fields.issubset(payload):
+            return False, "Missing heartbeat fields."
+
+        canonical_message = "|".join(
+            [
+                str(message.get("protocol_version")),
+                str(message.get("message_type")),
+                str(message.get("message_id")),
+                str(message.get("agent_id")),
+                str(message.get("timestamp")),
+                str(payload["hostname"]),
+                str(payload["agent_version"]),
+            ]
+        )
+
+    elif message_type == "diagnostic_result":
+        result = payload.get("result")
+
+        if not isinstance(result, dict):
+            return False, "Missing diagnostic result."
+
+        required_result_fields = {
+            "component",
+            "timestamp",
+            "status",
+            "metrics",
+        }
+
+        if not required_result_fields.issubset(result):
+            return False, "Missing diagnostic result fields."
+
+        if not isinstance(result["metrics"], dict):
+            return False, "Invalid diagnostic metrics."
+
+        metrics_json = ",".join(
+            f"{json.dumps(str(name))}:{json.dumps(str(value))}"
+            for name, value in result["metrics"].items()
+        )
+        canonical_message = "|".join(
+            [
+                str(message.get("protocol_version")),
+                str(message.get("message_type")),
+                str(message.get("message_id")),
+                str(message.get("agent_id")),
+                str(message.get("timestamp")),
+                str(result["component"]),
+                str(result["timestamp"]),
+                str(result["status"]),
+                metrics_json,
+            ]
+        )
+
+    else:
         return False, "Unsupported message type."
-
-    required_fields = {
-        "hostname",
-        "agent_version",
-    }
-
-    if not required_fields.issubset(payload):
-        return False, "Missing heartbeat fields."
-
-    canonical_message = "|".join(
-        [
-            str(message.get("protocol_version")),
-            str(message.get("message_type")),
-            str(message.get("message_id")),
-            str(message.get("agent_id")),
-            str(message.get("timestamp")),
-            str(payload["hostname"]),
-            str(payload["agent_version"]),
-        ]
-    )
 
     try:
         signature_bytes = base64.b64decode(
@@ -236,6 +276,36 @@ def verify_message_signature(message):
         return False, "Invalid message signature."
 
     return True, None
+
+def handle_diagnostic_result(message):
+    payload = message.get("payload")
+
+    if not isinstance(payload, dict):
+        return False, "Invalid diagnostic payload."
+
+    result = payload.get("result")
+
+    if not isinstance(result, dict):
+        return False, "Missing diagnostic result."
+
+    required_fields = {
+        "component",
+        "timestamp",
+        "status",
+        "metrics",
+    }
+
+    if not required_fields.issubset(result):
+        return False, "Missing diagnostic result fields."
+
+    if not isinstance(result["metrics"], dict):
+        return False, "Invalid diagnostic metrics."
+
+    print("\n=== Verified InfraGuard Diagnostic Result ===")
+    print(json.dumps(message, indent=2))
+
+    return True, None
+
 
 def update_agent_heartbeat(message):
     agent_id = message["agent_id"]
@@ -430,19 +500,33 @@ class InfraGuardHandler(BaseHTTPRequestHandler):
             )
             return
 
-        updated, reason = update_agent_heartbeat(message)
+        message_type = message["message_type"]
 
-        if not updated:
-            self.send_json(
-                500,
-                {
-                    "status": "error",
-                    "reason": reason,
-                },
-            )
-            return
-        print("\n=== Verified InfraGuard Message ===")
-        print(json.dumps(message, indent=2))
+        if message_type == "heartbeat":
+            updated, reason = update_agent_heartbeat(message)
+
+            if not updated:
+                self.send_json(
+                    500,
+                    {
+                        "status": "error",
+                        "reason": reason,
+                    },
+                )
+                return
+
+        elif message_type == "diagnostic_result":
+            accepted, reason = handle_diagnostic_result(message)
+
+            if not accepted:
+                self.send_json(
+                    400,
+                    {
+                        "status": "rejected",
+                        "reason": reason,
+                    },
+                )
+                return
 
         self.send_json(
             200,
@@ -450,6 +534,7 @@ class InfraGuardHandler(BaseHTTPRequestHandler):
                 "status": "accepted",
                 "authenticated": True,
                 "agent_id": message["agent_id"],
+                "message_type": message_type,
             },
         )
 

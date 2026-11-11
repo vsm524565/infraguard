@@ -27,23 +27,19 @@ run_system_checks() {
 
     print_section "CPU"
     check_cpu
-    format_result
-    log_result
+    consume_result
 
     print_section "MEMORY"
     check_memory
-    format_result
-    log_result
+    consume_result
 
     print_section "DISK"
     check_disk
-    format_result
-    log_result
+    consume_result
 
     print_section "PROCESSES"
     check_processes
-    format_result
-    log_result
+    consume_result
 }
 
 
@@ -52,20 +48,23 @@ run_service_checks() {
     print_section "SERVICES"
     check_services
     check_failed_services
+    consume_result
 }
 
 
 run_network_checks() {
     print_section "NETWORK"
     check_network
-    format_result
+    consume_result
 
     print_section "CONNECTIVITY"
     check_connectivity
-    format_result
+    consume_result
 
     print_section "PORTS"
     check_listening_ports
+    consume_result
+
 }
 
 
@@ -116,8 +115,7 @@ run_check() {
         cpu)
             print_section "CPU"
             check_cpu
-            format_result
-            log_result
+            consume_result
             calculate_status "$CPU_STATUS"
             set_exit_code
             ;;
@@ -125,8 +123,7 @@ run_check() {
         memory)
             print_section "MEMORY"
             check_memory
-            format_result
-            log_result           
+            consume_result
             calculate_status "$MEM_STATUS"
             set_exit_code
             ;;
@@ -134,8 +131,7 @@ run_check() {
         disk)
             print_section "DISK"
             check_disk
-            format_result
-            log_result
+            consume_result
             calculate_status "$DISK_STATUS"
             set_exit_code
             ;;
@@ -143,8 +139,7 @@ run_check() {
         processes)
             print_section "PROCESSES"
             check_processes
-            format_result
-            log_result
+            consume_result
             calculate_status "$PROCESS_STATUS"
             set_exit_code
             ;;
@@ -161,8 +156,7 @@ run_check() {
         connectivity)
             print_section "CONNECTIVITY"
             check_connectivity
-            format_result
-            log_result 
+            consume_result
             calculate_status "$CONNECTIVITY_STATUS"
             set_exit_code
             ;;

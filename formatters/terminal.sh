@@ -42,9 +42,24 @@ format_result() {
         network)
             echo "Total Interfaces : ${RESULT_METRICS["total_interfaces"]}"
             echo "Active Interfaces: ${RESULT_METRICS["active_interfaces"]}"
-            echo "Interface        : ${RESULT_METRICS["default_interface"]}"
-            echo "IP Address       : ${RESULT_METRICS["ip_address"]}"
-            echo "Gateway          : ${RESULT_METRICS["default_gateway"]}"
+            echo "IPv4 Addresses   : ${RESULT_METRICS["ipv4_address_count"]}"
+            echo "IPv6 Addresses   : ${RESULT_METRICS["ipv6_address_count"]}"
+            echo "Interfaces       : ${RESULT_METRICS["interfaces"]}"
+            echo "IPv4 Addresses   : ${RESULT_METRICS["ipv4_addresses"]}"
+            echo "IPv6 Addresses   : ${RESULT_METRICS["ipv6_addresses"]}"
+            echo "IPv4 Gateway     : ${RESULT_METRICS["default_ipv4_gateway"]}"
+            echo "IPv4 Interface   : ${RESULT_METRICS["default_ipv4_interface"]}"
+            echo "IPv6 Gateway     : ${RESULT_METRICS["default_ipv6_gateway"]}"
+            echo "IPv6 Interface   : ${RESULT_METRICS["default_ipv6_interface"]}"
+            ;;
+
+        services)
+            echo "Failed Services : ${RESULT_METRICS["failed_services"]}"
+            ;;
+
+        ports)
+            echo "TCP Listening   : ${RESULT_METRICS["tcp_listening"]}"
+            echo "UDP Bound       : ${RESULT_METRICS["udp_bound"]}"
             ;;
 
         connectivity)

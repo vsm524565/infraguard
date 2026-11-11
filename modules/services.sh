@@ -2,36 +2,34 @@
 
 check_service() {
 
-    SERVICE="$1"
+    local service="$1"
+    local current_service_status
 
-    # Check whether the service exists
-    if ! systemctl cat "$SERVICE" >/dev/null 2>&1; then
-        echo "${SERVICE} : NOT INSTALLED"
+    if ! systemctl cat "$service" >/dev/null 2>&1; then
+        echo "${service} : NOT INSTALLED"
         return
     fi
 
-    # Get current service state
-    CURRENT_SERVICE_STATUS=$(systemctl is-active "$SERVICE" 2>/dev/null || true)
+    current_service_status=$(systemctl is-active "$service" 2>/dev/null || true)
 
-    # Display service state
-    case "$CURRENT_SERVICE_STATUS" in
+    case "$current_service_status" in
         active)
-            echo "${SERVICE} : RUNNING"
+            echo "${service} : RUNNING"
             ;;
         inactive)
-            echo "${SERVICE} : STOPPED"
+            echo "${service} : STOPPED"
             ;;
         failed)
-            echo "${SERVICE} : FAILED"
+            echo "${service} : FAILED"
             ;;
         activating)
-            echo "${SERVICE} : STARTING"
+            echo "${service} : STARTING"
             ;;
         deactivating)
-            echo "${SERVICE} : STOPPING"
+            echo "${service} : STOPPING"
             ;;
         *)
-            echo "${SERVICE} : UNKNOWN"
+            echo "${service} : UNKNOWN"
             ;;
     esac
 }
@@ -39,22 +37,35 @@ check_service() {
 
 check_services() {
 
-    for SERVICE in $SERVICES; do
-        check_service "$SERVICE"
+    local service
+
+    for service in $SERVICES; do
+        check_service "$service"
     done
 }
 
 
 check_failed_services() {
 
-    FAILED_SERVICES=$(systemctl --failed --no-legend | wc -l)
+    local failed_services
 
-    if (( FAILED_SERVICES == 0 )); then
+    failed_services=$(systemctl --failed --no-legend | wc -l)
+
+    if (( failed_services == 0 )); then
         SERVICE_STATUS="OK"
     else
         SERVICE_STATUS="CRITICAL"
     fi
 
-    echo "Failed Services : ${FAILED_SERVICES}"
+    echo "Failed Services : ${failed_services}"
     echo "Service Status  : ${SERVICE_STATUS}"
+
+    create_result \
+        "services" \
+        "$RUN_TIMESTAMP" \
+        "$SERVICE_STATUS"
+
+    set_result_metric \
+        "failed_services" \
+        "$failed_services"
 }

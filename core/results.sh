@@ -26,3 +26,9 @@ set_result_metric() {
 
     RESULT_METRICS["$name"]="$value"
 }
+consume_result() {
+
+    format_result
+    log_result
+    format_result_json
+}
