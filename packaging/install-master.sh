@@ -37,7 +37,21 @@ curl \
     "$MASTER_PACKAGE_URL/infraguard-master-${MASTER_VERSION}.tar.gz"
 
 echo "Installer package downloaded."
+# Verify the downloaded archive before extracting executable code.
+if [[ ! "${MASTER_PACKAGE_SHA256:-}" =~ ^[[:xdigit:]]{64}$ ]]; then
+    echo "ERROR: Valid MASTER_PACKAGE_SHA256 is required." >&2
+    exit 1
+fi
 
+if ! printf '%s  %s\n' \
+    "$MASTER_PACKAGE_SHA256" "$INSTALLER_ARCHIVE" |
+    sha256sum --check --status; then
+
+    echo "ERROR: Bootstrap package checksum mismatch." >&2
+    exit 1
+fi
+
+echo "Bootstrap package SHA-256 verified."
 tar \
     -xzf "$INSTALLER_ARCHIVE" \
     -C "$TEMP_DIR"
@@ -50,4 +64,5 @@ fi
 echo "Starting InfraGuard Master installation..."
 
 MASTER_PACKAGE_URL="$MASTER_PACKAGE_URL" \
+MASTER_PACKAGE_SHA256="$MASTER_PACKAGE_SHA256" \
     "$INSTALLER_DIR/installer/install.sh"
