@@ -182,6 +182,44 @@ The installer does not roll back pre-transaction host preparation operations suc
 
 A successful controlled same-version Agent upgrade has been verified on the Ubuntu lab VM. Real failure-injection rollback remains a separate acceptance requirement.
 
+## Master Installer Transaction and Recovery
+
+InfraGuard Master v0.3.0 supports transactional installation
+and same-version upgrades.
+
+### Transaction Protection
+
+- Previous Master software is backed up before replacement.
+- External time-sync runtime files and systemd units are backed up.
+- Existing Master configuration and persistent state are preserved.
+- Original systemd service activation and enablement states are recorded.
+- Installation failures trigger coordinated rollback.
+- Failed recovery preserves diagnostic evidence for investigation.
+- Successful transactions clean up their own temporary recovery artifacts.
+
+### Package Integrity
+
+- The bootstrap requires a trusted MASTER_PACKAGE_SHA256.
+- The archive is verified before extraction or execution.
+- The checksum is passed to the main installer.
+- The main installer independently verifies its downloaded archive.
+- Unsafe archive paths, symlinks, duplicate entries and version
+  mismatches are rejected.
+
+The expected checksum must come from a trusted release record,
+not from the same untrusted HTTP download.
+
+### Verification — November 12, 2026
+
+- 72/72 local regression assertions passed across six suites.
+- Master v0.3.0 same-version upgrade completed successfully.
+- Master systemd service remained active and enabled after upgrade.
+- Agent-to-Master HTTP communication resumed successfully.
+- Eight diagnostic categories remained available.
+- Diagnostic history continued updating after the upgrade.
+- Existing recovery snapshots and independent backup were preserved.
+
+Live rollback failure-injection on a disposable VM remains pending.
 ## Future Deployment Hardening
 
-Future enhancements may include SHA-256 package verification, signed release metadata, HTTPS package transport, release channels, version selection, automated upgrade orchestration, deployment health verification, and service management.
+Future enhancements may include  signed release metadata, HTTPS package transport, release channels, version selection, automated upgrade orchestration, deployment health verification, and service management.

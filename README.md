@@ -33,24 +33,22 @@ InfraGuard/
     ├── 11-roadmap.md
     └── 12-progress-tracker.md
 ```
-
 ## Current Milestone
 
-InfraGuard v0.3.0 — Agent/Master Runtime Integration and Installer Reliability.
+InfraGuard v0.3.0 — Runtime Reliability.
 
-Completed and verified:
-- Authenticated Agent heartbeat and Master liveness processing.
-- Shared diagnostic collection and reporting.
-- Eight diagnostic categories delivered to Master.
-- Persistent diagnostic storage and history.
-- Agent and Master systemd service operation.
-- Agent installer backup, rollback and recovery integration.
-- Controlled Agent same-version upgrade on the Ubuntu test VM.
+Completed:
+- Authenticated Agent-to-Master communication.
+- Eight-category diagnostic reporting and persistence.
+- Agent and Master systemd service integration.
+- Agent and Master installer transaction recovery.
+- SHA-256 verified Master bootstrap and deployment.
+- Controlled Agent and Master same-version upgrade acceptance.
 
-Current priorities:
-- Installer resilience and failure-injection validation on disposable VMs.
-- Automatic reboot and process-failure recovery.
-- Master localhost diagnostics.
-- Log rotation, retention and bounded message history.
+Current focus:
+- Automatic reboot recovery.
+- Process-failure recovery.
+- Log rotation and retention.
+- Bounded diagnostic history.
 
 Controlled remediation remains a future milestone.

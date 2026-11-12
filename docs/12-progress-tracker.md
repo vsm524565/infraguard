@@ -78,6 +78,36 @@ Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
 Runtime Reliability — Reboot Recovery, Process Failure Recovery and Log Retention.
 
 ## Completed Milestones
+
+### Master Installer Transaction and Recovery — November 12, 2026
+
+- [x] Master software backup and rollback.
+- [x] External runtime backup and restoration.
+- [x] Recovery manifest and SHA-256 verification.
+- [x] Original systemd service-state restoration.
+- [x] Fresh-install and upgrade failure handling.
+- [x] Unsafe archive validation.
+- [x] Bootstrap checksum verification before extraction.
+- [x] Installer checksum verification before activation.
+- [x] 72/72 local regression assertions passed.
+- [x] Controlled same-version upgrade on Master VM.
+- [x] Master service active and enabled after upgrade.
+- [x] Agent-to-Master HTTP 200 communication verified.
+- [x] Eight diagnostic categories retained.
+- [x] Diagnostic history continued updating.
+- [x] Existing recovery artifacts and backup preserved.
+
+Validation environment:
+- Master VM: 192.168.56.105
+- Agent VM: 192.168.56.103
+- InfraGuard version: 0.3.0
+
+Remaining:
+- Real failure-injection rollback on disposable VMs.
+- Reboot recovery validation.
+- Process-failure recovery validation.
+- Log and diagnostic retention.
+
 ### Agent Installer Recovery and Runtime Integration — November 2026
 
 - Agent software backup and rollback.

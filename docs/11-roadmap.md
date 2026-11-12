@@ -23,10 +23,19 @@
 - Agent systemd service — deployed and operational.
 - Master systemd service — deployed and operational.
 - Agent installer backup and rollback — local tests and successful upgrade verified.
+- Master receiver and systemd service integration — VM verified.
+- Master installer transactional recovery and rollback.
+- Master bootstrap and installer SHA-256 package verification.
+- Master installer regression — 72/72 assertions passed.
+- Controlled Master v0.3.0 upgrade — VM acceptance passed.
+- Post-upgrade Agent communication and diagnostic persistence verified.
 
 ## In Progress
 
-- Production Master receiver/service integration
+- Runtime Reliability
+  - Process-failure recovery verification.
+  - Log rotation and retention.
+  - Bounded diagnostic and audit history.
 
 ## Next
 
