@@ -96,8 +96,11 @@ Resolved in Agent 0.3.1 (verified on all three Agents the same day):
 - [x] Install success check: the installer watches the service for 15 s (state, main PID, `NRestarts`) and rolls back if it does not stay running.
 - [x] Agent package checksum: bootstrap and installer both require `AGENT_PACKAGE_SHA256`; a wrong checksum is refused before extraction.
 
+Resolved in Master 0.3.1:
+- [x] Master installer uses the same plain copy, `restorecon` on SELinux hosts, and 15 s stability check. Upgrade verified on .105 (Ubuntu); all three Agents reconnected. The SELinux path is unit-tested but not yet run on an SELinux Master.
+
 Open findings from this validation (full list in the lab test sheet):
-- Master installer has the same `cp -a` copy and immediate `is-active` check (not yet seen to fail; Master runs on Ubuntu).
+- `master.conf` keeps `MASTER_VERSION` from the first install (still 0.3.0 after the upgrade); nothing reads it.
 - Default monitored service names are distribution-specific (`cron` vs `crond`, NetworkManager absent on Debian).
 - Agent does not start if no time server is reachable (`Requires=infraguard-time-sync.service`).
 - Enrollment token is printed to the Master service log.

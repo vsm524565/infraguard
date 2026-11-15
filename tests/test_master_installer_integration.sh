@@ -48,6 +48,13 @@ log_step() { :; }
 log_error() { printf 'ERROR: %s\n' "$*" >&2; }
 report_installation_failure() { :; }
 
+# The post-start stability check is tested on its own in
+# test_master_service_activation.sh. Here it only reflects the mocked
+# active state, so activation and rollback flows stay the focus.
+MASTER_SERVICE_SETTLE_SECONDS=15
+INSTALL_LOG="$WORK_DIR/install.log"
+verify_master_service_stable() { [[ "$MOCK_ACTIVE" == "true" ]]; }
+
 pass() {
     printf 'PASS: %s\n' "$1"
     ((passed += 1))

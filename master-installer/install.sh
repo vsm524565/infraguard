@@ -14,7 +14,7 @@ export INFRAGUARD_STATE_DIR
 
 source "$SCRIPT_DIR/time_sync.sh"
 
-MASTER_VERSION="${MASTER_VERSION:-0.3.0}"
+MASTER_VERSION="${MASTER_VERSION:-0.3.1}"
 
 MASTER_USER="infraguard-master"
 MASTER_GROUP="infraguard-master"
@@ -33,6 +33,12 @@ INSTALL_LOG="$MASTER_LOG_DIR/install.log"
 
 PACKAGE_NAME="infraguard-master-${MASTER_VERSION}.tar.gz"
 MASTER_PACKAGE_URL="${MASTER_PACKAGE_URL:-}"
+
+# How long the Master must stay running, with the same process and no
+# automatic restarts, before the installation counts as successful.
+# It must be longer than RestartSec=5 in the unit.
+MASTER_SERVICE_SETTLE_SECONDS="${INFRAGUARD_SERVICE_SETTLE_SECONDS:-15}"
+TIME_SYNC_INSTALL_DIR="/usr/local/lib/infraguard-time-sync"
 
 TEMP_DIR=""
 STAGING_DIR=""
@@ -686,7 +692,11 @@ prepare_staging_install() {
     mkdir -m 0700 -- "$staging_candidate" || return 1
     STAGING_DIR="$staging_candidate"
 
-    cp -a -- "$extracted_dir/." "$STAGING_DIR/" || return 1
+    # Plain recursive copy, not "cp -a": archive mode would also copy
+    # the SELinux label of the /tmp workspace (user_tmp_t). New files
+    # take the label of their destination instead. Ownership and modes
+    # are reset below.
+    cp -R -- "$extracted_dir/." "$STAGING_DIR/" || return 1
 
     chown -R root:root -- "$STAGING_DIR" || return 1
 
@@ -1123,6 +1133,45 @@ install_systemd_unit() {
 }
 
 
+# Return success only when SELinux is enabled (enforcing or permissive).
+selinux_is_enabled() {
+    command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled
+}
+
+
+# Reset installed files to the SELinux labels the policy expects.
+#
+# Unlike the Agent, the Master needs no custom file-context rule: its
+# unit starts /usr/bin/python3, which is already bin_t, so the service
+# runs in unconfined_service_t. receiver.py is only read by Python, and
+# the default /usr/local/lib label (lib_t) is correct for that.
+# restorecon removes any label copied from the /tmp workspace.
+apply_selinux_labels() {
+    local receiver_file="$MASTER_INSTALL_DIR/master/receiver.py"
+    local receiver_label
+
+    if ! selinux_is_enabled; then
+        log_info "SELinux is not enabled; file labeling skipped."
+        return 0
+    fi
+
+    restorecon -R -F -- \
+        "$MASTER_INSTALL_DIR" \
+        "$TIME_SYNC_INSTALL_DIR" \
+        /etc/systemd/system/infraguard-master.service \
+        /etc/systemd/system/infraguard-time-sync.service || return 1
+
+    receiver_label="$(stat -c '%C' -- "$receiver_file")" || return 1
+
+    if [[ "$receiver_label" == *tmp_t* ]]; then
+        log_error "Temporary SELinux label left on $receiver_file: $receiver_label"
+        return 1
+    fi
+
+    log_info "SELinux labels applied ($receiver_file is $receiver_label)."
+}
+
+
 enable_master_service() {
     # Activate the installed Master service on fresh installs and upgrades.
     if [[ ! -f "$MASTER_CONFIG_DIR/master.conf" ]]; then
@@ -1140,12 +1189,88 @@ enable_master_service() {
         systemctl start infraguard-master.service || return 1
     fi
 
-    if ! systemctl is-active --quiet infraguard-master.service; then
-        log_error "Master service is not active after activation."
+    # "is-active" right after start only proves systemd launched the
+    # process; a crash-looping Master also passes it. Watch it for a while.
+    echo "Checking that the Master stays running (${MASTER_SERVICE_SETTLE_SECONDS}s)..."
+
+    if ! verify_master_service_stable; then
+        echo "ERROR: Master service did not stay running. See $INSTALL_LOG" >&2
         return 1
     fi
 
     log_info "Master service activated successfully."
+}
+
+
+# Read one systemd property of a unit, e.g. MainPID or NRestarts.
+service_property() {
+    local unit="$1"
+    local property="$2"
+
+    systemctl show --property="$property" --value -- "$unit"
+}
+
+
+# Copy the latest service journal lines into the install log for RCA.
+log_service_journal() {
+    local unit="$1"
+
+    log_error "Recent journal for $unit:"
+
+    journalctl --unit="$unit" --lines=20 --no-pager \
+        >> "$INSTALL_LOG" 2>&1 ||
+        log_error "Journal could not be read."
+}
+
+
+# Succeed only if the Master stays active with the same main process and
+# no automatic restarts for MASTER_SERVICE_SETTLE_SECONDS.
+# With Restart=on-failure a crashing Master (for example port 8080
+# already in use) shows up as a new MainPID, a higher NRestarts, or a
+# state other than active/running.
+verify_master_service_stable() {
+    local unit="infraguard-master.service"
+    local settle="$MASTER_SERVICE_SETTLE_SECONDS"
+    local initial_pid
+    local initial_restarts
+    local state
+    local pid
+    local restarts
+    local elapsed=0
+
+    if [[ ! "$settle" =~ ^[0-9]+$ ]] || (( settle < 1 )); then
+        log_error "INFRAGUARD_SERVICE_SETTLE_SECONDS must be a positive integer."
+        return 1
+    fi
+
+    initial_pid="$(service_property "$unit" MainPID)" || return 1
+    initial_restarts="$(service_property "$unit" NRestarts)" || return 1
+
+    if [[ ! "$initial_pid" =~ ^[1-9][0-9]*$ ]]; then
+        log_error "Master service has no main process after start."
+        log_service_journal "$unit"
+        return 1
+    fi
+
+    while (( elapsed < settle )); do
+        sleep 1
+        elapsed=$((elapsed + 1))
+
+        state="$(service_property "$unit" ActiveState)/$(service_property "$unit" SubState)"
+        pid="$(service_property "$unit" MainPID)"
+        restarts="$(service_property "$unit" NRestarts)"
+
+        if [[ "$state" != "active/running" ||
+              "$pid" != "$initial_pid" ||
+              "$restarts" != "$initial_restarts" ]]; then
+
+            log_error "Master service is not stable after ${elapsed}s: state=$state pid=$initial_pid->$pid restarts=$initial_restarts->$restarts"
+            log_service_journal "$unit"
+            return 1
+        fi
+    done
+
+    log_info "Master service stayed running for ${settle}s (PID $pid, restarts $restarts)."
 }
 
 report_installation_failure() {
@@ -1308,6 +1433,9 @@ main() {
 
     run_step "Installing Master systemd unit" \
         install_systemd_unit || return $?
+
+    run_step "Applying SELinux file labels" \
+        apply_selinux_labels || return $?
 
     run_step "Enabling Master service" \
         enable_master_service || return $?
