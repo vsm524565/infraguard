@@ -114,3 +114,10 @@ echo "$OUTPUT_FILE"
 echo
 echo "Master package published:"
 echo "$DIST_DIR/$PACKAGE_NAME"
+
+# Print the checksum operators must pass as MASTER_PACKAGE_SHA256.
+# Builds are not byte-for-byte reproducible, so take it from this
+# build, not from an earlier one.
+echo
+echo "Master package SHA-256:"
+sha256sum "$DIST_DIR/$PACKAGE_NAME" | awk '{print $1}'

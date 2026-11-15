@@ -10,7 +10,7 @@ set -o pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/time_sync.sh"
 
-AGENT_VERSION="${AGENT_VERSION:-0.3.0}"
+AGENT_VERSION="${AGENT_VERSION:-0.3.1}"
 
 AGENT_USER="infraguard"
 AGENT_GROUP="infraguard"
@@ -33,6 +33,18 @@ BACKUP_STATUS="NOT_CREATED"
 
 PACKAGE_NAME="infraguard-agent-${AGENT_VERSION}.tar.gz"
 AGENT_PACKAGE_URL="${AGENT_PACKAGE_URL:-}"
+AGENT_PACKAGE_SHA256="${AGENT_PACKAGE_SHA256:-}"
+
+# How long the Agent must stay running, with the same process and no
+# automatic restarts, before the installation counts as successful.
+# It must be longer than RestartSec=5 in the unit, so a crash loop is
+# seen at least once.
+AGENT_SERVICE_SETTLE_SECONDS="${INFRAGUARD_SERVICE_SETTLE_SECONDS:-15}"
+
+# SELinux file-context rule for the Agent service entry point.
+# See apply_selinux_labels() for why it must be bin_t.
+AGENT_SELINUX_ENTRYPOINT_PATTERN='/usr/local/lib/infraguard-agent/agent/runtime\.sh'
+TIME_SYNC_INSTALL_DIR="/usr/local/lib/infraguard-time-sync"
 
 TEMP_DIR=""
 STAGING_DIR=""
@@ -803,7 +815,22 @@ download_package() {
         return 1
     fi
 
-    log_info "Agent package downloaded."
+    # Verify the exact archive downloaded for installation. The
+    # bootstrap checked its own copy; this download is a separate one.
+    if [[ ! "$AGENT_PACKAGE_SHA256" =~ ^[[:xdigit:]]{64}$ ]]; then
+        log_error "Valid AGENT_PACKAGE_SHA256 is required."
+        return 1
+    fi
+
+    if ! printf '%s  %s\n' \
+        "$AGENT_PACKAGE_SHA256" "$TEMP_DIR/$PACKAGE_NAME" |
+        sha256sum --check --status; then
+
+        log_error "Downloaded Agent package checksum mismatch."
+        return 1
+    fi
+
+    log_info "Agent package downloaded and SHA-256 verified."
 }
 
 # Validate archive structure and member types before extraction.
@@ -917,7 +944,11 @@ prepare_staging_install() {
     mkdir -- "$staging_candidate" || return 1
     STAGING_DIR="$staging_candidate"
 
-    cp -a -- "$extracted_dir/." "$STAGING_DIR/" || return 1
+    # Plain recursive copy, not "cp -a": archive mode would also copy
+    # the SELinux label of the /tmp workspace (user_tmp_t), which
+    # systemd refuses to execute. New files take the label of their
+    # destination instead. Ownership and modes are reset below.
+    cp -R -- "$extracted_dir/." "$STAGING_DIR/" || return 1
 
     chown -R root:root -- "$STAGING_DIR" || return 1
 
@@ -1275,6 +1306,90 @@ install_systemd_unit() {
     log_info "Agent systemd unit installed."
 }
 
+# Return success only when SELinux is enabled (enforcing or permissive).
+selinux_is_enabled() {
+    command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled
+}
+
+# Make sure semanage is available; it is not always installed.
+ensure_semanage() {
+    if command -v semanage >/dev/null 2>&1; then
+        return 0
+    fi
+
+    case "$PACKAGE_MANAGER" in
+        dnf|yum)
+            log_info "Installing semanage (policycoreutils-python-utils)."
+            "$PACKAGE_MANAGER" install -y \
+                policycoreutils-python-utils || return 1
+            ;;
+        *)
+            log_error "semanage is required on SELinux hosts but is missing."
+            return 1
+            ;;
+    esac
+
+    if ! command -v semanage >/dev/null 2>&1; then
+        log_error "semanage is still missing after installation."
+        return 1
+    fi
+}
+
+# Give installed files the SELinux labels systemd needs to run the Agent.
+#
+# Two problems were seen on AlmaLinux 10 with SELinux enforcing:
+#   1. Files keeping the /tmp label (user_tmp_t) cannot be executed by
+#      systemd: the unit fails with status 203/EXEC.
+#   2. With the default /usr/local/lib label (lib_t), systemd runs the
+#      Agent in the init_t domain. NoNewPrivileges=true then blocks the
+#      domain change some commands need (hostname -> hostname_t), and
+#      the Agent exits with 126.
+#
+# The fix registers runtime.sh as bin_t, the normal type for program
+# entry points. The service then runs in unconfined_service_t, the
+# standard domain for third-party services, and keeps NoNewPrivileges.
+# The rule is stored in the local SELinux policy, so it survives
+# reinstalls and full relabels (a one-off chcon would not).
+apply_selinux_labels() {
+    local runtime_file="$AGENT_INSTALL_DIR/agent/runtime.sh"
+    local runtime_label
+
+    if ! selinux_is_enabled; then
+        log_info "SELinux is not enabled; file labeling skipped."
+        return 0
+    fi
+
+    ensure_semanage || return 1
+
+    # "-a" adds a new rule; "-m" updates the rule left by an earlier install.
+    if semanage fcontext --list --locallist |
+        awk '{print $1}' |
+        grep -Fxq -- "$AGENT_SELINUX_ENTRYPOINT_PATTERN"; then
+
+        semanage fcontext --modify --type bin_t \
+            "$AGENT_SELINUX_ENTRYPOINT_PATTERN" || return 1
+    else
+        semanage fcontext --add --type bin_t \
+            "$AGENT_SELINUX_ENTRYPOINT_PATTERN" || return 1
+    fi
+
+    # Reset every installed file to the label the policy expects.
+    restorecon -R -F -- \
+        "$AGENT_INSTALL_DIR" \
+        "$TIME_SYNC_INSTALL_DIR" \
+        /etc/systemd/system/infraguard-agent.service \
+        /etc/systemd/system/infraguard-time-sync.service || return 1
+
+    runtime_label="$(stat -c '%C' -- "$runtime_file")" || return 1
+
+    if [[ "$runtime_label" != *:bin_t:* ]]; then
+        log_error "Unexpected SELinux label on $runtime_file: $runtime_label"
+        return 1
+    fi
+
+    log_info "SELinux labels applied ($runtime_file is $runtime_label)."
+}
+
 # Enable and activate the installed Agent runtime.
 enable_agent_service() {
     if ! grep -q '^MASTER_ENDPOINT=' "$AGENT_CONFIG_DIR/agent.conf"; then
@@ -1292,12 +1407,84 @@ enable_agent_service() {
         systemctl start infraguard-agent.service || return 1
     fi
 
-    if ! systemctl is-active --quiet infraguard-agent.service; then
-        echo "ERROR: Agent service is not active after activation." >&2
+    # "is-active" right after start only proves systemd launched the
+    # process; a crash-looping Agent also passes it. Watch it for a while.
+    echo "Checking that the Agent stays running (${AGENT_SERVICE_SETTLE_SECONDS}s)..."
+
+    if ! verify_agent_service_stable; then
+        echo "ERROR: Agent service did not stay running. See $INSTALL_LOG" >&2
         return 1
     fi
 
     echo "Agent service activated successfully."
+}
+
+# Read one systemd property of a unit, e.g. MainPID or NRestarts.
+service_property() {
+    local unit="$1"
+    local property="$2"
+
+    systemctl show --property="$property" --value -- "$unit"
+}
+
+# Copy the latest service journal lines into the install log for RCA.
+log_service_journal() {
+    local unit="$1"
+
+    log_error "Recent journal for $unit:"
+
+    journalctl --unit="$unit" --lines=20 --no-pager \
+        >> "$INSTALL_LOG" 2>&1 ||
+        log_error "Journal could not be read."
+}
+
+# Succeed only if the Agent stays active with the same main process and
+# no automatic restarts for AGENT_SERVICE_SETTLE_SECONDS.
+# With Restart=on-failure a crashing Agent shows up as a new MainPID, a
+# higher NRestarts, or a state other than active/running.
+verify_agent_service_stable() {
+    local unit="infraguard-agent.service"
+    local settle="$AGENT_SERVICE_SETTLE_SECONDS"
+    local initial_pid
+    local initial_restarts
+    local state
+    local pid
+    local restarts
+    local elapsed=0
+
+    if [[ ! "$settle" =~ ^[0-9]+$ ]] || (( settle < 1 )); then
+        log_error "INFRAGUARD_SERVICE_SETTLE_SECONDS must be a positive integer."
+        return 1
+    fi
+
+    initial_pid="$(service_property "$unit" MainPID)" || return 1
+    initial_restarts="$(service_property "$unit" NRestarts)" || return 1
+
+    if [[ ! "$initial_pid" =~ ^[1-9][0-9]*$ ]]; then
+        log_error "Agent service has no main process after start."
+        log_service_journal "$unit"
+        return 1
+    fi
+
+    while (( elapsed < settle )); do
+        sleep 1
+        elapsed=$((elapsed + 1))
+
+        state="$(service_property "$unit" ActiveState)/$(service_property "$unit" SubState)"
+        pid="$(service_property "$unit" MainPID)"
+        restarts="$(service_property "$unit" NRestarts)"
+
+        if [[ "$state" != "active/running" ||
+              "$pid" != "$initial_pid" ||
+              "$restarts" != "$initial_restarts" ]]; then
+
+            log_error "Agent service is not stable after ${elapsed}s: state=$state pid=$initial_pid->$pid restarts=$initial_restarts->$restarts"
+            log_service_journal "$unit"
+            return 1
+        fi
+    done
+
+    log_info "Agent service stayed running for ${settle}s (PID $pid, restarts $restarts)."
 }
 
 # Remove verified temporary resources while preserving failed recovery data.
@@ -1409,6 +1596,10 @@ main() {
     run_step \
         "Installing Agent systemd unit" \
         install_systemd_unit || return $?
+
+    run_step \
+        "Applying SELinux file labels" \
+        apply_selinux_labels || return $?
 
     run_step \
         "Enabling Agent service" \

@@ -9,7 +9,7 @@ set -o pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-AGENT_VERSION="0.3.0"
+AGENT_VERSION="0.3.1"
 PACKAGE_NAME="infraguard-agent-${AGENT_VERSION}.tar.gz"
 
 BUILD_DIR="$PROJECT_ROOT/packaging/build"
@@ -113,3 +113,10 @@ echo "$OUTPUT_FILE"
 echo
 echo "Agent package published:"
 echo "$DIST_DIR/$PACKAGE_NAME"
+
+# Print the checksum operators must pass as AGENT_PACKAGE_SHA256.
+# Builds are not byte-for-byte reproducible, so take it from this
+# build, not from an earlier one.
+echo
+echo "Agent package SHA-256:"
+sha256sum "$DIST_DIR/$PACKAGE_NAME" | awk '{print $1}'

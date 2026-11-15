@@ -7,7 +7,7 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
-AGENT_VERSION="0.3.0"
+AGENT_VERSION="0.3.1"
 AGENT_PACKAGE_URL="${AGENT_PACKAGE_URL:-}"
 
 if [[ "$EUID" -ne 0 ]]; then
@@ -38,6 +38,22 @@ curl \
 
 echo "Installer package downloaded."
 
+# Verify the downloaded archive before extracting executable code.
+if [[ ! "${AGENT_PACKAGE_SHA256:-}" =~ ^[[:xdigit:]]{64}$ ]]; then
+    echo "ERROR: Valid AGENT_PACKAGE_SHA256 is required." >&2
+    exit 1
+fi
+
+if ! printf '%s  %s\n' \
+    "$AGENT_PACKAGE_SHA256" "$INSTALLER_ARCHIVE" |
+    sha256sum --check --status; then
+
+    echo "ERROR: Bootstrap package checksum mismatch." >&2
+    exit 1
+fi
+
+echo "Bootstrap package SHA-256 verified."
+
 tar \
     -xzf "$INSTALLER_ARCHIVE" \
     -C "$TEMP_DIR"
@@ -50,4 +66,5 @@ fi
 echo "Starting InfraGuard Agent installation..."
 
 AGENT_PACKAGE_URL="$AGENT_PACKAGE_URL" \
+AGENT_PACKAGE_SHA256="$AGENT_PACKAGE_SHA256" \
     "$INSTALLER_DIR/installer/install.sh"

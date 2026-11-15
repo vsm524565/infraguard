@@ -85,16 +85,19 @@ Environment: Master 192.168.56.105 (Ubuntu 24.04), Agents 192.168.56.103 (Ubuntu
 
 - [x] Master v0.3.0 upgrade with SHA-256 verified bootstrap; existing Agent reconnected.
 - [x] Debian 13 Agent install, enrollment and eight-category diagnostic persistence.
-- [-] AlmaLinux 10.2 Agent install, enrollment and diagnostics — works only after a manual SELinux relabel (`restorecon`, then `chcon -t bin_t` on `agent/runtime.sh`).
+- [x] AlmaLinux 10.2 Agent install, enrollment and diagnostics — 0.3.0 needed a manual SELinux relabel; 0.3.1 installs with SELinux enforcing and no manual steps.
 - [x] Offline detection and recovery via manual `fleet_liveness.sh` run.
 - [x] Agent survives Master outage (curl exit 7, runtime continues).
 - [x] SIGKILL process recovery and reboot recovery on Ubuntu 26.04, Debian 13 and AlmaLinux 10.2.
 - [x] AlmaLinux SELinux relabel survives reboot (`runtime.sh` stays `bin_t`, Agent runs as `unconfined_service_t`); it is still lost on reinstall.
 
+Resolved in Agent 0.3.1 (verified on all three Agents the same day):
+- [x] SELinux labels: plain copy instead of `cp -a`, a `semanage fcontext` rule labels `agent/runtime.sh` as `bin_t`, then `restorecon`. AlmaLinux installs with no manual steps; the Agent runs as `unconfined_service_t` and `NoNewPrivileges` stays on.
+- [x] Install success check: the installer watches the service for 15 s (state, main PID, `NRestarts`) and rolls back if it does not stay running.
+- [x] Agent package checksum: bootstrap and installer both require `AGENT_PACKAGE_SHA256`; a wrong checksum is refused before extraction.
+
 Open findings from this validation (full list in the lab test sheet):
-- Installers keep `/tmp` SELinux labels; Agent cannot start on RHEL-family systems without manual relabel.
-- Agent installer reports success while the service is crash-looping.
-- Agent bootstrap does not verify the package checksum.
+- Master installer has the same `cp -a` copy and immediate `is-active` check (not yet seen to fail; Master runs on Ubuntu).
 - Default monitored service names are distribution-specific (`cron` vs `crond`, NetworkManager absent on Debian).
 - Agent does not start if no time server is reachable (`Requires=infraguard-time-sync.service`).
 - Enrollment token is printed to the Master service log.
