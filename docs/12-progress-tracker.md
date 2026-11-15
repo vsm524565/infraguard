@@ -65,7 +65,7 @@ Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
 - [x] Scheduled fleet liveness evaluation — `infraguard-fleet-liveness.timer` every 30 s (Master 0.3.2); registry lock shared with the receiver; online→stale→offline verified on .105.
 - [ ] Log rotation and retention.
 - [ ] Bounded message/audit history.
-- [ ] Controlled heartbeat logging.
+- [-] Controlled heartbeat logging — Agent 0.3.2 done (quiet success path, outage logged once at start and recovery, UTC timestamps, clean stop); services report noise (finding 22) and Master logging (Phase B) remain.
 
 ## Planned
 - [ ] External HTTP/DNS/TLS monitoring
@@ -103,7 +103,13 @@ Resolved in Master 0.3.2:
 - [x] Fleet liveness runs automatically every 30 s; the receiver and the timer share a registry lock so neither overwrites the other.
 - [x] Enrollment token is no longer printed; receiver output is unbuffered so the journal shows it.
 
+Resolved in Agent 0.3.2:
+- [x] Same failure no longer logged as both ERROR and WARN; an outage logs one WARN and one recovery line.
+- [x] Runtime log lines use UTC with a `Z` suffix.
+- [x] A normal stop exits 0 (was 143).
+
 Open findings from this validation (full list in the lab test sheet):
+- The services diagnostic still prints its terminal report into the Agent journal (5 lines per cycle).
 - `master.conf` keeps `MASTER_VERSION` from the first install (still 0.3.0 after the upgrade); nothing reads it.
 - Default monitored service names are distribution-specific (`cron` vs `crond`, NetworkManager absent on Debian).
 - Agent does not start if no time server is reachable (`Requires=infraguard-time-sync.service`).
