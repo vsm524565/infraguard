@@ -1,0 +1,16 @@
+[Unit]
+Description=InfraGuard Fleet Liveness Evaluation
+Documentation=file:///usr/local/lib/infraguard-master/master/fleet_liveness.sh
+After=infraguard-master.service
+
+[Service]
+Type=oneshot
+User=infraguard-master
+Group=infraguard-master
+
+# Same state directory the receiver uses.
+EnvironmentFile=/etc/infraguard-master/master.conf
+ExecStart=/usr/local/lib/infraguard-master/master/fleet_liveness.sh
+
+NoNewPrivileges=true
+PrivateTmp=true

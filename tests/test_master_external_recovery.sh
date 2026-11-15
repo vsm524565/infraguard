@@ -14,6 +14,9 @@ MASTER_RECOVERY_ROOT="$TEST_ROOT/installer-recovery/recovery"
 MASTER_TIME_SYNC_SCRIPT="$TEST_ROOT/runtime/time_sync.sh"
 MASTER_TIME_SYNC_UNIT="$TEST_ROOT/systemd/time-sync.service"
 MASTER_SYSTEMD_UNIT="$TEST_ROOT/systemd/master.service"
+# Absent before the first install of the fleet liveness timer (0.3.2).
+MASTER_LIVENESS_SERVICE_UNIT="$TEST_ROOT/systemd/fleet-liveness.service"
+MASTER_LIVENESS_TIMER_UNIT="$TEST_ROOT/systemd/fleet-liveness.timer"
 
 EXTERNAL_BACKUP_DIR=""
 EXTERNAL_BACKUP_READY="false"
@@ -109,6 +112,13 @@ grep -Fxq "PRESENT $MASTER_TIME_SYNC_UNIT" \
 grep -Fxq "PRESENT $MASTER_SYSTEMD_UNIT" \
     "$EXTERNAL_BACKUP_DIR/files.manifest"
 
+# Upgrade from a Master without the timer: its units are recorded absent.
+grep -Fxq "ABSENT $MASTER_LIVENESS_SERVICE_UNIT" \
+    "$EXTERNAL_BACKUP_DIR/files.manifest"
+
+grep -Fxq "ABSENT $MASTER_LIVENESS_TIMER_UNIT" \
+    "$EXTERNAL_BACKUP_DIR/files.manifest"
+
 cmp "$MASTER_TIME_SYNC_SCRIPT" \
     "$EXTERNAL_BACKUP_DIR$MASTER_TIME_SYNC_SCRIPT"
 
@@ -126,6 +136,10 @@ echo "=== TEST 2: RESTORE MODIFIED FILES ==="
 printf 'updated time sync\n' > "$MASTER_TIME_SYNC_SCRIPT"
 printf 'updated time sync unit\n' > "$MASTER_TIME_SYNC_UNIT"
 printf 'updated master unit\n' > "$MASTER_SYSTEMD_UNIT"
+
+# The upgrade also adds the fleet liveness units.
+printf 'new liveness service\n' > "$MASTER_LIVENESS_SERVICE_UNIT"
+printf 'new liveness timer\n' > "$MASTER_LIVENESS_TIMER_UNIT"
 
 # Confirm the files actually changed.
 if cmp -s "$MASTER_TIME_SYNC_SCRIPT" \
@@ -158,6 +172,10 @@ cmp "$MASTER_TIME_SYNC_UNIT" \
 
 cmp "$MASTER_SYSTEMD_UNIT" \
     "$EXTERNAL_BACKUP_DIR$MASTER_SYSTEMD_UNIT"
+
+# Units added by the failed upgrade must be removed again.
+[[ ! -e "$MASTER_LIVENESS_SERVICE_UNIT" ]]
+[[ ! -e "$MASTER_LIVENESS_TIMER_UNIT" ]]
 
 echo "PASS: All modified runtime files restored correctly."
 echo

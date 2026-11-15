@@ -1,0 +1,13 @@
+[Unit]
+Description=Run InfraGuard fleet liveness evaluation every 30 seconds
+
+[Timer]
+# First run shortly after boot, then 30 s after each run starts.
+# 30 s keeps detection well inside the 120 s online and 300 s stale
+# thresholds. A run still in progress is never started twice.
+OnBootSec=60s
+OnUnitActiveSec=30s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

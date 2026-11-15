@@ -62,7 +62,7 @@ Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
 - [x] Process failure recovery — SIGKILL recovery verified on Ubuntu 26.04, Debian 13 and AlmaLinux 10.2.
 - [x] Reboot recovery verification — Agent reconnected to Master after reboot on Debian 13; services active after reboot on Ubuntu and AlmaLinux.
 - [x] Agent continues running during a Master outage and resumes delivery — verified on Debian 13 and Ubuntu 26.04 (same PID through the outage, NRestarts=0).
-- [ ] Scheduled fleet liveness evaluation (stale/offline detection currently runs manually).
+- [x] Scheduled fleet liveness evaluation — `infraguard-fleet-liveness.timer` every 30 s (Master 0.3.2); registry lock shared with the receiver; online→stale→offline verified on .105.
 - [ ] Log rotation and retention.
 - [ ] Bounded message/audit history.
 - [ ] Controlled heartbeat logging.
@@ -99,11 +99,15 @@ Resolved in Agent 0.3.1 (verified on all three Agents the same day):
 Resolved in Master 0.3.1:
 - [x] Master installer uses the same plain copy, `restorecon` on SELinux hosts, and 15 s stability check. Upgrade verified on .105 (Ubuntu); all three Agents reconnected. The SELinux path is unit-tested but not yet run on an SELinux Master.
 
+Resolved in Master 0.3.2:
+- [x] Fleet liveness runs automatically every 30 s; the receiver and the timer share a registry lock so neither overwrites the other.
+- [x] Enrollment token is no longer printed; receiver output is unbuffered so the journal shows it.
+
 Open findings from this validation (full list in the lab test sheet):
 - `master.conf` keeps `MASTER_VERSION` from the first install (still 0.3.0 after the upgrade); nothing reads it.
 - Default monitored service names are distribution-specific (`cron` vs `crond`, NetworkManager absent on Debian).
 - Agent does not start if no time server is reachable (`Requires=infraguard-time-sync.service`).
-- Enrollment token is printed to the Master service log.
+- `fleet_liveness.sh` starts 2–3 Python processes per Agent per run; needs a single pass before large fleets.
 
 ## Completed Milestones
 

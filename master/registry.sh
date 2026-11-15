@@ -7,7 +7,9 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
-MASTER_STATE_DIR="${INFRAGUARD_MASTER_STATE_DIR:-/var/lib/infraguard-master}"
+# INFRAGUARD_MASTER_STATE_DIR wins (tests, manual runs); otherwise use
+# MASTER_STATE_DIR from master.conf, as the receiver does.
+MASTER_STATE_DIR="${INFRAGUARD_MASTER_STATE_DIR:-${MASTER_STATE_DIR:-/var/lib/infraguard-master}}"
 REGISTRY_DIR="$MASTER_STATE_DIR/registry"
 
 initialize_registry() {
@@ -160,10 +162,13 @@ try:
         json.dump(data, file, indent=2)
         file.write("\n")
 
-    master_user = pwd.getpwnam("infraguard-master")
-    master_group = grp.getgrnam("infraguard-master")
+    # Only root can hand the file to the service account (manual runs
+    # with sudo); the service itself already writes as that account.
+    if os.geteuid() == 0:
+        master_user = pwd.getpwnam("infraguard-master")
+        master_group = grp.getgrnam("infraguard-master")
+        os.chown(temp_file, master_user.pw_uid, master_group.gr_gid)
 
-    os.chown(temp_file, master_user.pw_uid, master_group.gr_gid)
     os.chmod(temp_file, 0o600)
 
     os.replace(temp_file, agent_file)

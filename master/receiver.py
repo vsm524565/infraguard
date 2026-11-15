@@ -7,8 +7,10 @@ import json
 import os
 import time
 import base64
+import fcntl
 import subprocess
 import tempfile
+from contextlib import contextmanager
 from uuid import UUID
 
 MASTER_CONFIG_FILE = Path(
@@ -65,6 +67,10 @@ MASTER_PORT = int(
 
 ENROLLMENT_TOKEN_FILE = Path(MASTER_STATE_DIR) / "enrollment" / "token"
 REGISTRY_DIR = Path(MASTER_STATE_DIR) / "registry"
+# Shared with master/fleet_liveness.sh, which takes the same lock with
+# flock(1) before it reads and rewrites a registry record.
+REGISTRY_LOCK_FILE = Path(MASTER_STATE_DIR) / "registry.lock"
+REGISTRY_LOCK_TIMEOUT = 10
 # Persistent storage for authenticated Agent diagnostics.
 DIAGNOSTIC_STORAGE = DiagnosticStorage(
     state_dir=MASTER_STATE_DIR,
@@ -72,6 +78,41 @@ DIAGNOSTIC_STORAGE = DiagnosticStorage(
 )
 
 TOKEN_LIFETIME = 600
+
+
+@contextmanager
+def registry_lock():
+    """Hold the registry lock while a registry record is read and rewritten.
+
+    The receiver (heartbeats, enrollment) and the fleet liveness timer
+    both read, change and write back the same registry/<agent_id> file.
+    Without a lock, one could overwrite the other's change, for example
+    marking an Agent offline seconds after its heartbeat arrived.
+
+    Read access is enough for flock, so the lock file works whether it
+    was created by this service or by an administrator running
+    fleet_liveness.sh as root. Waits at most REGISTRY_LOCK_TIMEOUT
+    seconds so a stuck holder cannot block the receiver forever.
+    """
+    fd = os.open(REGISTRY_LOCK_FILE, os.O_RDONLY | os.O_CREAT, 0o640)
+
+    try:
+        deadline = time.monotonic() + REGISTRY_LOCK_TIMEOUT
+
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("Registry lock timeout")
+                time.sleep(0.05)
+
+        yield
+
+    finally:
+        # Closing the descriptor releases the lock.
+        os.close(fd)
 MAX_CLOCK_SKEW = 300
 
 
@@ -138,6 +179,14 @@ def validate_agent_id(agent_id):
 
 
 def register_agent(message):
+    try:
+        with registry_lock():
+            return _register_agent_locked(message)
+    except (OSError, TimeoutError):
+        return False, "Agent registry is busy."
+
+
+def _register_agent_locked(message):
     agent_id = message["agent_id"]
     payload = message["payload"]
 
@@ -381,6 +430,14 @@ def handle_diagnostic_result(message):
 
 
 def update_agent_heartbeat(message):
+    try:
+        with registry_lock():
+            return _update_agent_heartbeat_locked(message)
+    except (OSError, TimeoutError):
+        return False, "Agent registry is busy."
+
+
+def _update_agent_heartbeat_locked(message):
     agent_id = message["agent_id"]
     agent_file = REGISTRY_DIR / agent_id
 
@@ -626,9 +683,6 @@ class InfraGuardHandler(BaseHTTPRequestHandler):
             )
             return
 
-        print("\n=== InfraGuard Enrollment Request ===")
-        print(json.dumps(message, indent=2))
-
         required_fields = {
             "protocol_version",
             "message_type",
@@ -715,6 +769,11 @@ class InfraGuardHandler(BaseHTTPRequestHandler):
             return
 
         consume_enrollment_token()
+
+        # Audit line only. The request itself is never logged because it
+        # carries the enrollment token; the Agent ID was validated by
+        # register_agent(), so it is safe to print.
+        print(f"Agent enrolled: {message['agent_id']}", flush=True)
 
         self.send_json(
             200,

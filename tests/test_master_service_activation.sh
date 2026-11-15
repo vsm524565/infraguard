@@ -16,6 +16,7 @@ eval "$(
         log_service_journal \
         verify_master_service_stable \
         selinux_is_enabled \
+        ensure_semanage \
         apply_selinux_labels
 
     do
@@ -34,6 +35,10 @@ trap 'rm -rf -- "$WORK_DIR"' EXIT
 
 INSTALL_LOG="$WORK_DIR/install.log"
 MASTER_INSTALL_DIR="$WORK_DIR/infraguard-master"
+MASTER_LIVENESS_SERVICE_UNIT="$WORK_DIR/infraguard-fleet-liveness.service"
+MASTER_LIVENESS_TIMER_UNIT="$WORK_DIR/infraguard-fleet-liveness.timer"
+LIVENESS_SELINUX_ENTRYPOINT_PATTERN='/usr/local/lib/infraguard-master/master/fleet_liveness\.sh'
+PACKAGE_MANAGER="dnf"
 TIME_SYNC_INSTALL_DIR="$WORK_DIR/infraguard-time-sync"
 
 passed=0
@@ -183,19 +188,37 @@ selinuxenabled() {
     [[ "$MOCK_SELINUX" == "enabled" ]]
 }
 
+semanage() {
+    printf 'semanage %s\n' "$*" >> "$SEL_LOG"
+
+    if [[ "$*" == "fcontext --list --locallist" &&
+          "$MOCK_RULE_EXISTS" == "true" ]]; then
+        printf '%s    all files    system_u:object_r:bin_t:s0\n' \
+            "$LIVENESS_SELINUX_ENTRYPOINT_PATTERN"
+    fi
+}
+
 restorecon() {
     printf 'restorecon %s\n' "$*" >> "$SEL_LOG"
 }
 
+# Return the label configured for each checked file.
 stat() {
-    printf '%s\n' "$MOCK_LABEL"
+    case "${@: -1}" in
+        */receiver.py) printf '%s\n' "$MOCK_RECEIVER_LABEL" ;;
+        */fleet_liveness.sh) printf '%s\n' "$MOCK_LIVENESS_LABEL" ;;
+        *) return 1 ;;
+    esac
 }
 
 reset_selinux_mock() {
     : > "$SEL_LOG"
     : > "$INSTALL_LOG"
     MOCK_SELINUX="enabled"
-    MOCK_LABEL="system_u:object_r:lib_t:s0"
+    MOCK_RULE_EXISTS="false"
+    MOCK_RECEIVER_LABEL="system_u:object_r:lib_t:s0"
+    MOCK_LIVENESS_LABEL="system_u:object_r:bin_t:s0"
+    PACKAGE_MANAGER="dnf"
     mkdir -p "$MASTER_INSTALL_DIR/master"
 }
 
@@ -212,19 +235,33 @@ else
     fail "Labeling skipped when SELinux is disabled"
 fi
 
-# 8 — SELinux enabled: every installed path is relabeled.
+# 8 — First install adds the liveness rule and relabels every path.
 reset_selinux_mock
 
 if apply_selinux_labels &&
-   grep -Fq "restorecon -R -F -- $MASTER_INSTALL_DIR $TIME_SYNC_INSTALL_DIR" "$SEL_LOG"; then
-    pass "Installed files relabeled"
+   grep -Fq "semanage fcontext --add --type bin_t $LIVENESS_SELINUX_ENTRYPOINT_PATTERN" "$SEL_LOG" &&
+   grep -Fq "restorecon -R -F -- $MASTER_INSTALL_DIR $TIME_SYNC_INSTALL_DIR" "$SEL_LOG" &&
+   grep -Fq "$MASTER_LIVENESS_TIMER_UNIT" "$SEL_LOG"; then
+    pass "Liveness rule added and installed files relabeled"
 else
-    fail "Installed files relabeled"
+    fail "Liveness rule added and installed files relabeled"
 fi
 
-# 9 — A /tmp label left after relabeling fails the step.
+# 9 — Reinstall modifies the existing rule instead of failing on --add.
 reset_selinux_mock
-MOCK_LABEL="unconfined_u:object_r:user_tmp_t:s0"
+MOCK_RULE_EXISTS="true"
+
+if apply_selinux_labels &&
+   grep -Fq "semanage fcontext --modify --type bin_t" "$SEL_LOG" &&
+   ! grep -Fq "semanage fcontext --add" "$SEL_LOG"; then
+    pass "Existing liveness rule modified on reinstall"
+else
+    fail "Existing liveness rule modified on reinstall"
+fi
+
+# 10 — A /tmp label left on the receiver fails the step.
+reset_selinux_mock
+MOCK_RECEIVER_LABEL="unconfined_u:object_r:user_tmp_t:s0"
 
 if ! apply_selinux_labels &&
    grep -q 'Temporary SELinux label' "$INSTALL_LOG"; then
@@ -233,9 +270,32 @@ else
     fail "Leftover /tmp label rejected"
 fi
 
+# 11 — fleet_liveness.sh not bin_t fails the step.
+reset_selinux_mock
+MOCK_LIVENESS_LABEL="system_u:object_r:lib_t:s0"
+
+if ! apply_selinux_labels &&
+   grep -q 'Unexpected SELinux label' "$INSTALL_LOG"; then
+    pass "Wrong liveness script label rejected"
+else
+    fail "Wrong liveness script label rejected"
+fi
+
+# 12 — Missing semanage on a non-RPM system fails clearly.
+reset_selinux_mock
+PACKAGE_MANAGER="apt-get"
+unset -f semanage
+
+if ! apply_selinux_labels &&
+   grep -q 'semanage is required' "$INSTALL_LOG"; then
+    pass "Missing semanage rejected"
+else
+    fail "Missing semanage rejected"
+fi
+
 unset -f selinuxenabled restorecon stat
 
-# 10 — Staging must not copy the /tmp workspace labels ("cp -a").
+# 13 — Staging must not copy the /tmp workspace labels ("cp -a").
 staging_body="$(sed -n '/^prepare_staging_install() {/,/^}/p' "$INSTALLER")"
 
 if grep -Eq '^[[:space:]]*cp -R -- ' <<< "$staging_body" &&

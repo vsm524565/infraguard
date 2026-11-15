@@ -11,6 +11,8 @@ master/events.sh
 master-installer/install.sh -> installer/install.sh
 installer/time_sync.sh
 packaging/systemd/infraguard-master.service -> systemd/infraguard-master.service
+packaging/systemd/infraguard-fleet-liveness.service -> systemd/infraguard-fleet-liveness.service
+packaging/systemd/infraguard-fleet-liveness.timer -> systemd/infraguard-fleet-liveness.timer
 
 installer/time_sync.sh -> infraguard-time-sync/time_sync.sh
 packaging/systemd/infraguard-time-sync.service -> systemd/infraguard-time-sync.service
