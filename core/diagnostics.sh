@@ -3,30 +3,33 @@
 # InfraGuard
 # Shared Diagnostic Pipeline
 
+# Run all diagnostic categories, stopping on internal pipeline errors.
 run_diagnostics() {
 
-    check_cpu
-    consume_diagnostic_result
+    check_cpu || return $?
+    consume_diagnostic_result || return $?
 
-    check_memory
-    consume_diagnostic_result
+    check_memory || return $?
+    consume_diagnostic_result || return $?
 
-    check_disk
-    consume_diagnostic_result
+    check_disk || return $?
+    consume_diagnostic_result || return $?
 
-    check_processes
-    consume_diagnostic_result
+    check_processes || return $?
+    consume_diagnostic_result || return $?
 
-    check_services
-    check_failed_services
-    consume_diagnostic_result
+    check_services || return $?
+    check_failed_services || return $?
+    consume_diagnostic_result || return $?
 
-    check_network
-    consume_diagnostic_result
+    check_network || return $?
+    consume_diagnostic_result || return $?
 
-    check_connectivity
-    consume_diagnostic_result
+    check_connectivity || return $?
+    consume_diagnostic_result || return $?
 
-    check_listening_ports
-    consume_diagnostic_result
+    check_listening_ports || return $?
+    consume_diagnostic_result || return $?
+
+    return 0
 }

@@ -14,12 +14,11 @@ create_agent_heartbeat() {
     local signature
 
     timestamp="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-
     create_heartbeat_message \
         "$AGENT_RUNTIME_ID" \
         "$AGENT_RUNTIME_HOSTNAME" \
         "$AGENT_RUNTIME_VERSION" \
-        "$timestamp"
+        "$timestamp" || return 1
 
     canonical_message="$(
         canonicalize_heartbeat \
@@ -28,9 +27,11 @@ create_agent_heartbeat() {
             "$MESSAGE_TIMESTAMP" \
             "$AGENT_RUNTIME_HOSTNAME" \
             "$AGENT_RUNTIME_VERSION"
-    )"
+    )" || return 1
 
-    signature="$(sign_message "$canonical_message")"
+    signature="$(sign_message "$canonical_message")" || return 1
+
+    [[ -n "$signature" ]] || return 1
 
     MESSAGE_SIGNATURE="$signature"
 }

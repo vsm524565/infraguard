@@ -73,29 +73,74 @@ run_heartbeat() {
 }
 
 
+
+# Run scheduled diagnostics and propagate a failed pipeline status.
 run_scheduled_diagnostics() {
+
+    local rc
 
     log_runtime "INFO" "Running diagnostics."
 
-    run_agent_diagnostic "$INFRAGUARD_MASTER_ENDPOINT"
+    if run_agent_diagnostic "$INFRAGUARD_MASTER_ENDPOINT"; then
+        log_runtime "INFO" "Diagnostics completed."
+        return 0
+    else
+        rc=$?
+    fi
 
-    log_runtime "INFO" "Diagnostics completed."
+    log_runtime "ERROR" \
+        "Diagnostic pipeline failed (exit=$rc)."
+
+    return "$rc"
 }
 
 
+
+
+# Maintain monitoring schedules despite failed communication attempts.
 run_runtime() {
 
     local last_diagnostic=0
     local current_time
+    local rc
 
     while [[ "$RUNNING" == "true" ]]; do
 
-        run_heartbeat
+        if run_heartbeat; then
+            :
+        else
+            rc=$?
+
+            if (( rc == 75 )); then
+                log_runtime "WARN" \
+                    "Heartbeat delivery failed. Runtime continuing."
+            else
+                log_runtime "ERROR" \
+                    "Heartbeat processing failed (exit=$rc)."
+                return "$rc"
+            fi
+        fi
 
         current_time="$(date +%s)"
 
         if (( current_time - last_diagnostic >= AGENT_DIAGNOSTIC_INTERVAL )); then
-            run_scheduled_diagnostics
+
+            if run_scheduled_diagnostics; then
+                :
+            else
+                rc=$?
+
+                if (( rc == 75 )); then
+                    log_runtime "WARN" \
+                        "Diagnostic delivery incomplete. Runtime continuing."
+                else
+                    log_runtime "ERROR" \
+                        "Internal diagnostic failure (exit=$rc)."
+                    return "$rc"
+                fi
+            fi
+
+            # Record the attempt time to preserve bounded scheduling.
             last_diagnostic="$current_time"
         fi
 
@@ -107,6 +152,7 @@ run_runtime() {
 
     done
 }
+
 
 
 main() {

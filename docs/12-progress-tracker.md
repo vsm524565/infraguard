@@ -58,9 +58,11 @@ Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
 ## Runtime Reliability
 - [x] Agent systemd service — installed, active and enabled.
 - [x] Master systemd service — installed, active and receiving.
-- [ ] Automatic startup after reboot — validation pending.
-- [ ] Process failure recovery — validation pending.
-- [ ] Reboot recovery verification.
+- [x] Automatic startup after reboot — verified on Ubuntu 26.04, Debian 13 and AlmaLinux 10.2.
+- [x] Process failure recovery — SIGKILL recovery verified on Ubuntu 26.04, Debian 13 and AlmaLinux 10.2.
+- [x] Reboot recovery verification — Agent reconnected to Master after reboot on Debian 13; services active after reboot on Ubuntu and AlmaLinux.
+- [x] Agent continues running during a Master outage and resumes delivery — verified on Debian 13 and Ubuntu 26.04 (same PID through the outage, NRestarts=0).
+- [ ] Scheduled fleet liveness evaluation (stale/offline detection currently runs manually).
 - [ ] Log rotation and retention.
 - [ ] Bounded message/audit history.
 - [ ] Controlled heartbeat logging.
@@ -76,6 +78,26 @@ Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
 ## Current Milestone
 
 Runtime Reliability — Reboot Recovery, Process Failure Recovery and Log Retention.
+
+### Lab Validation — November 15, 2026
+
+Environment: Master 192.168.56.105 (Ubuntu 24.04), Agents 192.168.56.103 (Ubuntu 26.04), 192.168.56.20 (Debian 13), 192.168.56.104 (AlmaLinux 10.2, SELinux enforcing).
+
+- [x] Master v0.3.0 upgrade with SHA-256 verified bootstrap; existing Agent reconnected.
+- [x] Debian 13 Agent install, enrollment and eight-category diagnostic persistence.
+- [-] AlmaLinux 10.2 Agent install, enrollment and diagnostics — works only after a manual SELinux relabel (`restorecon`, then `chcon -t bin_t` on `agent/runtime.sh`).
+- [x] Offline detection and recovery via manual `fleet_liveness.sh` run.
+- [x] Agent survives Master outage (curl exit 7, runtime continues).
+- [x] SIGKILL process recovery and reboot recovery on Ubuntu 26.04, Debian 13 and AlmaLinux 10.2.
+- [x] AlmaLinux SELinux relabel survives reboot (`runtime.sh` stays `bin_t`, Agent runs as `unconfined_service_t`); it is still lost on reinstall.
+
+Open findings from this validation (full list in the lab test sheet):
+- Installers keep `/tmp` SELinux labels; Agent cannot start on RHEL-family systems without manual relabel.
+- Agent installer reports success while the service is crash-looping.
+- Agent bootstrap does not verify the package checksum.
+- Default monitored service names are distribution-specific (`cron` vs `crond`, NetworkManager absent on Debian).
+- Agent does not start if no time server is reachable (`Requires=infraguard-time-sync.service`).
+- Enrollment token is printed to the Master service log.
 
 ## Completed Milestones
 
