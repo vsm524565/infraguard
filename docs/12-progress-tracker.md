@@ -77,7 +77,11 @@ Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
 
 ## Current Milestone
 
-Runtime Reliability — Reboot Recovery, Process Failure Recovery and Log Retention.
+Runtime Reliability — complete (November 16, 2026). Next milestone to be chosen; candidates: Agent CPU cost (finding 16), distribution-specific service names (finding 6), receiver security hardening.
+
+Closing notes:
+- [x] Agent CPU cost measured at default intervals: 2.1% of one core (Ubuntu 26.04, Agent 0.3.5).
+- [x] Recovery backups (finding 14): only leftovers from the pre-November 12 installer; current installers remove their backups after success. Cleaned up by hand.
 
 ### Lab Validation — November 15, 2026
 
@@ -120,7 +124,7 @@ Resolved in Agent 0.3.5:
 - [x] CPU usage measured from two `/proc/stat` samples instead of parsing `top`; an idle CPU no longer reads 100% (finding 23). Load test still detected as CRITICAL.
 
 Open findings from this validation (full list in the lab test sheet):
-- Recovery backups left on the Master after failed installs (finding 14).
+- Agent CPU cost is 2.1% of one core at default intervals, almost all in diagnostic cycles; `protocol/json.sh` starts `python3` for every escaped value (finding 16).
 - `master.conf` keeps `MASTER_VERSION` from the first install (still 0.3.0 after the upgrade); nothing reads it.
 - Default monitored service names are distribution-specific (`cron` vs `crond`, NetworkManager absent on Debian).
 - Agent does not start if no time server is reachable (`Requires=infraguard-time-sync.service`).
