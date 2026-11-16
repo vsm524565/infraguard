@@ -14,7 +14,7 @@ export INFRAGUARD_STATE_DIR
 
 source "$SCRIPT_DIR/time_sync.sh"
 
-MASTER_VERSION="${MASTER_VERSION:-0.3.3}"
+MASTER_VERSION="${MASTER_VERSION:-0.3.4}"
 
 MASTER_USER="infraguard-master"
 MASTER_GROUP="infraguard-master"
@@ -411,6 +411,34 @@ log_step() {
 }
 
 
+# Keep install.log bounded: at 1 MB it becomes .1, older files move up,
+# and .5 is deleted. Runs once per install, before anything is logged.
+INSTALL_LOG_MAX_BYTES=1048576
+INSTALL_LOG_KEEP=5
+
+rotate_install_log() {
+    local size
+    local index
+
+    [[ -f "$INSTALL_LOG" ]] || return 0
+
+    size="$(stat -c '%s' -- "$INSTALL_LOG")" || return 1
+
+    if (( size < INSTALL_LOG_MAX_BYTES )); then
+        return 0
+    fi
+
+    rm -f -- "$INSTALL_LOG.$INSTALL_LOG_KEEP" || return 1
+
+    for (( index = INSTALL_LOG_KEEP - 1; index >= 1; index-- )); do
+        if [[ -f "$INSTALL_LOG.$index" ]]; then
+            mv -f -- "$INSTALL_LOG.$index" "$INSTALL_LOG.$((index + 1))" || return 1
+        fi
+    done
+
+    mv -f -- "$INSTALL_LOG" "$INSTALL_LOG.1"
+}
+
 create_log_directory() {
 
     install -d \
@@ -418,6 +446,8 @@ create_log_directory() {
         -g root \
         -m 0750 \
         "$MASTER_LOG_DIR"
+
+    rotate_install_log
 
     touch "$INSTALL_LOG"
 

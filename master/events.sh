@@ -13,6 +13,39 @@ MASTER_STATE_DIR="${INFRAGUARD_MASTER_STATE_DIR:-${MASTER_STATE_DIR:-/var/lib/in
 EVENTS_DIR="$MASTER_STATE_DIR/events"
 STATUS_EVENT_LOG="$EVENTS_DIR/agent-status.jsonl"
 
+# Bound the event log: when it reaches 1 MB it becomes .1, older files
+# move up (.1 -> .2 ...), and .5 is deleted. At most ~6 MB in total.
+# Kept in step with rotate_event_log() in master/receiver.py.
+EVENT_LOG_MAX_BYTES=1048576
+EVENT_LOG_KEEP=5
+
+# Rotate a log once it reaches the size limit. Callers hold the registry
+# lock, so the receiver never appends while a file is being renamed.
+rotate_event_log() {
+
+    local log_file="$1"
+    local size
+    local index
+
+    [[ -f "$log_file" ]] || return 0
+
+    size="$(stat -c '%s' -- "$log_file")" || return 1
+
+    if (( size < EVENT_LOG_MAX_BYTES )); then
+        return 0
+    fi
+
+    rm -f -- "$log_file.$EVENT_LOG_KEEP" || return 1
+
+    for (( index = EVENT_LOG_KEEP - 1; index >= 1; index-- )); do
+        if [[ -f "$log_file.$index" ]]; then
+            mv -f -- "$log_file.$index" "$log_file.$((index + 1))" || return 1
+        fi
+    done
+
+    mv -f -- "$log_file" "$log_file.1"
+}
+
 initialize_events() {
 
     if [[ -d "$EVENTS_DIR" ]]; then
@@ -44,6 +77,8 @@ record_agent_status_transition() {
     fi
 
     initialize_events
+
+    rotate_event_log "$STATUS_EVENT_LOG" || return 1
 
     python3 - \
         "$STATUS_EVENT_LOG" \

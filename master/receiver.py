@@ -82,12 +82,43 @@ REGISTRY_DIR = Path(MASTER_STATE_DIR) / "registry"
 REGISTRY_LOCK_FILE = Path(MASTER_STATE_DIR) / "registry.lock"
 REGISTRY_LOCK_TIMEOUT = 10
 # Persistent storage for authenticated Agent diagnostics.
+# Every result kept 24 hours; status changes kept 7 days.
 DIAGNOSTIC_STORAGE = DiagnosticStorage(
     state_dir=MASTER_STATE_DIR,
-    max_history_records=1000,
+    history_hours=24,
+    change_days=7,
 )
 
 TOKEN_LIFETIME = 600
+
+# Bound the Agent status event log; same rule as rotate_event_log() in
+# master/events.sh: at 1 MB the file becomes .1, older files move up,
+# and .5 is deleted (at most ~6 MB in total).
+EVENT_LOG_MAX_BYTES = 1048576
+EVENT_LOG_KEEP = 5
+
+
+def rotate_event_log(log_file):
+    """Rotate the event log once it reaches EVENT_LOG_MAX_BYTES.
+
+    Called with the registry lock held, so fleet_liveness.sh never
+    appends while a file is being renamed.
+    """
+    try:
+        if log_file.stat().st_size < EVENT_LOG_MAX_BYTES:
+            return
+    except FileNotFoundError:
+        return
+
+    Path(f"{log_file}.{EVENT_LOG_KEEP}").unlink(missing_ok=True)
+
+    for index in range(EVENT_LOG_KEEP - 1, 0, -1):
+        older = Path(f"{log_file}.{index}")
+
+        if older.exists():
+            os.replace(older, Path(f"{log_file}.{index + 1}"))
+
+    os.replace(log_file, Path(f"{log_file}.1"))
 
 
 @contextmanager
@@ -481,6 +512,8 @@ def _update_agent_heartbeat_locked(message):
                 "new_status": new_status,
                 "timestamp": message["timestamp"],
             }
+
+            rotate_event_log(event_log)
 
             with event_log.open("a", encoding="utf-8") as file:
                 json.dump(event, file, separators=(",", ":"))

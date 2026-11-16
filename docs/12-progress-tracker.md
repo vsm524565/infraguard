@@ -63,8 +63,8 @@ Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
 - [x] Reboot recovery verification — Agent reconnected to Master after reboot on Debian 13; services active after reboot on Ubuntu and AlmaLinux.
 - [x] Agent continues running during a Master outage and resumes delivery — verified on Debian 13 and Ubuntu 26.04 (same PID through the outage, NRestarts=0).
 - [x] Scheduled fleet liveness evaluation — `infraguard-fleet-liveness.timer` every 30 s (Master 0.3.2); registry lock shared with the receiver; online→stale→offline verified on .105.
-- [ ] Log rotation and retention.
-- [ ] Bounded message/audit history.
+- [x] Log rotation and retention — event log and install.log rotate at 1 MB, keep 5 (Master/Agent 0.3.4).
+- [x] Bounded message/audit history — diagnostic history kept 24 h in hourly files; status changes kept 7 days (Master 0.3.4).
 - [x] Controlled logging — Agent 0.3.2/0.3.3: quiet success path, outage logged once at start and recovery, UTC timestamps, clean stop, service states sent as metrics instead of printed. Master 0.3.3: only failed requests logged plus a 10-minute summary per Agent; liveness logs only status changes.
 
 ## Planned
@@ -113,7 +113,12 @@ Resolved in Agent 0.3.3 / Master 0.3.3:
 - [x] Master access log shows failed requests only, with a 10-minute summary of accepted ones.
 - [x] Fleet liveness logs only status changes.
 
+Resolved in Master 0.3.4:
+- [x] Diagnostic history bounded to 24 h (one append per message instead of rewriting the whole file); 7-day status-change log; event log and install.log bounded.
+
 Open findings from this validation (full list in the lab test sheet):
+- CPU check reports an idle CPU as 100% (CRITICAL): `top` output parsing breaks at `100.0 id` (finding 23, High).
+- Recovery backups left on the Master after failed installs (finding 14).
 - `master.conf` keeps `MASTER_VERSION` from the first install (still 0.3.0 after the upgrade); nothing reads it.
 - Default monitored service names are distribution-specific (`cron` vs `crond`, NetworkManager absent on Debian).
 - Agent does not start if no time server is reachable (`Requires=infraguard-time-sync.service`).
