@@ -47,10 +47,16 @@ initialize_agent_identity || exit 1
 
 passed=0
 failed=0
-requests=0
-heartbeats=0
-diagnostics=0
-critical_results=0
+# The transport runs curl inside $( ... ), a subshell, so the mocked curl
+# records each request in a file instead of in shell variables.
+COUNTS="$WORK/requests.log"
+: > "$COUNTS"
+
+count() {
+    local n
+    n="$(grep -cx -- "$1" "$COUNTS" 2>/dev/null)"
+    echo "${n:-0}"
+}
 TRANSPORT_MODE="offline"
 
 pass() {
@@ -156,15 +162,15 @@ curl() {
 
     verify_current_signature || return 99
 
-    ((requests += 1))
+    printf 'request\n' >> "$COUNTS"
 
     if [[ "$MESSAGE_TYPE" == "heartbeat" ]]; then
-        ((heartbeats += 1))
+        printf 'heartbeat\n' >> "$COUNTS"
     else
-        ((diagnostics += 1))
+        printf 'diagnostic\n' >> "$COUNTS"
 
         if [[ "${RESULT_METADATA[status]}" == "CRITICAL" ]]; then
-            ((critical_results += 1))
+            printf 'critical\n' >> "$COUNTS"
         fi
     fi
 
@@ -204,7 +210,7 @@ if send_agent_heartbeat "$ENDPOINT" >/dev/null 2>&1; then
     fail "Offline heartbeat returns recoverable failure"
 else
     rc=$?
-    if (( rc == 75 && heartbeats == 1 )); then
+    if (( rc == 75 && $(count heartbeat) == 1 )); then
         pass "Offline heartbeat signed and classified as recoverable"
     else
         fail "Offline heartbeat signed and classified as recoverable"
@@ -216,7 +222,7 @@ if run_agent_diagnostic "$ENDPOINT" >/dev/null 2>&1; then
     fail "Offline diagnostics report incomplete delivery"
 else
     rc=$?
-    if (( rc == 75 && diagnostics == 8 )); then
+    if (( rc == 75 && $(count diagnostic) == 8 )); then
         pass "Eight signed diagnostics attempted during outage"
     else
         fail "Eight signed diagnostics attempted during outage"
@@ -224,7 +230,7 @@ else
 fi
 
 # Scenario 3: CRITICAL monitoring status is not a fatal error.
-if (( critical_results == 1 )); then
+if (( $(count critical) == 1 )); then
     pass "CRITICAL connectivity result remains valid"
 else
     fail "CRITICAL connectivity result remains valid"
@@ -234,7 +240,7 @@ fi
 TRANSPORT_MODE="online"
 
 if send_agent_heartbeat "$ENDPOINT" >/dev/null 2>&1 &&
-   [[ "$heartbeats" -eq 2 ]]; then
+   [[ "$(count heartbeat)" -eq 2 ]]; then
     pass "Authenticated heartbeat succeeds after recovery"
 else
     fail "Authenticated heartbeat succeeds after recovery"
@@ -242,21 +248,21 @@ fi
 
 # Scenario 5: Diagnostics resume successfully.
 if run_agent_diagnostic "$ENDPOINT" >/dev/null 2>&1 &&
-   [[ "$diagnostics" -eq 16 ]]; then
+   [[ "$(count diagnostic)" -eq 16 ]]; then
     pass "All eight diagnostics delivered after recovery"
 else
     fail "All eight diagnostics delivered after recovery"
 fi
 
 # Scenario 6: Every request was signed and JSON-validated.
-if (( requests == 18 )); then
+if (( $(count request) == 18 )); then
     pass "Eighteen requests validated and signed"
 else
     fail "Eighteen requests validated and signed"
 fi
 
 # Scenario 7: Missing private key blocks message transmission.
-before="$requests"
+before="$(count request)"
 
 mv "$INFRAGUARD_CONFIG_DIR/agent.key" \
    "$INFRAGUARD_CONFIG_DIR/agent.key.saved"
@@ -265,7 +271,7 @@ if send_agent_heartbeat "$ENDPOINT" >/dev/null 2>&1; then
     fail "Missing private key rejected"
 else
     rc=$?
-    if (( rc != 0 && rc != 75 && requests == before )); then
+    if (( rc != 0 && rc != 75 && $(count request) == before )); then
         pass "Missing private key rejected before transmission"
     else
         fail "Missing private key rejected before transmission"
@@ -278,13 +284,13 @@ mv "$INFRAGUARD_CONFIG_DIR/agent.key.saved" \
 # Scenario 8: A collector execution failure remains fatal.
 check_disk() { return 9; }
 
-before="$diagnostics"
+before="$(count diagnostic)"
 
 if run_agent_diagnostic "$ENDPOINT" >/dev/null 2>&1; then
     fail "Collector execution failure propagated"
 else
     rc=$?
-    if (( rc == 9 && diagnostics == before + 2 )); then
+    if (( rc == 9 && $(count diagnostic) == before + 2 )); then
         pass "Collector failure propagated after two categories"
     else
         fail "Collector failure propagated after two categories"

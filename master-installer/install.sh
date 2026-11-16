@@ -14,7 +14,7 @@ export INFRAGUARD_STATE_DIR
 
 source "$SCRIPT_DIR/time_sync.sh"
 
-MASTER_VERSION="${MASTER_VERSION:-0.3.1}"
+MASTER_VERSION="${MASTER_VERSION:-0.3.4}"
 
 MASTER_USER="infraguard-master"
 MASTER_GROUP="infraguard-master"
@@ -49,6 +49,16 @@ MASTER_RECOVERY_ROOT="${INFRAGUARD_MASTER_RECOVERY_ROOT:-/var/lib/infraguard-mas
 MASTER_TIME_SYNC_SCRIPT="${INFRAGUARD_TIME_SYNC_SCRIPT_PATH:-/usr/local/lib/infraguard-time-sync/time_sync.sh}"
 MASTER_TIME_SYNC_UNIT="${INFRAGUARD_TIME_SYNC_UNIT_PATH:-/etc/systemd/system/infraguard-time-sync.service}"
 MASTER_SYSTEMD_UNIT="${INFRAGUARD_MASTER_UNIT_PATH:-/etc/systemd/system/infraguard-master.service}"
+MASTER_LIVENESS_SERVICE_UNIT="${INFRAGUARD_LIVENESS_SERVICE_UNIT_PATH:-/etc/systemd/system/infraguard-fleet-liveness.service}"
+MASTER_LIVENESS_TIMER_UNIT="${INFRAGUARD_LIVENESS_TIMER_UNIT_PATH:-/etc/systemd/system/infraguard-fleet-liveness.timer}"
+
+# Original state of the fleet liveness timer, restored on rollback.
+LIVENESS_TIMER_WAS_ENABLED="unknown"
+LIVENESS_TIMER_WAS_ACTIVE="unknown"
+
+# SELinux file-context rule for the liveness script that systemd starts
+# directly. See apply_selinux_labels() for why it must be bin_t.
+LIVENESS_SELINUX_ENTRYPOINT_PATTERN='/usr/local/lib/infraguard-master/master/fleet_liveness\.sh'
 
 CURRENT_STEP=""
 INSTALL_RESULT="FAILED"
@@ -159,6 +169,8 @@ backup_external_runtime() {
         "$MASTER_TIME_SYNC_SCRIPT"
         "$MASTER_TIME_SYNC_UNIT"
         "$MASTER_SYSTEMD_UNIT"
+        "$MASTER_LIVENESS_SERVICE_UNIT"
+        "$MASTER_LIVENESS_TIMER_UNIT"
     )
 
     local file
@@ -215,6 +227,8 @@ restore_external_runtime() {
         "$MASTER_TIME_SYNC_SCRIPT"
         "$MASTER_TIME_SYNC_UNIT"
         "$MASTER_SYSTEMD_UNIT"
+        "$MASTER_LIVENESS_SERVICE_UNIT"
+        "$MASTER_LIVENESS_TIMER_UNIT"
     )
 
     local file
@@ -397,6 +411,34 @@ log_step() {
 }
 
 
+# Keep install.log bounded: at 1 MB it becomes .1, older files move up,
+# and .5 is deleted. Runs once per install, before anything is logged.
+INSTALL_LOG_MAX_BYTES=1048576
+INSTALL_LOG_KEEP=5
+
+rotate_install_log() {
+    local size
+    local index
+
+    [[ -f "$INSTALL_LOG" ]] || return 0
+
+    size="$(stat -c '%s' -- "$INSTALL_LOG")" || return 1
+
+    if (( size < INSTALL_LOG_MAX_BYTES )); then
+        return 0
+    fi
+
+    rm -f -- "$INSTALL_LOG.$INSTALL_LOG_KEEP" || return 1
+
+    for (( index = INSTALL_LOG_KEEP - 1; index >= 1; index-- )); do
+        if [[ -f "$INSTALL_LOG.$index" ]]; then
+            mv -f -- "$INSTALL_LOG.$index" "$INSTALL_LOG.$((index + 1))" || return 1
+        fi
+    done
+
+    mv -f -- "$INSTALL_LOG" "$INSTALL_LOG.1"
+}
+
 create_log_directory() {
 
     install -d \
@@ -404,6 +446,8 @@ create_log_directory() {
         -g root \
         -m 0750 \
         "$MASTER_LOG_DIR"
+
+    rotate_install_log
 
     touch "$INSTALL_LOG"
 
@@ -459,6 +503,7 @@ check_prerequisites() {
         find
         getent
         systemctl
+        flock
     )
 
     local command
@@ -518,6 +563,13 @@ create_directories() {
         -g "$MASTER_GROUP" \
         -m 0750 \
         "$MASTER_STATE_DIR"
+
+    # Lock shared by the receiver and the fleet liveness timer so they
+    # never rewrite the same registry record at the same time.
+    if [[ ! -e "$MASTER_STATE_DIR/registry.lock" ]]; then
+        install -o "$MASTER_USER" -g "$MASTER_GROUP" -m 0640 \
+            /dev/null "$MASTER_STATE_DIR/registry.lock"
+    fi
 
     install -d \
         -o "$MASTER_USER" \
@@ -780,6 +832,20 @@ begin_master_transaction() {
         esac
     fi
 
+    # Record the fleet liveness timer state. A timer that was never
+    # installed reports neither enabled nor active, which is "false".
+    if systemctl is-enabled --quiet infraguard-fleet-liveness.timer 2>/dev/null; then
+        LIVENESS_TIMER_WAS_ENABLED="true"
+    else
+        LIVENESS_TIMER_WAS_ENABLED="false"
+    fi
+
+    if systemctl is-active --quiet infraguard-fleet-liveness.timer; then
+        LIVENESS_TIMER_WAS_ACTIVE="true"
+    else
+        LIVENESS_TIMER_WAS_ACTIVE="false"
+    fi
+
     # Preserve the original configuration lifecycle.
     if [[ -L "$config_file" ]]; then
         log_error "Master configuration is a symlink."
@@ -959,6 +1025,9 @@ rollback_master_transaction() {
 
     log_info "Beginning Master installation transaction rollback."
 
+    # Stop the timer first so no liveness run starts during recovery.
+    stop_liveness_timer || result=1
+
     # Stop the potentially activated new Master service.
     if [[ "$MASTER_SERVICE_WAS_INSTALLED" == "true" ]]; then
         systemctl stop infraguard-master.service || result=1
@@ -1018,6 +1087,7 @@ rollback_master_transaction() {
     # Reactivate the original service only after complete recovery.
     if (( result == 0 )); then
         restore_master_service_state || result=1
+        restore_liveness_timer_state || result=1
     else
         log_error "Service restoration skipped: rollback incomplete."
     fi
@@ -1127,9 +1197,41 @@ install_systemd_unit() {
         "$unit_source" \
         "$unit_target" || return 1
 
+    install_liveness_units || return 1
+
     systemctl daemon-reload || return 1
 
     echo "Master systemd unit installed."
+}
+
+
+# Install the fleet liveness service and its timer.
+install_liveness_units() {
+    local unit_dir="$MASTER_INSTALL_DIR/systemd"
+    local unit_name
+    local unit_source
+
+    for unit_name in \
+        infraguard-fleet-liveness.service \
+        infraguard-fleet-liveness.timer
+    do
+        unit_source="$unit_dir/$unit_name"
+
+        if [[ ! -f "$unit_source" || -L "$unit_source" ]]; then
+            log_error "Fleet liveness unit not found: $unit_source"
+            return 1
+        fi
+    done
+
+    install -o root -g root -m 0644 \
+        "$unit_dir/infraguard-fleet-liveness.service" \
+        "$MASTER_LIVENESS_SERVICE_UNIT" || return 1
+
+    install -o root -g root -m 0644 \
+        "$unit_dir/infraguard-fleet-liveness.timer" \
+        "$MASTER_LIVENESS_TIMER_UNIT" || return 1
+
+    log_info "Fleet liveness units installed."
 }
 
 
@@ -1139,27 +1241,76 @@ selinux_is_enabled() {
 }
 
 
-# Reset installed files to the SELinux labels the policy expects.
+# Make sure semanage is available; it is not always installed.
+ensure_semanage() {
+    if command -v semanage >/dev/null 2>&1; then
+        return 0
+    fi
+
+    case "$PACKAGE_MANAGER" in
+        dnf|yum)
+            log_info "Installing semanage (policycoreutils-python-utils)."
+            "$PACKAGE_MANAGER" install -y \
+                policycoreutils-python-utils || return 1
+            ;;
+        *)
+            log_error "semanage is required on SELinux hosts but is missing."
+            return 1
+            ;;
+    esac
+
+    if ! command -v semanage >/dev/null 2>&1; then
+        log_error "semanage is still missing after installation."
+        return 1
+    fi
+}
+
+
+# Give installed files the SELinux labels systemd needs.
 #
-# Unlike the Agent, the Master needs no custom file-context rule: its
-# unit starts /usr/bin/python3, which is already bin_t, so the service
-# runs in unconfined_service_t. receiver.py is only read by Python, and
-# the default /usr/local/lib label (lib_t) is correct for that.
-# restorecon removes any label copied from the /tmp workspace.
+# The receiver needs no custom rule: its unit starts /usr/bin/python3,
+# which is already bin_t, so it runs in unconfined_service_t.
+#
+# fleet_liveness.sh is different: systemd starts the script itself. With
+# the default /usr/local/lib label (lib_t) it would run in init_t, where
+# NoNewPrivileges blocks some domain changes; the Agent hit exactly this
+# (exit 126) on AlmaLinux. Registering it as bin_t makes it start in
+# unconfined_service_t like the receiver. The rule is stored in the local
+# policy, so it survives reinstalls and full relabels.
+#
+# restorecon then removes any label copied from the /tmp workspace.
 apply_selinux_labels() {
     local receiver_file="$MASTER_INSTALL_DIR/master/receiver.py"
+    local liveness_file="$MASTER_INSTALL_DIR/master/fleet_liveness.sh"
     local receiver_label
+    local liveness_label
 
     if ! selinux_is_enabled; then
         log_info "SELinux is not enabled; file labeling skipped."
         return 0
     fi
 
+    ensure_semanage || return 1
+
+    # "-a" adds a new rule; "-m" updates the rule left by an earlier install.
+    if semanage fcontext --list --locallist |
+        awk '{print $1}' |
+        grep -Fxq -- "$LIVENESS_SELINUX_ENTRYPOINT_PATTERN"; then
+
+        semanage fcontext --modify --type bin_t \
+            "$LIVENESS_SELINUX_ENTRYPOINT_PATTERN" || return 1
+    else
+        semanage fcontext --add --type bin_t \
+            "$LIVENESS_SELINUX_ENTRYPOINT_PATTERN" || return 1
+    fi
+
     restorecon -R -F -- \
         "$MASTER_INSTALL_DIR" \
         "$TIME_SYNC_INSTALL_DIR" \
         /etc/systemd/system/infraguard-master.service \
-        /etc/systemd/system/infraguard-time-sync.service || return 1
+        /etc/systemd/system/infraguard-time-sync.service \
+        "$MASTER_LIVENESS_SERVICE_UNIT" \
+        "$MASTER_LIVENESS_TIMER_UNIT" || return 1
 
     receiver_label="$(stat -c '%C' -- "$receiver_file")" || return 1
 
@@ -1168,7 +1319,14 @@ apply_selinux_labels() {
         return 1
     fi
 
-    log_info "SELinux labels applied ($receiver_file is $receiver_label)."
+    liveness_label="$(stat -c '%C' -- "$liveness_file")" || return 1
+
+    if [[ "$liveness_label" != *:bin_t:* ]]; then
+        log_error "Unexpected SELinux label on $liveness_file: $liveness_label"
+        return 1
+    fi
+
+    log_info "SELinux labels applied ($receiver_file is $receiver_label, $liveness_file is $liveness_label)."
 }
 
 
@@ -1199,6 +1357,88 @@ enable_master_service() {
     fi
 
     log_info "Master service activated successfully."
+}
+
+
+# Enable the fleet liveness timer and run one evaluation straight away.
+# Runs after the receiver is confirmed stable.
+enable_liveness_timer() {
+    local timer="infraguard-fleet-liveness.timer"
+    local service="infraguard-fleet-liveness.service"
+
+    systemctl enable "$timer" || return 1
+
+    # restart (not start) so an upgrade picks up a changed schedule.
+    systemctl restart "$timer" || return 1
+
+    if ! systemctl is-active --quiet "$timer"; then
+        log_error "Fleet liveness timer is not active."
+        return 1
+    fi
+
+    # One run now proves the script works under its unit (user, labels,
+    # state directory) instead of finding out 30 s later.
+    if ! systemctl start "$service"; then
+        log_error "First fleet liveness run failed."
+        log_service_journal "$service"
+        return 1
+    fi
+
+    echo "Fleet liveness timer enabled (every 30 s)."
+    log_info "Fleet liveness timer enabled and first run succeeded."
+}
+
+
+# Stop and disable the timer at the start of a rollback.
+stop_liveness_timer() {
+    local result=0
+
+    if systemctl is-active --quiet infraguard-fleet-liveness.timer; then
+        systemctl stop infraguard-fleet-liveness.timer || result=1
+    fi
+
+    if systemctl is-enabled --quiet infraguard-fleet-liveness.timer 2>/dev/null; then
+        systemctl disable infraguard-fleet-liveness.timer || result=1
+    fi
+
+    return "$result"
+}
+
+
+# Put the timer back to how it was before the installation.
+restore_liveness_timer_state() {
+    local result=0
+
+    case "$LIVENESS_TIMER_WAS_ENABLED" in
+        true)
+            systemctl enable infraguard-fleet-liveness.timer || result=1
+            ;;
+        false)
+            ;;
+        *)
+            log_error "Original fleet liveness timer enable state is unknown."
+            return 1
+            ;;
+    esac
+
+    case "$LIVENESS_TIMER_WAS_ACTIVE" in
+        true)
+            systemctl start infraguard-fleet-liveness.timer || result=1
+            ;;
+        false)
+            ;;
+        *)
+            log_error "Original fleet liveness timer active state is unknown."
+            return 1
+            ;;
+    esac
+
+    if (( result != 0 )); then
+        log_error "Fleet liveness timer state restoration failed."
+        return 1
+    fi
+
+    log_info "Original fleet liveness timer state restored."
 }
 
 
@@ -1439,6 +1679,9 @@ main() {
 
     run_step "Enabling Master service" \
         enable_master_service || return $?
+
+    run_step "Enabling fleet liveness timer" \
+        enable_liveness_timer || return $?
 
     INSTALL_RESULT="SUCCESS"
     CURRENT_STEP=""

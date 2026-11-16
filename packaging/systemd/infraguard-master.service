@@ -10,6 +10,8 @@ User=infraguard-master
 Group=infraguard-master
 
 EnvironmentFile=/etc/infraguard-master/master.conf
+# Write print() output to the journal immediately instead of buffering it.
+Environment=PYTHONUNBUFFERED=1
 ExecStart=/usr/bin/python3 /usr/local/lib/infraguard-master/master/receiver.py
 
 Restart=on-failure

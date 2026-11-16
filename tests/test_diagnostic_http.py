@@ -201,6 +201,14 @@ class DiagnosticHTTPTests(unittest.TestCase):
         return message
 
 
+    @staticmethod
+    def history_lines(agent_dir):
+        """All history records of one Agent across its hour files."""
+        lines = []
+        for path in sorted((agent_dir / "history").glob("*.jsonl")):
+            lines.extend(path.read_text(encoding="utf-8").splitlines())
+        return lines
+
     def test_authenticated_diagnostic_persistence(self):
         """Persist a valid authenticated diagnostic received over HTTP."""
         message = self.make_signed_message()
@@ -213,10 +221,9 @@ class DiagnosticHTTPTests(unittest.TestCase):
 
         agent_dir = self.root / "diagnostics" / self.agent_id
         latest_path = agent_dir / "latest" / "cpu.json"
-        history_path = agent_dir / "history.jsonl"
 
         self.assertTrue(latest_path.is_file())
-        self.assertTrue(history_path.is_file())
+        self.assertTrue(self.history_lines(agent_dir))
 
         latest = json.loads(latest_path.read_text())
 
@@ -226,7 +233,7 @@ class DiagnosticHTTPTests(unittest.TestCase):
             "25",
         )
         self.assertEqual(
-            len(history_path.read_text().splitlines()),
+            len(self.history_lines(agent_dir)),
             1,
         )
 
@@ -249,7 +256,7 @@ class DiagnosticHTTPTests(unittest.TestCase):
         agent_dir = self.root / "diagnostics" / self.agent_id
 
         self.assertFalse(
-            (agent_dir / "history.jsonl").exists()
+            self.history_lines(agent_dir)
         )
         self.assertFalse(
             (agent_dir / "latest" / "cpu.json").exists()
@@ -276,7 +283,7 @@ class DiagnosticHTTPTests(unittest.TestCase):
         agent_dir = self.root / "diagnostics" / self.agent_id
 
         self.assertFalse(
-            (agent_dir / "history.jsonl").exists()
+            self.history_lines(agent_dir)
         )
         self.assertFalse(
             (agent_dir / "latest" / "cpu.json").exists()
@@ -296,12 +303,11 @@ class DiagnosticHTTPTests(unittest.TestCase):
         self.assertEqual(second_response["status"], "accepted")
 
         agent_dir = self.root / "diagnostics" / self.agent_id
-        history_path = agent_dir / "history.jsonl"
         latest_path = agent_dir / "latest" / "cpu.json"
 
         history = [
             json.loads(line)
-            for line in history_path.read_text(encoding="utf-8").splitlines()
+            for line in self.history_lines(agent_dir)
         ]
 
         self.assertEqual(len(history), 1)
@@ -334,13 +340,12 @@ class DiagnosticHTTPTests(unittest.TestCase):
             first_status, first_response = self.post(message)
 
             agent_dir = self.root / "diagnostics" / self.agent_id
-            history_path = agent_dir / "history.jsonl"
             latest_path = agent_dir / "latest" / "cpu.json"
 
             # History was committed, but the latest snapshot failed.
             self.assertEqual(first_status, 500)
             self.assertEqual(first_response["status"], "error")
-            self.assertTrue(history_path.is_file())
+            self.assertTrue(self.history_lines(agent_dir))
             self.assertFalse(latest_path.exists())
 
             # Retry the identical authenticated message.
@@ -353,9 +358,7 @@ class DiagnosticHTTPTests(unittest.TestCase):
 
         history = [
             json.loads(line)
-            for line in history_path.read_text(
-                encoding="utf-8"
-            ).splitlines()
+            for line in self.history_lines(agent_dir)
         ]
 
         latest = json.loads(

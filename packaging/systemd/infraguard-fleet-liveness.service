@@ -1,0 +1,23 @@
+[Unit]
+Description=InfraGuard Fleet Liveness Evaluation
+Documentation=file:///usr/local/lib/infraguard-master/master/fleet_liveness.sh
+After=infraguard-master.service
+
+[Service]
+Type=oneshot
+User=infraguard-master
+Group=infraguard-master
+
+# Same state directory the receiver uses.
+EnvironmentFile=/etc/infraguard-master/master.conf
+ExecStart=/usr/local/lib/infraguard-master/master/fleet_liveness.sh
+
+# Status changes are printed at "notice". LogLevelMax=notice drops
+# anything quieter for this unit, including (on current systemd) the
+# info-level "Starting/Finished" lines written for every 30 s run.
+# Warnings and failures are still logged.
+SyslogLevel=notice
+LogLevelMax=notice
+
+NoNewPrivileges=true
+PrivateTmp=true

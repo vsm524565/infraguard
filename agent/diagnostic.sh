@@ -108,6 +108,8 @@ consume_diagnostic_result() {
 
     create_agent_diagnostic_message || return 1
 
+    AGENT_DIAGNOSTIC_ATTEMPTS=$((${AGENT_DIAGNOSTIC_ATTEMPTS:-0} + 1))
+
     if send_agent_diagnostic "$AGENT_DIAGNOSTIC_ENDPOINT"; then
         return 0
     else
@@ -115,10 +117,13 @@ consume_diagnostic_result() {
     fi
 
     if (( rc == 75 )); then
-        ((AGENT_DIAGNOSTIC_DELIVERY_FAILURES += 1))
+        # Keep only the first error of the cycle; the runtime logs a
+        # single summary instead of one line per failed component.
+        if (( AGENT_DIAGNOSTIC_DELIVERY_FAILURES == 0 )); then
+            AGENT_DIAGNOSTIC_FIRST_ERROR="${RESULT_METADATA["component"]}: ${TRANSPORT_LAST_ERROR:-unknown error}"
+        fi
 
-        printf '[DIAGNOSTIC] Delivery failed: %s\n' \
-            "${RESULT_METADATA["component"]}" >&2
+        AGENT_DIAGNOSTIC_DELIVERY_FAILURES=$((AGENT_DIAGNOSTIC_DELIVERY_FAILURES + 1))
 
         return 0
     fi
@@ -135,7 +140,10 @@ run_agent_diagnostic() {
         echo "ERROR: InfraGuard configuration validation failed." >&2
         return 1
     fi
+    # Per-cycle delivery accounting, read by agent/runtime.sh.
+    AGENT_DIAGNOSTIC_ATTEMPTS=0
     AGENT_DIAGNOSTIC_DELIVERY_FAILURES=0
+    AGENT_DIAGNOSTIC_FIRST_ERROR=""
     AGENT_DIAGNOSTIC_ENDPOINT="$endpoint"
 
     RUN_TIMESTAMP="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
@@ -143,8 +151,6 @@ run_agent_diagnostic() {
     run_diagnostics || return $?
 
     if (( AGENT_DIAGNOSTIC_DELIVERY_FAILURES > 0 )); then
-        printf '[DIAGNOSTIC] Delivery failures: %s\n' \
-            "$AGENT_DIAGNOSTIC_DELIVERY_FAILURES" >&2
         return 75
     fi
 

@@ -62,10 +62,10 @@ Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
 - [x] Process failure recovery — SIGKILL recovery verified on Ubuntu 26.04, Debian 13 and AlmaLinux 10.2.
 - [x] Reboot recovery verification — Agent reconnected to Master after reboot on Debian 13; services active after reboot on Ubuntu and AlmaLinux.
 - [x] Agent continues running during a Master outage and resumes delivery — verified on Debian 13 and Ubuntu 26.04 (same PID through the outage, NRestarts=0).
-- [ ] Scheduled fleet liveness evaluation (stale/offline detection currently runs manually).
-- [ ] Log rotation and retention.
-- [ ] Bounded message/audit history.
-- [ ] Controlled heartbeat logging.
+- [x] Scheduled fleet liveness evaluation — `infraguard-fleet-liveness.timer` every 30 s (Master 0.3.2); registry lock shared with the receiver; online→stale→offline verified on .105.
+- [x] Log rotation and retention — event log and install.log rotate at 1 MB, keep 5 (Master/Agent 0.3.4).
+- [x] Bounded message/audit history — diagnostic history kept 24 h in hourly files; status changes kept 7 days (Master 0.3.4).
+- [x] Controlled logging — Agent 0.3.2/0.3.3: quiet success path, outage logged once at start and recovery, UTC timestamps, clean stop, service states sent as metrics instead of printed. Master 0.3.3: only failed requests logged plus a 10-minute summary per Agent; liveness logs only status changes.
 
 ## Planned
 - [ ] External HTTP/DNS/TLS monitoring
@@ -77,7 +77,11 @@ Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
 
 ## Current Milestone
 
-Runtime Reliability — Reboot Recovery, Process Failure Recovery and Log Retention.
+Runtime Reliability — complete (November 16, 2026). Next milestone to be chosen; candidates: Agent CPU cost (finding 16), distribution-specific service names (finding 6), receiver security hardening.
+
+Closing notes:
+- [x] Agent CPU cost measured at default intervals: 2.1% of one core (Ubuntu 26.04, Agent 0.3.5).
+- [x] Recovery backups (finding 14): only leftovers from the pre-November 12 installer; current installers remove their backups after success. Cleaned up by hand.
 
 ### Lab Validation — November 15, 2026
 
@@ -99,11 +103,32 @@ Resolved in Agent 0.3.1 (verified on all three Agents the same day):
 Resolved in Master 0.3.1:
 - [x] Master installer uses the same plain copy, `restorecon` on SELinux hosts, and 15 s stability check. Upgrade verified on .105 (Ubuntu); all three Agents reconnected. The SELinux path is unit-tested but not yet run on an SELinux Master.
 
+Resolved in Master 0.3.2:
+- [x] Fleet liveness runs automatically every 30 s; the receiver and the timer share a registry lock so neither overwrites the other.
+- [x] Enrollment token is no longer printed; receiver output is unbuffered so the journal shows it.
+
+Resolved in Agent 0.3.2:
+- [x] Same failure no longer logged as both ERROR and WARN; an outage logs one WARN and one recovery line.
+- [x] Runtime log lines use UTC with a `Z` suffix.
+- [x] A normal stop exits 0 (was 143).
+
+Resolved in Agent 0.3.3 / Master 0.3.3:
+- [x] Monitored service states reach the Master (they were only printed before).
+- [x] Master access log shows failed requests only, with a 10-minute summary of accepted ones.
+- [x] Fleet liveness logs only status changes.
+
+Resolved in Master 0.3.4:
+- [x] Diagnostic history bounded to 24 h (one append per message instead of rewriting the whole file); 7-day status-change log; event log and install.log bounded.
+
+Resolved in Agent 0.3.5:
+- [x] CPU usage measured from two `/proc/stat` samples instead of parsing `top`; an idle CPU no longer reads 100% (finding 23). Load test still detected as CRITICAL.
+
 Open findings from this validation (full list in the lab test sheet):
+- Agent CPU cost is 2.1% of one core at default intervals, almost all in diagnostic cycles; `protocol/json.sh` starts `python3` for every escaped value (finding 16).
 - `master.conf` keeps `MASTER_VERSION` from the first install (still 0.3.0 after the upgrade); nothing reads it.
 - Default monitored service names are distribution-specific (`cron` vs `crond`, NetworkManager absent on Debian).
 - Agent does not start if no time server is reachable (`Requires=infraguard-time-sync.service`).
-- Enrollment token is printed to the Master service log.
+- `fleet_liveness.sh` starts 2–3 Python processes per Agent per run; needs a single pass before large fleets.
 
 ## Completed Milestones
 

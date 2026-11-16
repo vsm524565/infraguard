@@ -9,7 +9,7 @@ set -o pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-AGENT_VERSION="0.3.1"
+AGENT_VERSION="0.3.5"
 PACKAGE_NAME="infraguard-agent-${AGENT_VERSION}.tar.gz"
 
 BUILD_DIR="$PROJECT_ROOT/packaging/build"

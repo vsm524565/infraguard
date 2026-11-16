@@ -210,12 +210,16 @@ test_runtime_continues() {
         return 0
     }
 
-    sleep() {
+    wait_for_next_cycle() {
         if (( heartbeats >= 3 )); then
             RUNNING=false
         fi
         return 0
     }
+
+    record_delivery_failure() { :; }
+    record_delivery_success() { :; }
+    report_diagnostic_delivery() { :; }
 
     run_runtime || return 1
 
@@ -242,7 +246,9 @@ test_runtime_stops_on_internal_failure() {
         return 0
     }
 
-    sleep() { return 0; }
+    wait_for_next_cycle() { return 0; }
+    record_delivery_failure() { :; }
+    record_delivery_success() { :; }
 
     if run_runtime; then
         return 1

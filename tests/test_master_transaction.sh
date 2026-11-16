@@ -42,6 +42,12 @@ log_error() { :; }
 log_step() { :; }
 report_installation_failure() { :; }
 
+# The fleet liveness timer has its own unit-aware tests in
+# test_master_liveness_timer.sh. This systemctl mock tracks one unit
+# only, so the timer steps are replaced with no-ops here.
+stop_liveness_timer() { :; }
+restore_liveness_timer_state() { :; }
+
 # Mock recovery functions already covered by dedicated suites.
 backup_external_runtime() {
     EXTERNAL_BACKUP_READY="true"

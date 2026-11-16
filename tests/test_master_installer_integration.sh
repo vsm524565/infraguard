@@ -55,6 +55,12 @@ MASTER_SERVICE_SETTLE_SECONDS=15
 INSTALL_LOG="$WORK_DIR/install.log"
 verify_master_service_stable() { [[ "$MOCK_ACTIVE" == "true" ]]; }
 
+# The fleet liveness timer has its own unit-aware tests in
+# test_master_liveness_timer.sh. This systemctl mock tracks one unit
+# only, so the timer steps are replaced with no-ops here.
+stop_liveness_timer() { :; }
+restore_liveness_timer_state() { :; }
+
 pass() {
     printf 'PASS: %s\n' "$1"
     ((passed += 1))

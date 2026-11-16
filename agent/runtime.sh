@@ -23,16 +23,88 @@ AGENT_DIAGNOSTIC_INTERVAL="${INFRAGUARD_DIAGNOSTIC_INTERVAL:-${DIAGNOSTIC_INTERV
 INFRAGUARD_MASTER_ENDPOINT="$MASTER_ENDPOINT"
 
 RUNNING=true
+SLEEP_PID=""
+
+# DEBUG shows every heartbeat; INFO (default) shows start-up, one line per
+# diagnostic cycle and delivery problems; WARN and ERROR show less.
+AGENT_LOG_LEVEL="${INFRAGUARD_LOG_LEVEL:-${LOG_LEVEL:-INFO}}"
+
+# Delivery state, so an outage is logged when it starts and when it
+# ends instead of once per failed message.
+DELIVERY_STATE="ok"
+DELIVERY_FAILED_SINCE=0
+DELIVERY_FAILED_COUNT=0
+DELIVERY_LAST_REMINDER=0
+DELIVERY_REMINDER_INTERVAL=600
 
 
+# Print the numeric rank of a log level; unknown levels count as INFO.
+log_level_rank() {
+    case "$1" in
+        DEBUG) echo 10 ;;
+        INFO) echo 20 ;;
+        WARN) echo 30 ;;
+        ERROR) echo 40 ;;
+        *) echo 20 ;;
+    esac
+}
+
+
+# Log in UTC with a Z suffix, matching the protocol timestamps, so lines
+# from Agents in different timezones can be compared directly.
 log_runtime() {
     local level="$1"
     local message="$2"
 
+    if (( $(log_level_rank "$level") < $(log_level_rank "$AGENT_LOG_LEVEL") )); then
+        return 0
+    fi
+
     printf '[%s] [%s] %s\n' \
-        "$(date '+%Y-%m-%d %H:%M:%S')" \
+        "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" \
         "$level" \
         "$message"
+}
+
+
+# Record failed deliveries. Logs a WARN when the problem starts, then a
+# reminder every DELIVERY_REMINDER_INTERVAL seconds while it lasts.
+record_delivery_failure() {
+    local failures="$1"
+    local detail="$2"
+    local now
+
+    now="$(date +%s)"
+    DELIVERY_FAILED_COUNT=$((DELIVERY_FAILED_COUNT + failures))
+
+    if [[ "$DELIVERY_STATE" == "ok" ]]; then
+        DELIVERY_STATE="failing"
+        DELIVERY_FAILED_SINCE="$now"
+        DELIVERY_LAST_REMINDER="$now"
+
+        log_runtime "WARN" \
+            "Master delivery failing: ${detail:-unknown error}. Retrying every cycle; next log when delivery recovers."
+        return 0
+    fi
+
+    if (( now - DELIVERY_LAST_REMINDER >= DELIVERY_REMINDER_INTERVAL )); then
+        DELIVERY_LAST_REMINDER="$now"
+
+        log_runtime "WARN" \
+            "Master delivery still failing after $((now - DELIVERY_FAILED_SINCE))s ($DELIVERY_FAILED_COUNT failed deliveries): ${detail:-unknown error}."
+    fi
+}
+
+
+# Record a successful delivery and log the end of an outage, if any.
+record_delivery_success() {
+    if [[ "$DELIVERY_STATE" == "failing" ]]; then
+        log_runtime "INFO" \
+            "Master delivery restored after $(( $(date +%s) - DELIVERY_FAILED_SINCE ))s ($DELIVERY_FAILED_COUNT failed deliveries)."
+    fi
+
+    DELIVERY_STATE="ok"
+    DELIVERY_FAILED_COUNT=0
 }
 
 
@@ -41,6 +113,27 @@ handle_shutdown() {
     log_runtime "INFO" "Shutdown signal received."
 
     RUNNING=false
+
+    # Wake the loop at once instead of after the rest of the interval.
+    if [[ -n "$SLEEP_PID" ]]; then
+        kill "$SLEEP_PID" 2>/dev/null || true
+    fi
+}
+
+
+# Wait for the next cycle in a way a stop signal can interrupt.
+# A plain foreground "sleep" that systemd kills returns 143, which
+# errexit turned into the Agent's exit status on every normal stop.
+wait_for_next_cycle() {
+    local seconds="$1"
+
+    sleep "$seconds" &
+    SLEEP_PID=$!
+
+    # "wait" returns early (non-zero) when a trapped signal arrives.
+    wait "$SLEEP_PID" || true
+
+    SLEEP_PID=""
 }
 
 
@@ -62,39 +155,42 @@ initialize_runtime() {
     log_runtime "INFO" "Heartbeat interval: ${AGENT_RUNTIME_INTERVAL}s"
     log_runtime "INFO" "Diagnostic interval: ${AGENT_DIAGNOSTIC_INTERVAL}s"
     log_runtime "INFO" "Master endpoint: $INFRAGUARD_MASTER_ENDPOINT"
+    log_runtime "INFO" "Log level: $AGENT_LOG_LEVEL"
 }
 
 
 run_heartbeat() {
 
-    log_runtime "INFO" "Sending heartbeat."
-
     send_agent_heartbeat "$INFRAGUARD_MASTER_ENDPOINT"
 }
 
 
-
-# Run scheduled diagnostics and propagate a failed pipeline status.
+# Run one diagnostic cycle. Logging is left to the caller, which knows
+# whether a failure is a delivery problem or an internal error.
 run_scheduled_diagnostics() {
 
-    local rc
-
-    log_runtime "INFO" "Running diagnostics."
-
-    if run_agent_diagnostic "$INFRAGUARD_MASTER_ENDPOINT"; then
-        log_runtime "INFO" "Diagnostics completed."
-        return 0
-    else
-        rc=$?
-    fi
-
-    log_runtime "ERROR" \
-        "Diagnostic pipeline failed (exit=$rc)."
-
-    return "$rc"
+    run_agent_diagnostic "$INFRAGUARD_MASTER_ENDPOINT"
 }
 
 
+# Log the outcome of a diagnostic cycle that had delivery failures.
+report_diagnostic_delivery() {
+    local attempts="${AGENT_DIAGNOSTIC_ATTEMPTS:-0}"
+    local failures="${AGENT_DIAGNOSTIC_DELIVERY_FAILURES:-0}"
+    local delivered=$((attempts - failures))
+
+    if (( delivered == 0 )); then
+        # Nothing got through: the Master is unreachable or rejecting
+        # everything. Treat it as one ongoing delivery problem.
+        record_delivery_failure "$failures" "$AGENT_DIAGNOSTIC_FIRST_ERROR"
+    else
+        # Some got through, so the Master is reachable but refused
+        # specific results. That is a different problem; show it every
+        # cycle until it is fixed.
+        log_runtime "WARN" \
+            "Diagnostics partly delivered: $delivered/$attempts. First error: ${AGENT_DIAGNOSTIC_FIRST_ERROR:-unknown}."
+    fi
+}
 
 
 # Maintain monitoring schedules despite failed communication attempts.
@@ -107,13 +203,17 @@ run_runtime() {
     while [[ "$RUNNING" == "true" ]]; do
 
         if run_heartbeat; then
-            :
+            record_delivery_success
+            log_runtime "DEBUG" "Heartbeat delivered."
         else
             rc=$?
 
-            if (( rc == 75 )); then
-                log_runtime "WARN" \
-                    "Heartbeat delivery failed. Runtime continuing."
+            if [[ "$RUNNING" != "true" ]]; then
+                # A stop signal also kills the child that was running
+                # (curl, a collector). That is a normal stop, not a fault.
+                break
+            elif (( rc == 75 )); then
+                record_delivery_failure 1 "heartbeat: ${TRANSPORT_LAST_ERROR:-unknown error}"
             else
                 log_runtime "ERROR" \
                     "Heartbeat processing failed (exit=$rc)."
@@ -126,13 +226,16 @@ run_runtime() {
         if (( current_time - last_diagnostic >= AGENT_DIAGNOSTIC_INTERVAL )); then
 
             if run_scheduled_diagnostics; then
-                :
+                record_delivery_success
+                log_runtime "INFO" \
+                    "Diagnostics delivered: ${AGENT_DIAGNOSTIC_ATTEMPTS:-0}/${AGENT_DIAGNOSTIC_ATTEMPTS:-0}."
             else
                 rc=$?
 
-                if (( rc == 75 )); then
-                    log_runtime "WARN" \
-                        "Diagnostic delivery incomplete. Runtime continuing."
+                if [[ "$RUNNING" != "true" ]]; then
+                    break
+                elif (( rc == 75 )); then
+                    report_diagnostic_delivery
                 else
                     log_runtime "ERROR" \
                         "Internal diagnostic failure (exit=$rc)."
@@ -148,7 +251,7 @@ run_runtime() {
             break
         fi
 
-        sleep "$AGENT_RUNTIME_INTERVAL"
+        wait_for_next_cycle "$AGENT_RUNTIME_INTERVAL"
 
     done
 }
