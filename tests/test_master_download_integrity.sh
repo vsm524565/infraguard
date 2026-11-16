@@ -85,7 +85,7 @@ assert_rejected() {
 }
 
 MASTER_PACKAGE_URL="http://mock.local"
-PACKAGE_NAME="infraguard-master-0.3.2.tar.gz"
+PACKAGE_NAME="infraguard-master-0.3.3.tar.gz"
 
 MOCK_SOURCE_PACKAGE="$WORK_DIR/package.tar.gz"
 printf 'InfraGuard integrity fixture\n' > "$MOCK_SOURCE_PACKAGE"

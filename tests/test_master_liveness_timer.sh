@@ -78,18 +78,20 @@ if run_liveness "$NOW" > "$WORK_DIR/out.txt" &&
    [[ "$(record_status "$FRESH_ID")" == "online" ]] &&
    [[ "$(record_status "$OLD_ID")" == "offline" ]] &&
    [[ "$(grep -c . "$EVENTS")" == "1" ]] &&
-   grep -q "\"agent_id\":\"$OLD_ID\".*\"new_status\":\"offline\"" "$EVENTS"; then
+   grep -q "\"agent_id\":\"$OLD_ID\".*\"new_status\":\"offline\"" "$EVENTS" &&
+   [[ "$(cat "$WORK_DIR/out.txt")" == "$OLD_ID: online -> offline" ]]; then
     pass "Statuses evaluated and one transition event recorded"
 else
     fail "Statuses evaluated and one transition event recorded"
 fi
 
 # 2 — Second run with nothing changed adds no events.
-if run_liveness "$NOW" > /dev/null &&
-   [[ "$(grep -c . "$EVENTS")" == "1" ]]; then
-    pass "Repeat run is idempotent"
+if run_liveness "$NOW" > "$WORK_DIR/out.txt" &&
+   [[ "$(grep -c . "$EVENTS")" == "1" ]] &&
+   [[ ! -s "$WORK_DIR/out.txt" ]]; then
+    pass "Repeat run is idempotent and prints nothing"
 else
-    fail "Repeat run is idempotent"
+    fail "Repeat run is idempotent and prints nothing"
 fi
 
 # 3 — A temporary file next to the records is ignored.

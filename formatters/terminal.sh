@@ -7,6 +7,7 @@ format_result() {
 
     local component="${RESULT_METADATA["component"]}"
     local status="${RESULT_METADATA["status"]}"
+    local service
 
     echo "Component : ${component^^}"
     echo "------------------------------"
@@ -54,6 +55,12 @@ format_result() {
             ;;
 
         services)
+            # Monitored services in the order they are configured.
+            for service in $SERVICES; do
+                printf '%-15s : %s\n' \
+                    "$service" \
+                    "${RESULT_METRICS["service_${service}"]:-UNKNOWN}"
+            done
             echo "Failed Services : ${RESULT_METRICS["failed_services"]}"
             ;;
 

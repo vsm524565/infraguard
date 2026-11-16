@@ -65,6 +65,16 @@ MASTER_PORT = int(
     )
 )
 
+# "errors" (default): log only failed requests, plus a summary of
+# accepted ones every REQUEST_SUMMARY_INTERVAL seconds.
+# "all": also log every accepted request, for troubleshooting.
+MASTER_ACCESS_LOG = os.environ.get(
+    "INFRAGUARD_MASTER_ACCESS_LOG",
+    MASTER_CONFIG.get("MASTER_ACCESS_LOG", "errors"),
+).strip().lower()
+
+REQUEST_SUMMARY_INTERVAL = 600
+
 ENROLLMENT_TOKEN_FILE = Path(MASTER_STATE_DIR) / "enrollment" / "token"
 REGISTRY_DIR = Path(MASTER_STATE_DIR) / "registry"
 # Shared with master/fleet_liveness.sh, which takes the same lock with
@@ -529,7 +539,74 @@ def consume_enrollment_token():
     return True
 
 
+class RequestSummary:
+    """Count accepted requests per client address.
+
+    One line every `interval` seconds replaces one access-log line per
+    request (about ten a minute for each Agent at test intervals), while
+    still showing which Agents are delivering and how much.
+    """
+
+    MAX_LISTED_CLIENTS = 10
+
+    def __init__(self, interval, clock=time.monotonic):
+        self.interval = interval
+        self.clock = clock
+        self.started = clock()
+        self.counts = {}
+
+    def record(self, client):
+        """Count one request; return a summary line when one is due."""
+        self.counts[client] = self.counts.get(client, 0) + 1
+
+        now = self.clock()
+        elapsed = now - self.started
+
+        if elapsed < self.interval:
+            return None
+
+        line = self.format(elapsed)
+        self.counts = {}
+        self.started = now
+        return line
+
+    def format(self, elapsed):
+        total = sum(self.counts.values())
+
+        if len(self.counts) <= self.MAX_LISTED_CLIENTS:
+            detail = ", ".join(
+                f"{client}={count}"
+                for client, count in sorted(self.counts.items())
+            )
+        else:
+            detail = f"{len(self.counts)} clients"
+
+        return (
+            f"Accepted {total} requests in the last {int(elapsed)}s: "
+            f"{detail}"
+        )
+
+
+REQUEST_SUMMARY = RequestSummary(REQUEST_SUMMARY_INTERVAL)
+
+
 class InfraGuardHandler(BaseHTTPRequestHandler):
+
+    def log_request(self, code="-", size="-"):
+        """Log failed requests; count accepted ones for the summary."""
+        try:
+            status = int(code)
+        except (TypeError, ValueError):
+            status = 0
+
+        if MASTER_ACCESS_LOG == "all" or not 200 <= status < 300:
+            super().log_request(code, size)
+
+        if 200 <= status < 300:
+            line = REQUEST_SUMMARY.record(self.client_address[0])
+
+            if line:
+                print(line, flush=True)
 
     def send_json(self, status_code, response):
         body = json.dumps(response).encode("utf-8")

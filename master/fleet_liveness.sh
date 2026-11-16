@@ -62,20 +62,24 @@ PY
     status="$(evaluate_agent_liveness "$last_seen" "$reference_time")" ||
         return 1
 
-    if [[ "$status" != "$previous_status" ]]; then
-
-        transition_timestamp="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
-
-        record_agent_status_transition \
-            "$agent_id" \
-            "$previous_status" \
-            "$status" \
-            "$transition_timestamp" || return 1
+    # Nothing changed: leave the record and the journal alone. With the
+    # timer running every 30 s, printing every Agent on every run would
+    # add thousands of identical lines a day.
+    if [[ "$status" == "$previous_status" ]]; then
+        return 0
     fi
+
+    transition_timestamp="$(date -u '+%Y-%m-%dT%H:%M:%SZ')"
+
+    record_agent_status_transition \
+        "$agent_id" \
+        "$previous_status" \
+        "$status" \
+        "$transition_timestamp" || return 1
 
     update_agent_status "$agent_id" "$status" || return 1
 
-    printf '%s %s\n' "$agent_id" "$status"
+    printf '%s: %s -> %s\n' "$agent_id" "$previous_status" "$status"
 }
 
 evaluate_registered_agents() {
