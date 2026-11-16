@@ -116,8 +116,10 @@ Resolved in Agent 0.3.3 / Master 0.3.3:
 Resolved in Master 0.3.4:
 - [x] Diagnostic history bounded to 24 h (one append per message instead of rewriting the whole file); 7-day status-change log; event log and install.log bounded.
 
+Resolved in Agent 0.3.5:
+- [x] CPU usage measured from two `/proc/stat` samples instead of parsing `top`; an idle CPU no longer reads 100% (finding 23). Load test still detected as CRITICAL.
+
 Open findings from this validation (full list in the lab test sheet):
-- CPU check reports an idle CPU as 100% (CRITICAL): `top` output parsing breaks at `100.0 id` (finding 23, High).
 - Recovery backups left on the Master after failed installs (finding 14).
 - `master.conf` keeps `MASTER_VERSION` from the first install (still 0.3.0 after the upgrade); nothing reads it.
 - Default monitored service names are distribution-specific (`cron` vs `crond`, NetworkManager absent on Debian).

@@ -81,7 +81,7 @@ assert_rejected() {
 }
 
 AGENT_PACKAGE_URL="http://mock.local"
-PACKAGE_NAME="infraguard-agent-0.3.4.tar.gz"
+PACKAGE_NAME="infraguard-agent-0.3.5.tar.gz"
 
 MOCK_SOURCE_PACKAGE="$WORK_DIR/package.tar.gz"
 printf 'InfraGuard integrity fixture\n' > "$MOCK_SOURCE_PACKAGE"
