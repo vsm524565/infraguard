@@ -1,0 +1,1458 @@
+#!/bin/bash
+
+# InfraGuard
+# Master Bootstrap Installer
+
+set -o errexit
+set -o nounset
+set -o pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Keep privileged bootstrap state separate from Master application state.
+INFRAGUARD_STATE_DIR="/var/lib/infraguard-master-installer"
+export INFRAGUARD_STATE_DIR
+
+source "$SCRIPT_DIR/time_sync.sh"
+
+MASTER_VERSION="${MASTER_VERSION:-0.3.1}"
+
+MASTER_USER="infraguard-master"
+MASTER_GROUP="infraguard-master"
+
+MASTER_INSTALL_DIR="${INFRAGUARD_MASTER_INSTALL_DIR:-/usr/local/lib/infraguard-master}"
+MASTER_CONFIG_DIR="${INFRAGUARD_MASTER_CONFIG_DIR:-/etc/infraguard-master}"
+MASTER_STATE_DIR="${INFRAGUARD_MASTER_STATE_DIR:-/var/lib/infraguard-master}"
+MASTER_LOG_DIR="${INFRAGUARD_MASTER_LOG_DIR:-/var/log/infraguard-master}"
+MASTER_SOFTWARE_WAS_PRESENT="unknown"
+MASTER_SERVICE_WAS_INSTALLED="unknown"
+MASTER_SERVICE_WAS_ACTIVE="unknown"
+MASTER_SERVICE_WAS_ENABLED="unknown"
+MASTER_CONFIG_WAS_PRESENT="unknown"
+
+INSTALL_LOG="$MASTER_LOG_DIR/install.log"
+
+PACKAGE_NAME="infraguard-master-${MASTER_VERSION}.tar.gz"
+MASTER_PACKAGE_URL="${MASTER_PACKAGE_URL:-}"
+
+# How long the Master must stay running, with the same process and no
+# automatic restarts, before the installation counts as successful.
+# It must be longer than RestartSec=5 in the unit.
+MASTER_SERVICE_SETTLE_SECONDS="${INFRAGUARD_SERVICE_SETTLE_SECONDS:-15}"
+TIME_SYNC_INSTALL_DIR="/usr/local/lib/infraguard-time-sync"
+
+TEMP_DIR=""
+STAGING_DIR=""
+BACKUP_DIR=""
+EXTERNAL_BACKUP_DIR=""
+EXTERNAL_BACKUP_READY="false"
+MASTER_RECOVERY_ROOT="${INFRAGUARD_MASTER_RECOVERY_ROOT:-/var/lib/infraguard-master-installer/recovery}"
+MASTER_TIME_SYNC_SCRIPT="${INFRAGUARD_TIME_SYNC_SCRIPT_PATH:-/usr/local/lib/infraguard-time-sync/time_sync.sh}"
+MASTER_TIME_SYNC_UNIT="${INFRAGUARD_TIME_SYNC_UNIT_PATH:-/etc/systemd/system/infraguard-time-sync.service}"
+MASTER_SYSTEMD_UNIT="${INFRAGUARD_MASTER_UNIT_PATH:-/etc/systemd/system/infraguard-master.service}"
+
+CURRENT_STEP=""
+INSTALL_RESULT="FAILED"
+BACKUP_STATUS="NOT_CREATED"
+# Track the original Master installation and systemd state.
+TRANSACTION_STARTED="false"
+ROLLBACK_ATTEMPTED="false"
+ROLLBACK_SUCCEEDED="false"
+
+MASTER_SOFTWARE_WAS_PRESENT="unknown"
+MASTER_SERVICE_WAS_INSTALLED="unknown"
+MASTER_SERVICE_WAS_ACTIVE="unknown"
+MASTER_SERVICE_WAS_ENABLED="unknown"
+validate_recovery_ancestors() {
+    # Reject symlinks in any component of an absolute recovery path.
+    local recovery_path="$1"
+    local current_path=""
+    local component
+    local -a components
+
+    if [[ "$recovery_path" != /* ]]; then
+        log_error "Recovery path must be absolute."
+        return 1
+    fi
+
+    IFS='/' read -r -a components <<< "$recovery_path"
+
+    for component in "${components[@]}"; do
+        [[ -z "$component" ]] && continue
+
+        if [[ "$component" == "." || "$component" == ".." ]]; then
+            log_error "Recovery path contains an unsafe component."
+            return 1
+        fi
+
+        current_path="$current_path/$component"
+
+        if [[ -L "$current_path" ]]; then
+            log_error "Recovery path contains a symlink: $current_path"
+            return 1
+        fi
+
+        if [[ -e "$current_path" && ! -d "$current_path" ]]; then
+            log_error "Recovery path contains a non-directory: $current_path"
+            return 1
+        fi
+    done
+}
+validate_recovery_directory() {
+    # Require a root-owned private recovery directory.
+    local directory="$1"
+    local owner_uid
+    local owner_gid
+    local permissions
+
+    if [[ -L "$directory" || ! -d "$directory" ]]; then
+        log_error "Invalid recovery directory: $directory"
+        return 1
+    fi
+
+    owner_uid="$(stat -c '%u' -- "$directory")" || return 1
+    owner_gid="$(stat -c '%g' -- "$directory")" || return 1
+    permissions="$(stat -c '%a' -- "$directory")" || return 1
+
+    if [[ "$owner_uid" != "0" ||
+          "$owner_gid" != "0" ||
+          "$permissions" != "700" ]]; then
+        log_error "Unsafe recovery directory ownership or permissions: $directory"
+        return 1
+    fi
+}
+backup_external_runtime() {
+    # Keep installer recovery data outside service-writable application state.
+    local recovery_root="$MASTER_RECOVERY_ROOT"
+    local recovery_parent
+
+    recovery_parent="$(dirname -- "$recovery_root")" || return 1
+    # Validate all recovery path components before creating directories.
+    validate_recovery_ancestors "$recovery_root" || return 1
+    # Reject symlinked recovery directories before creating backup data.
+    if [[ -L "$recovery_parent" || -L "$recovery_root" ]]; then
+        log_error "Recovery path contains a symlink."
+        return 1
+    fi
+    # Reject existing recovery paths that are not directories.
+    if [[ -e "$recovery_parent" && ! -d "$recovery_parent" ]]; then
+        log_error "Recovery parent exists but is not a directory."
+        return 1
+    fi
+
+    if [[ -e "$recovery_root" && ! -d "$recovery_root" ]]; then
+        log_error "Recovery root exists but is not a directory."
+        return 1
+    fi
+    # Protect both the recovery parent and the recovery directory.
+    install -d -o root -g root -m 0700 "$recovery_parent" || return 1
+    install -d -o root -g root -m 0700 "$recovery_root" || return 1
+    # Verify the recovery directories before writing backup data.
+    validate_recovery_directory "$recovery_parent" || return 1
+    validate_recovery_directory "$recovery_root" || return 1
+    EXTERNAL_BACKUP_READY="false"
+    EXTERNAL_BACKUP_DIR="$(mktemp -d "$recovery_root/external.XXXXXXXX")" ||
+        return 1
+
+    chmod 0700 "$EXTERNAL_BACKUP_DIR" || return 1
+
+    local files=(
+        "$MASTER_TIME_SYNC_SCRIPT"
+        "$MASTER_TIME_SYNC_UNIT"
+        "$MASTER_SYSTEMD_UNIT"
+    )
+
+    local file
+    local backup_target
+    local manifest="$EXTERNAL_BACKUP_DIR/files.manifest"
+    local checksums="$EXTERNAL_BACKUP_DIR/files.sha256"
+
+    : > "$manifest" || return 1
+    : > "$checksums" || return 1
+
+    for file in "${files[@]}"; do
+        if [[ -f "$file" ]]; then
+            backup_target="$EXTERNAL_BACKUP_DIR$file"
+
+            mkdir -p "$(dirname "$backup_target")" || return 1
+            cp -p "$file" "$backup_target" || return 1
+
+            # Record the checksum of the preserved backup copy.
+            (
+                cd "$EXTERNAL_BACKUP_DIR" || exit 1
+                sha256sum -- "${file#/}"
+            ) >> "$checksums" || return 1
+
+            printf 'PRESENT %s\n' "$file" >> "$manifest" || return 1
+        elif [[ ! -e "$file" && ! -L "$file" ]]; then
+            printf 'ABSENT %s\n' "$file" >> "$manifest" || return 1
+        else
+            log_error "Unsupported external runtime file type: $file"
+            return 1
+        fi
+    done
+
+    EXTERNAL_BACKUP_READY="true"
+
+    log_info "External Master runtime backup prepared: $EXTERNAL_BACKUP_DIR"
+}
+restore_external_runtime() {
+    # Validate the backup manifest before restoring external runtime files.
+    if [[ "$EXTERNAL_BACKUP_READY" != "true" ]] ||
+       [[ -z "$EXTERNAL_BACKUP_DIR" ]] ||
+       [[ ! -d "$EXTERNAL_BACKUP_DIR" ]]; then
+        log_error "External runtime backup is unavailable."
+        return 1
+    fi
+
+    local manifest="$EXTERNAL_BACKUP_DIR/files.manifest"
+
+    if [[ ! -f "$manifest" ]]; then
+        log_error "External runtime backup manifest is missing."
+        return 1
+    fi
+
+    local files=(
+        "$MASTER_TIME_SYNC_SCRIPT"
+        "$MASTER_TIME_SYNC_UNIT"
+        "$MASTER_SYSTEMD_UNIT"
+    )
+
+    local file
+    local status
+    local backup_source
+    local entry
+    local index
+    local -a statuses=()
+    local -a manifest_entries=()
+
+    # Read the complete manifest before modifying external runtime files.
+    mapfile -t manifest_entries < "$manifest" || return 1
+
+    if [[ "${#manifest_entries[@]}" -ne "${#files[@]}" ]]; then
+        log_error "Unexpected number of backup manifest entries."
+        return 1
+    fi
+
+    # Validate each entry against its expected file and backup copy.
+    for index in "${!files[@]}"; do
+        file="${files[$index]}"
+        entry="${manifest_entries[$index]}"
+
+        if [[ "$entry" == "PRESENT $file" ]]; then
+            status="PRESENT"
+            backup_source="$EXTERNAL_BACKUP_DIR$file"
+
+            if [[ ! -f "$backup_source" ]] || [[ -L "$backup_source" ]]; then
+                log_error "Required backup file is missing or invalid: $file"
+                return 1
+            fi
+        elif [[ "$entry" == "ABSENT $file" ]]; then
+            status="ABSENT"
+        else
+            log_error "Invalid backup manifest entry: $file"
+            return 1
+        fi
+
+        statuses+=("$status")
+    done
+    # Verify backup integrity before modifying runtime files.
+    local checksums="$EXTERNAL_BACKUP_DIR/files.sha256"
+
+    if [[ ! -f "$checksums" ]] || [[ -L "$checksums" ]]; then
+        log_error "External runtime backup checksums are missing or invalid."
+        return 1
+    fi
+
+    local -a checksum_entries=()
+    mapfile -t checksum_entries < "$checksums" || return 1
+
+    local expected_checksum_count=0
+
+    for status in "${statuses[@]}"; do
+        if [[ "$status" == "PRESENT" ]]; then
+            ((expected_checksum_count += 1))
+        fi
+    done
+
+    if [[ "${#checksum_entries[@]}" -ne "$expected_checksum_count" ]]; then
+        log_error "Unexpected number of backup checksum entries."
+        return 1
+    fi
+    # Ensure checksum records reference exactly the expected backup files.
+    local checksum_index=0
+    local checksum_entry
+    local expected_path
+
+    for index in "${!files[@]}"; do
+        if [[ "${statuses[$index]}" != "PRESENT" ]]; then
+            continue
+        fi
+
+        expected_path="${files[$index]#/}"
+        checksum_entry="${checksum_entries[$checksum_index]}"
+
+        if [[ ! "$checksum_entry" =~ ^[[:xdigit:]]{64}\ \  ]] ||
+           [[ "${checksum_entry:66}" != "$expected_path" ]]; then
+            log_error "Invalid backup checksum entry: $expected_path"
+            return 1
+        fi
+
+        ((checksum_index += 1))
+    done
+    # An empty checksum file is valid when all original files were absent.
+    if [[ "$expected_checksum_count" -gt 0 ]]; then
+        if ! (
+            cd "$EXTERNAL_BACKUP_DIR" || exit 1
+            sha256sum --check --status -- "$checksums"
+        ); then
+            log_error "External runtime backup checksum verification failed."
+            return 1
+        fi
+    fi
+    # Apply the validated backup.
+    for index in "${!files[@]}"; do
+        file="${files[$index]}"
+        status="${statuses[$index]}"
+
+        if [[ "$status" == "PRESENT" ]]; then
+            backup_source="$EXTERNAL_BACKUP_DIR$file"
+
+            install -d "$(dirname "$file")" || return 1
+            cp -p "$backup_source" "$file" || return 1
+        else
+            rm -f "$file" || return 1
+        fi
+    done
+
+    systemctl daemon-reload || return 1
+
+    log_info "External Master runtime files restored."
+}
+install_time_sync_runtime() {
+    local runtime_source="$MASTER_INSTALL_DIR/infraguard-time-sync/time_sync.sh"
+    local runtime_target_dir="/usr/local/lib/infraguard-time-sync"
+    local runtime_target="$runtime_target_dir/time_sync.sh"
+
+    local unit_source="$MASTER_INSTALL_DIR/systemd/infraguard-time-sync.service"
+    local unit_target="/etc/systemd/system/infraguard-time-sync.service"
+
+    if [[ ! -f "$runtime_source" ]]; then
+        echo "ERROR: Runtime time-sync script not found: $runtime_source" >&2
+        return 1
+    fi
+
+    if [[ ! -f "$unit_source" ]]; then
+        echo "ERROR: Runtime time-sync systemd unit not found: $unit_source" >&2
+        return 1
+    fi
+
+    install -d \
+        -o root \
+        -g root \
+        -m 0755 \
+        "$runtime_target_dir"
+
+    install \
+        -o root \
+        -g root \
+        -m 0755 \
+        "$runtime_source" \
+        "$runtime_target"
+
+    install \
+        -o root \
+        -g root \
+        -m 0644 \
+        "$unit_source" \
+        "$unit_target"
+
+    systemctl daemon-reload
+
+    echo "InfraGuard runtime time-sync service installed."
+}
+
+log_message() {
+    local level="$1"
+    local message="$2"
+
+    printf '[%s] [%s] %s\n' \
+        "$(date '+%Y-%m-%d %H:%M:%S')" \
+        "$level" \
+        "$message" >> "$INSTALL_LOG"
+}
+
+
+log_info() {
+    log_message "INFO" "$1"
+}
+
+
+log_error() {
+    log_message "ERROR" "$1"
+}
+
+
+log_step() {
+    log_message "STEP" "$1"
+}
+
+
+create_log_directory() {
+
+    install -d \
+        -o root \
+        -g root \
+        -m 0750 \
+        "$MASTER_LOG_DIR"
+
+    touch "$INSTALL_LOG"
+
+    chown root:root "$INSTALL_LOG"
+    chmod 0640 "$INSTALL_LOG"
+}
+
+
+require_root() {
+
+    if [[ "$EUID" -ne 0 ]]; then
+        echo "ERROR: This installer must be run as root." >&2
+        exit 1
+    fi
+}
+
+
+detect_package_manager() {
+
+    if command -v apt-get >/dev/null 2>&1; then
+        PACKAGE_MANAGER="apt-get"
+    elif command -v dnf >/dev/null 2>&1; then
+        PACKAGE_MANAGER="dnf"
+    elif command -v yum >/dev/null 2>&1; then
+        PACKAGE_MANAGER="yum"
+    else
+        echo "ERROR: Unsupported package manager." >&2
+        return 1
+    fi
+
+    echo "Package manager: $PACKAGE_MANAGER"
+}
+
+
+check_prerequisites() {
+
+    detect_package_manager
+
+    local required_commands=(
+        id
+        useradd
+        groupadd
+        install
+        tar
+        curl
+        runuser
+        python3
+        openssl
+        sha256sum
+        grep
+        awk
+        mktemp
+        find
+        getent
+        systemctl
+    )
+
+    local command
+
+    for command in "${required_commands[@]}"; do
+        if ! command -v "$command" >/dev/null 2>&1; then
+            echo "ERROR: Required command not found: $command" >&2
+            return 1
+        fi
+    done
+
+    echo "Prerequisites: OK"
+}
+
+
+create_master_account() {
+
+    if getent group "$MASTER_GROUP" >/dev/null 2>&1; then
+        echo "Master group already exists: $MASTER_GROUP"
+    else
+        groupadd --system "$MASTER_GROUP"
+        echo "Created Master group: $MASTER_GROUP"
+    fi
+
+    if id "$MASTER_USER" >/dev/null 2>&1; then
+        echo "Master user already exists: $MASTER_USER"
+    else
+        useradd \
+            --system \
+            --gid "$MASTER_GROUP" \
+            --home-dir "$MASTER_STATE_DIR" \
+            --no-create-home \
+            --shell /usr/sbin/nologin \
+            "$MASTER_USER"
+
+        echo "Created Master user: $MASTER_USER"
+    fi
+}
+
+
+create_directories() {
+
+    install -d \
+        -o root \
+        -g root \
+        -m 0755 \
+        "$(dirname "$MASTER_INSTALL_DIR")"
+
+    install -d \
+        -o "$MASTER_USER" \
+        -g "$MASTER_GROUP" \
+        -m 0750 \
+        "$MASTER_CONFIG_DIR"
+
+    install -d \
+        -o "$MASTER_USER" \
+        -g "$MASTER_GROUP" \
+        -m 0750 \
+        "$MASTER_STATE_DIR"
+
+    install -d \
+        -o "$MASTER_USER" \
+        -g "$MASTER_GROUP" \
+        -m 0750 \
+        "$MASTER_LOG_DIR"
+}
+
+
+download_package() {
+
+    if [[ -z "$MASTER_PACKAGE_URL" ]]; then
+        echo "ERROR: MASTER_PACKAGE_URL is not configured." >&2
+        return 1
+    fi
+
+    TEMP_DIR="$(mktemp -d)"
+
+    local package_file="$TEMP_DIR/$PACKAGE_NAME"
+
+    echo "Downloading Master package..."
+
+    curl \
+        --fail \
+        --silent \
+        --show-error \
+        --location \
+        "$MASTER_PACKAGE_URL/$PACKAGE_NAME" \
+        --output "$package_file" || return 1
+
+    # Verify the exact archive downloaded for installation.
+    if [[ -n "${MASTER_PACKAGE_SHA256:-}" ]]; then
+        if [[ ! "$MASTER_PACKAGE_SHA256" =~ ^[[:xdigit:]]{64}$ ]]; then
+            log_error "Invalid expected Master package SHA-256."
+            return 1
+        fi
+
+        if ! printf '%s  %s\n' \
+            "$MASTER_PACKAGE_SHA256" "$package_file" |
+            sha256sum --check --status; then
+
+            log_error "Downloaded Master package checksum mismatch."
+            return 1
+        fi
+
+        log_info "Downloaded Master package SHA-256 verified."
+    else
+        log_error "MASTER_PACKAGE_SHA256 is required."
+        return 1
+    fi
+    echo "Package downloaded."
+
+    MASTER_PACKAGE_FILE="$package_file"
+}
+
+
+validate_package() {
+    # Validate the complete Master archive before extraction.
+
+    local package_file="$MASTER_PACKAGE_FILE"
+    local expected_root="infraguard-master-${MASTER_VERSION}"
+
+    if [[ ! -f "$package_file" || -L "$package_file" ]]; then
+        log_error "Master package is missing or invalid."
+        return 1
+    fi
+
+    python3 - "$package_file" "$expected_root" <<'PY'
+import sys
+import tarfile
+from pathlib import PurePosixPath
+
+archive_path, expected_root = sys.argv[1:]
+seen = set()
+version_found = False
+
+try:
+    with tarfile.open(archive_path, "r:gz") as archive:
+        members = archive.getmembers()
+
+        if not members:
+            raise ValueError("Empty Master package")
+
+        for member in members:
+            name = member.name
+            path = PurePosixPath(name)
+            parts = name.split("/")
+
+            if (
+                not name
+                or name.startswith("/")
+                or "\\" in name
+                or any(part in ("", ".", "..") for part in parts)
+            ):
+                if not (
+                    member.isdir()
+                    and name.endswith("/")
+                    and all(
+                        part not in ("", ".", "..")
+                        for part in name[:-1].split("/")
+                    )
+                ):
+                    raise ValueError(f"Unsafe archive path: {name}")
+
+            if path.parts[0] != expected_root:
+                raise ValueError(f"Unexpected package root: {name}")
+
+            if not (member.isfile() or member.isdir()):
+                raise ValueError(f"Unsupported archive member: {name}")
+
+            normalized = str(path)
+
+            if normalized in seen:
+                raise ValueError(f"Duplicate archive member: {name}")
+
+            seen.add(normalized)
+
+            if normalized == f"{expected_root}/VERSION":
+                if not member.isfile():
+                    raise ValueError("VERSION is not a regular file")
+
+                version_found = True
+
+        if not version_found:
+            raise ValueError("Master VERSION file is missing")
+
+except (tarfile.TarError, OSError, ValueError) as error:
+    print(f"ERROR: Invalid Master package: {error}", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+
+prepare_staging_install() {
+    # Extract the validated Master package into a private workspace
+    # before activating it.
+
+    local extracted_dir="$TEMP_DIR/infraguard-master-${MASTER_VERSION}"
+    local staging_candidate="$MASTER_INSTALL_DIR.new.$$"
+
+    log_info "Preparing new Master installation."
+
+    if [[ -e "$staging_candidate" || -L "$staging_candidate" ]]; then
+        log_error "Master staging destination already exists."
+        return 1
+    fi
+
+    if [[ -e "$extracted_dir" || -L "$extracted_dir" ]]; then
+        log_error "Master extraction destination already exists."
+        return 1
+    fi
+
+    tar -xzf "$MASTER_PACKAGE_FILE" \
+        -C "$TEMP_DIR" || return 1
+
+    if [[ ! -d "$extracted_dir" || -L "$extracted_dir" ]]; then
+        log_error "Extracted Master directory is invalid."
+        return 1
+    fi
+
+    if [[ ! -f "$extracted_dir/VERSION" ||
+          -L "$extracted_dir/VERSION" ]]; then
+        log_error "Master VERSION file is missing or invalid."
+        return 1
+    fi
+
+    if [[ "$(cat "$extracted_dir/VERSION")" != "$MASTER_VERSION" ]]; then
+        log_error "Master package version mismatch."
+        return 1
+    fi
+
+    mkdir -m 0700 -- "$staging_candidate" || return 1
+    STAGING_DIR="$staging_candidate"
+
+    # Plain recursive copy, not "cp -a": archive mode would also copy
+    # the SELinux label of the /tmp workspace (user_tmp_t). New files
+    # take the label of their destination instead. Ownership and modes
+    # are reset below.
+    cp -R -- "$extracted_dir/." "$STAGING_DIR/" || return 1
+
+    chown -R root:root -- "$STAGING_DIR" || return 1
+
+    find "$STAGING_DIR" -type d \
+        -exec chmod 755 {} + || return 1
+
+    find "$STAGING_DIR" -type f \
+        -exec chmod 644 {} + || return 1
+
+    find "$STAGING_DIR" -type f -name '*.sh' \
+        -exec chmod 755 {} + || return 1
+
+    log_info "Master staging installation prepared."
+}
+
+begin_master_transaction() {
+    # Record the original Master installation and service state
+    # before modifying the installed runtime.
+
+    local load_state
+    local enable_state
+    local config_file="$MASTER_CONFIG_DIR/master.conf"
+
+    if [[ -e "$MASTER_INSTALL_DIR" || -L "$MASTER_INSTALL_DIR" ]]; then
+
+        if [[ ! -d "$MASTER_INSTALL_DIR" ||
+              -L "$MASTER_INSTALL_DIR" ]]; then
+            log_error "Existing Master installation path is unsafe."
+            return 1
+        fi
+
+        MASTER_SOFTWARE_WAS_PRESENT="true"
+    else
+        MASTER_SOFTWARE_WAS_PRESENT="false"
+    fi
+
+    # Determine whether the Master systemd unit originally existed.
+    load_state="$(
+        systemctl show \
+            --property=LoadState \
+            --value infraguard-master.service
+    )" || return 1
+
+    case "$load_state" in
+        loaded)
+            MASTER_SERVICE_WAS_INSTALLED="true"
+            ;;
+        not-found)
+            MASTER_SERVICE_WAS_INSTALLED="false"
+            ;;
+        *)
+            log_error "Unsupported original Master unit state: $load_state"
+            return 1
+            ;;
+    esac
+
+    if systemctl is-active --quiet infraguard-master.service; then
+        MASTER_SERVICE_WAS_ACTIVE="true"
+    else
+        MASTER_SERVICE_WAS_ACTIVE="false"
+    fi
+
+    if [[ "$MASTER_SERVICE_WAS_INSTALLED" == "false" ]]; then
+        MASTER_SERVICE_WAS_ENABLED="false"
+    else
+        enable_state="$(
+            systemctl is-enabled infraguard-master.service 2>/dev/null
+        )" || true
+
+        case "$enable_state" in
+            enabled)
+                MASTER_SERVICE_WAS_ENABLED="true"
+                ;;
+            disabled)
+                MASTER_SERVICE_WAS_ENABLED="false"
+                ;;
+            *)
+                log_error "Unsupported original Master enable state: $enable_state"
+                return 1
+                ;;
+        esac
+    fi
+
+    # Preserve the original configuration lifecycle.
+    if [[ -L "$config_file" ]]; then
+        log_error "Master configuration is a symlink."
+        return 1
+    elif [[ -f "$config_file" ]]; then
+        MASTER_CONFIG_WAS_PRESENT="true"
+    elif [[ ! -e "$config_file" ]]; then
+        MASTER_CONFIG_WAS_PRESENT="false"
+    else
+        log_error "Unsupported Master configuration file type."
+        return 1
+    fi
+
+    # Recovery must be available before beginning the transaction.
+    if ! backup_external_runtime; then
+        log_error "Master transaction preparation failed."
+
+        if [[ -n "$EXTERNAL_BACKUP_DIR" ]]; then
+            log_error "Incomplete recovery data: $EXTERNAL_BACKUP_DIR"
+        fi
+
+        return 1
+    fi
+
+    TRANSACTION_STARTED="true"
+
+    log_info "Master installation transaction prepared."
+}
+restore_master_service_state() {
+    # Restore the original Master service enablement and activity.
+
+    local result=0
+
+    systemctl daemon-reload || return 1
+
+    if [[ "$MASTER_SERVICE_WAS_INSTALLED" == "false" ]]; then
+
+        if systemctl is-active --quiet infraguard-master.service; then
+            log_error "Master service remains active after rollback."
+            return 1
+        fi
+
+        if systemctl is-enabled --quiet infraguard-master.service; then
+            log_error "Master service remains enabled after rollback."
+            return 1
+        fi
+
+        log_info "Original Master service was absent."
+        return 0
+    fi
+
+    case "$MASTER_SERVICE_WAS_ENABLED" in
+        true)
+            systemctl enable infraguard-master.service || result=1
+            ;;
+        false)
+            systemctl disable infraguard-master.service || result=1
+            ;;
+        *)
+            log_error "Original Master enable state is unknown."
+            return 1
+            ;;
+    esac
+
+    case "$MASTER_SERVICE_WAS_ACTIVE" in
+        true)
+            systemctl restart infraguard-master.service || result=1
+            ;;
+        false)
+            systemctl stop infraguard-master.service || result=1
+            ;;
+        *)
+            log_error "Original Master active state is unknown."
+            return 1
+            ;;
+    esac
+
+    if (( result != 0 )); then
+        log_error "Master service-state restoration failed."
+        return 1
+    fi
+
+    log_info "Original Master service state restored."
+}
+rollback_installation() {
+    # Restore the previous Master installation while preserving the current version.
+    if [[ "$BACKUP_STATUS" != "CREATED" ]] ||
+       [[ -z "$BACKUP_DIR" ]] ||
+       [[ ! -d "$BACKUP_DIR" ]] ||
+       [[ -L "$BACKUP_DIR" ]]; then
+        log_error "No valid previous Master installation available for rollback."
+        return 1
+    fi
+
+    local failed_install_dir="$MASTER_INSTALL_DIR.failed.$$"
+    local current_install_moved="false"
+
+    # Never overwrite an existing failed-install recovery directory.
+    if [[ -e "$failed_install_dir" || -L "$failed_install_dir" ]]; then
+        log_error "Failed-install recovery destination already exists: $failed_install_dir"
+        return 1
+    fi
+
+    log_info "Restoring previous Master installation."
+
+    # Preserve the current installation before restoring the previous version.
+    if [[ -e "$MASTER_INSTALL_DIR" || -L "$MASTER_INSTALL_DIR" ]]; then
+        if ! mv -- "$MASTER_INSTALL_DIR" "$failed_install_dir"; then
+            log_error "Failed to preserve current Master installation."
+            return 1
+        fi
+
+        current_install_moved="true"
+    fi
+
+    # Restore the previous software installation.
+    if mv -- "$BACKUP_DIR" "$MASTER_INSTALL_DIR"; then
+        BACKUP_DIR=""
+        BACKUP_STATUS="RESTORED"
+
+        if [[ "$current_install_moved" == "true" ]]; then
+            log_info "Failed installation preserved: $failed_install_dir"
+        fi
+
+        log_info "Previous Master installation restored successfully."
+        return 0
+    fi
+
+    log_error "Failed to restore previous Master installation."
+
+    # Attempt to recover the current installation if restoration failed.
+    if [[ "$current_install_moved" == "true" ]]; then
+        if ! mv -- "$failed_install_dir" "$MASTER_INSTALL_DIR"; then
+            log_error "CRITICAL: Current Master installation could not be recovered."
+            log_error "Recovery directory: $failed_install_dir"
+        fi
+    fi
+
+    return 1
+}
+rollback_fresh_master_installation() {
+    # Remove software introduced by a failed fresh installation.
+
+    if [[ "$MASTER_SOFTWARE_WAS_PRESENT" != "false" ]]; then
+        log_error "Fresh-install rollback refused: previous software existed."
+        return 1
+    fi
+
+    if [[ -L "$MASTER_INSTALL_DIR" ]]; then
+        log_error "Fresh-install rollback refused: symlink detected."
+        return 1
+    fi
+
+    if [[ -d "$MASTER_INSTALL_DIR" ]]; then
+        rm -rf -- "$MASTER_INSTALL_DIR" || return 1
+    elif [[ -e "$MASTER_INSTALL_DIR" ]]; then
+        log_error "Unexpected Master installation path type."
+        return 1
+    fi
+
+    log_info "Failed fresh Master installation removed."
+}
+
+rollback_master_transaction() {
+    # Coordinate software, configuration, external runtime,
+    # and original service-state restoration.
+
+    local result=0
+    local config_file="$MASTER_CONFIG_DIR/master.conf"
+
+    if [[ "$TRANSACTION_STARTED" != "true" ]]; then
+        log_error "Master rollback refused: transaction not started."
+        return 1
+    fi
+
+    ROLLBACK_ATTEMPTED="true"
+
+    log_info "Beginning Master installation transaction rollback."
+
+    # Stop the potentially activated new Master service.
+    if [[ "$MASTER_SERVICE_WAS_INSTALLED" == "true" ]]; then
+        systemctl stop infraguard-master.service || result=1
+    elif [[ "$MASTER_SERVICE_WAS_INSTALLED" == "false" ]]; then
+        if systemctl is-active --quiet infraguard-master.service; then
+            systemctl stop infraguard-master.service || result=1
+        fi
+    else
+        log_error "Original Master service state is unknown."
+        result=1
+    fi
+
+    # Restore the previous software or remove a failed fresh installation.
+    if [[ "$MASTER_SOFTWARE_WAS_PRESENT" == "true" ]]; then
+
+        if [[ "$BACKUP_STATUS" == "CREATED" ]]; then
+            rollback_installation || result=1
+        elif [[ "$BACKUP_STATUS" != "NOT_CREATED" &&
+                "$BACKUP_STATUS" != "RESTORED" ]]; then
+            log_error "Unexpected Master software backup state."
+            result=1
+        fi
+
+    elif [[ "$MASTER_SOFTWARE_WAS_PRESENT" == "false" ]]; then
+        rollback_fresh_master_installation || result=1
+    else
+        log_error "Original Master software state is unknown."
+        result=1
+    fi
+
+    # Undo enablement introduced by a failed fresh installation.
+    if [[ "$MASTER_SERVICE_WAS_INSTALLED" == "false" ]]; then
+        systemctl disable infraguard-master.service || result=1
+    fi
+
+    # Restore the original external runtime.
+    if [[ "$EXTERNAL_BACKUP_READY" == "true" ]]; then
+        restore_external_runtime || result=1
+    else
+        log_error "External Master runtime backup is unavailable."
+        result=1
+    fi
+
+    # Remove configuration introduced by a failed fresh installation.
+    if [[ "$MASTER_CONFIG_WAS_PRESENT" == "false" ]]; then
+        if [[ -L "$config_file" ]]; then
+            log_error "Refusing to remove symlinked Master configuration."
+            result=1
+        elif [[ -f "$config_file" ]]; then
+            rm -f -- "$config_file" || result=1
+        elif [[ -e "$config_file" ]]; then
+            log_error "Unexpected Master configuration path type."
+            result=1
+        fi
+    fi
+
+    # Reactivate the original service only after complete recovery.
+    if (( result == 0 )); then
+        restore_master_service_state || result=1
+    else
+        log_error "Service restoration skipped: rollback incomplete."
+    fi
+
+    if (( result != 0 )); then
+        log_error "Master rollback incomplete. Manual recovery may be required."
+        return 1
+    fi
+
+    ROLLBACK_SUCCEEDED="true"
+
+    log_info "Master installation transaction rolled back successfully."
+}
+install_package() {
+    # Stage replacement software without modifying the current installation.
+    prepare_staging_install || return $?
+
+    BACKUP_DIR="$MASTER_INSTALL_DIR.backup.$$"
+
+    # Never overwrite existing recovery evidence.
+    if [[ -e "$BACKUP_DIR" || -L "$BACKUP_DIR" ]]; then
+        log_error "Master backup destination already exists: $BACKUP_DIR"
+        return 1
+    fi
+
+    log_info "Installing Master package."
+
+    if [[ "$MASTER_SOFTWARE_WAS_PRESENT" == "true" ]]; then
+        log_info "Preserving previous Master installation."
+
+        mv -- "$MASTER_INSTALL_DIR" "$BACKUP_DIR" || return 1
+
+        BACKUP_STATUS="CREATED"
+    fi
+
+    # Activation failure is handled by the central transaction rollback.
+    if ! mv -- "$STAGING_DIR" "$MASTER_INSTALL_DIR"; then
+        log_error "Failed to activate new Master installation."
+        return 1
+    fi
+
+    STAGING_DIR=""
+
+    if [[ "$BACKUP_STATUS" == "CREATED" ]]; then
+        log_info "Previous Master installation retained for rollback."
+    else
+        log_info "Fresh Master installation activated."
+    fi
+
+    log_info "Master package installed."
+}
+
+
+create_default_config() {
+    # Preserve an existing regular configuration file.
+
+    local config_file="$MASTER_CONFIG_DIR/master.conf"
+
+    if [[ -L "$config_file" ]]; then
+        log_error "Master configuration path is a symlink."
+        return 1
+    fi
+
+    if [[ -f "$config_file" ]]; then
+        log_info "Master configuration already exists."
+        return 0
+    fi
+
+    if [[ -e "$config_file" ]]; then
+        log_error "Unsupported Master configuration file type."
+        return 1
+    fi
+
+    # Create the default configuration on fresh installations.
+    if ! cat > "$config_file" <<EOF
+MASTER_VERSION=$MASTER_VERSION
+MASTER_BIND_ADDRESS=0.0.0.0
+MASTER_PORT=8080
+MASTER_STATE_DIR=$MASTER_STATE_DIR
+EOF
+    then
+        log_error "Failed to create Master configuration."
+        return 1
+    fi
+
+    chown "$MASTER_USER:$MASTER_GROUP" "$config_file" || return 1
+    chmod 0640 "$config_file" || return 1
+
+    log_info "Default Master configuration created."
+}
+
+
+install_systemd_unit() {
+
+    local unit_source="$MASTER_INSTALL_DIR/systemd/infraguard-master.service"
+    local unit_target="/etc/systemd/system/infraguard-master.service"
+
+    if [[ ! -f "$unit_source" ]]; then
+        echo "ERROR: Master systemd unit not found: $unit_source" >&2
+        return 1
+    fi
+
+    install \
+        -o root \
+        -g root \
+        -m 0644 \
+        "$unit_source" \
+        "$unit_target" || return 1
+
+    systemctl daemon-reload || return 1
+
+    echo "Master systemd unit installed."
+}
+
+
+# Return success only when SELinux is enabled (enforcing or permissive).
+selinux_is_enabled() {
+    command -v selinuxenabled >/dev/null 2>&1 && selinuxenabled
+}
+
+
+# Reset installed files to the SELinux labels the policy expects.
+#
+# Unlike the Agent, the Master needs no custom file-context rule: its
+# unit starts /usr/bin/python3, which is already bin_t, so the service
+# runs in unconfined_service_t. receiver.py is only read by Python, and
+# the default /usr/local/lib label (lib_t) is correct for that.
+# restorecon removes any label copied from the /tmp workspace.
+apply_selinux_labels() {
+    local receiver_file="$MASTER_INSTALL_DIR/master/receiver.py"
+    local receiver_label
+
+    if ! selinux_is_enabled; then
+        log_info "SELinux is not enabled; file labeling skipped."
+        return 0
+    fi
+
+    restorecon -R -F -- \
+        "$MASTER_INSTALL_DIR" \
+        "$TIME_SYNC_INSTALL_DIR" \
+        /etc/systemd/system/infraguard-master.service \
+        /etc/systemd/system/infraguard-time-sync.service || return 1
+
+    receiver_label="$(stat -c '%C' -- "$receiver_file")" || return 1
+
+    if [[ "$receiver_label" == *tmp_t* ]]; then
+        log_error "Temporary SELinux label left on $receiver_file: $receiver_label"
+        return 1
+    fi
+
+    log_info "SELinux labels applied ($receiver_file is $receiver_label)."
+}
+
+
+enable_master_service() {
+    # Activate the installed Master service on fresh installs and upgrades.
+    if [[ ! -f "$MASTER_CONFIG_DIR/master.conf" ]]; then
+        log_error "Master configuration is not available."
+        return 1
+    fi
+
+    systemctl enable infraguard-master.service || return 1
+
+    if systemctl is-active --quiet infraguard-master.service; then
+        log_info "Restarting Master service to activate updated code."
+        systemctl restart infraguard-master.service || return 1
+    else
+        log_info "Starting Master service."
+        systemctl start infraguard-master.service || return 1
+    fi
+
+    # "is-active" right after start only proves systemd launched the
+    # process; a crash-looping Master also passes it. Watch it for a while.
+    echo "Checking that the Master stays running (${MASTER_SERVICE_SETTLE_SECONDS}s)..."
+
+    if ! verify_master_service_stable; then
+        echo "ERROR: Master service did not stay running. See $INSTALL_LOG" >&2
+        return 1
+    fi
+
+    log_info "Master service activated successfully."
+}
+
+
+# Read one systemd property of a unit, e.g. MainPID or NRestarts.
+service_property() {
+    local unit="$1"
+    local property="$2"
+
+    systemctl show --property="$property" --value -- "$unit"
+}
+
+
+# Copy the latest service journal lines into the install log for RCA.
+log_service_journal() {
+    local unit="$1"
+
+    log_error "Recent journal for $unit:"
+
+    journalctl --unit="$unit" --lines=20 --no-pager \
+        >> "$INSTALL_LOG" 2>&1 ||
+        log_error "Journal could not be read."
+}
+
+
+# Succeed only if the Master stays active with the same main process and
+# no automatic restarts for MASTER_SERVICE_SETTLE_SECONDS.
+# With Restart=on-failure a crashing Master (for example port 8080
+# already in use) shows up as a new MainPID, a higher NRestarts, or a
+# state other than active/running.
+verify_master_service_stable() {
+    local unit="infraguard-master.service"
+    local settle="$MASTER_SERVICE_SETTLE_SECONDS"
+    local initial_pid
+    local initial_restarts
+    local state
+    local pid
+    local restarts
+    local elapsed=0
+
+    if [[ ! "$settle" =~ ^[0-9]+$ ]] || (( settle < 1 )); then
+        log_error "INFRAGUARD_SERVICE_SETTLE_SECONDS must be a positive integer."
+        return 1
+    fi
+
+    initial_pid="$(service_property "$unit" MainPID)" || return 1
+    initial_restarts="$(service_property "$unit" NRestarts)" || return 1
+
+    if [[ ! "$initial_pid" =~ ^[1-9][0-9]*$ ]]; then
+        log_error "Master service has no main process after start."
+        log_service_journal "$unit"
+        return 1
+    fi
+
+    while (( elapsed < settle )); do
+        sleep 1
+        elapsed=$((elapsed + 1))
+
+        state="$(service_property "$unit" ActiveState)/$(service_property "$unit" SubState)"
+        pid="$(service_property "$unit" MainPID)"
+        restarts="$(service_property "$unit" NRestarts)"
+
+        if [[ "$state" != "active/running" ||
+              "$pid" != "$initial_pid" ||
+              "$restarts" != "$initial_restarts" ]]; then
+
+            log_error "Master service is not stable after ${elapsed}s: state=$state pid=$initial_pid->$pid restarts=$initial_restarts->$restarts"
+            log_service_journal "$unit"
+            return 1
+        fi
+    done
+
+    log_info "Master service stayed running for ${settle}s (PID $pid, restarts $restarts)."
+}
+
+report_installation_failure() {
+
+    local exit_code="$1"
+
+    log_error "InfraGuard Master installation failed."
+    log_error "Failed step: ${CURRENT_STEP:-unknown}"
+    log_error "Exit code: $exit_code"
+    log_error "Temporary directory: ${TEMP_DIR:-none}"
+    log_error "Staging directory: ${STAGING_DIR:-none}"
+    log_error "Backup status: $BACKUP_STATUS"
+    log_error "Backup directory: ${BACKUP_DIR:-none}"
+}
+
+
+run_step() {
+
+    local step_name="$1"
+    shift
+
+    CURRENT_STEP="$step_name"
+
+    log_step "$step_name started."
+
+    local exit_code=0
+
+    if "$@"; then
+        exit_code=0
+    else
+        exit_code=$?
+    fi
+
+    if [[ "$exit_code" -eq 0 ]]; then
+        log_info "$step_name completed successfully."
+        CURRENT_STEP=""
+        return 0
+    fi
+
+    log_error "$step_name failed."
+    log_error "Exit code: $exit_code"
+
+    report_installation_failure "$exit_code"
+
+    if [[ "$TRANSACTION_STARTED" == "true" &&
+        "$ROLLBACK_ATTEMPTED" == "false" ]]; then
+
+        if rollback_master_transaction; then
+            log_info "Automatic Master recovery completed."
+        else
+            log_error "Automatic Master recovery was incomplete."
+        fi
+    fi
+
+    # Preserve the original installation failure code.
+    return "$exit_code"
+}
+
+
+cleanup() {
+    # Only remove staging created by this installer instance.
+    local expected_staging="$MASTER_INSTALL_DIR.new.$$"
+    local expected_backup="$MASTER_INSTALL_DIR.backup.$$"
+
+    if [[ -n "$STAGING_DIR" &&
+          "$STAGING_DIR" == "$expected_staging" &&
+          -d "$STAGING_DIR" &&
+          ! -L "$STAGING_DIR" ]]; then
+
+        rm -rf -- "$STAGING_DIR" ||
+            log_error "Failed to remove Master staging directory."
+    fi
+
+    # Remove previous software only after a successful installation.
+    if [[ -n "$BACKUP_DIR" &&
+          ( -e "$BACKUP_DIR" || -L "$BACKUP_DIR" ) ]]; then
+
+        if [[ "$INSTALL_RESULT" == "SUCCESS" &&
+              "$BACKUP_DIR" == "$expected_backup" &&
+              -d "$BACKUP_DIR" &&
+              ! -L "$BACKUP_DIR" ]]; then
+
+            if rm -rf -- "$BACKUP_DIR"; then
+                BACKUP_DIR=""
+                BACKUP_STATUS="REMOVED"
+            else
+                log_error "Failed to remove completed Master backup."
+            fi
+        else
+            log_info "Preserving Master backup: $BACKUP_DIR"
+        fi
+    fi
+
+    # Preserve external recovery evidence on failure.
+    if [[ -n "$EXTERNAL_BACKUP_DIR" &&
+          -d "$EXTERNAL_BACKUP_DIR" ]]; then
+
+        if [[ "$INSTALL_RESULT" == "SUCCESS" &&
+              "$EXTERNAL_BACKUP_READY" == "true" &&
+              ! -L "$EXTERNAL_BACKUP_DIR" &&
+              "$EXTERNAL_BACKUP_DIR" == "$MASTER_RECOVERY_ROOT"/external.* ]]; then
+
+            rm -rf -- "$EXTERNAL_BACKUP_DIR" ||
+                log_error "Failed to remove completed recovery data."
+        else
+            log_info "Preserving Master recovery data: $EXTERNAL_BACKUP_DIR"
+        fi
+    fi
+
+    # Remove only a recognized private download workspace.
+    if [[ -n "$TEMP_DIR" &&
+          "$TEMP_DIR" == /tmp/tmp.* &&
+          -d "$TEMP_DIR" &&
+          ! -L "$TEMP_DIR" ]]; then
+
+        rm -rf -- "$TEMP_DIR" ||
+            log_error "Failed to remove temporary workspace."
+    fi
+}
+
+
+main() {
+    trap cleanup EXIT
+
+    require_root || return $?
+    create_log_directory || return $?
+
+    log_info "InfraGuard Master installer started."
+    log_info "Version: $MASTER_VERSION"
+
+    run_step "Checking prerequisites" \
+        check_prerequisites || return $?
+
+    run_step "Bootstrapping host time synchronization" \
+        initialize_time_sync || return $?
+
+    run_step "Creating Master account" \
+        create_master_account || return $?
+
+    run_step "Creating directories" \
+        create_directories || return $?
+
+    run_step "Downloading Master package" \
+        download_package || return $?
+
+    run_step "Validating Master package" \
+        validate_package || return $?
+
+    run_step "Preparing Master installation transaction" \
+        begin_master_transaction || return $?
+
+    run_step "Installing Master package" \
+        install_package || return $?
+
+    run_step "Installing runtime time synchronization" \
+        install_time_sync_runtime || return $?
+
+    run_step "Creating default configuration" \
+        create_default_config || return $?
+
+    run_step "Installing Master systemd unit" \
+        install_systemd_unit || return $?
+
+    run_step "Applying SELinux file labels" \
+        apply_selinux_labels || return $?
+
+    run_step "Enabling Master service" \
+        enable_master_service || return $?
+
+    INSTALL_RESULT="SUCCESS"
+    CURRENT_STEP=""
+
+    log_info "InfraGuard Master installation completed successfully."
+
+    echo
+    echo "InfraGuard Master installation completed."
+    echo "Version: $MASTER_VERSION"
+    echo "User: $MASTER_USER"
+    echo "Software: $MASTER_INSTALL_DIR"
+    echo "Configuration: $MASTER_CONFIG_DIR"
+    echo "State: $MASTER_STATE_DIR"
+    echo "Logs: $MASTER_LOG_DIR"
+}
+
+main "$@"

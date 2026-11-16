@@ -1,0 +1,666 @@
+#!/usr/bin/env python3
+
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+import json
+import os
+import time
+import base64
+import subprocess
+import tempfile
+
+MASTER_STATE_DIR = os.environ.get(
+    "INFRAGUARD_MASTER_STATE_DIR",
+    "/var/lib/infraguard-master",
+)
+
+ENROLLMENT_TOKEN_FILE = Path(MASTER_STATE_DIR) / "enrollment" / "token"
+REGISTRY_DIR = Path(MASTER_STATE_DIR) / "registry"
+
+TOKEN_LIFETIME = 600
+MAX_CLOCK_SKEW = 300
+
+
+def read_enrollment_state():
+    if not ENROLLMENT_TOKEN_FILE.is_file():
+        return None
+
+    state = {}
+
+    for line in ENROLLMENT_TOKEN_FILE.read_text().splitlines():
+        if "=" not in line:
+            continue
+
+        key, value = line.split("=", 1)
+        state[key] = value
+
+    return state
+
+
+def validate_enrollment_token(token, request_timestamp):
+    state = read_enrollment_state()
+
+    if state is None:
+        return False, "No enrollment token exists."
+
+    if state.get("consumed") == "true":
+        return False, "Enrollment token has already been consumed."
+
+    if token != state.get("token"):
+        return False, "Invalid enrollment token."
+
+    try:
+        request_timestamp = int(request_timestamp)
+        expires_at = int(state["expires_at"])
+    except (ValueError, KeyError):
+        return False, "Invalid enrollment timestamp."
+
+    current_time = int(time.time())
+
+    if current_time > expires_at:
+        return False, "Enrollment token has expired."
+
+    if abs(request_timestamp - current_time) > MAX_CLOCK_SKEW:
+        return False, "Enrollment request timestamp is outside allowed clock skew."
+
+    return True, None
+
+
+def validate_agent_id(agent_id):
+    if not isinstance(agent_id, str):
+        return False
+
+    parts = agent_id.split("-")
+
+    if len(parts) != 5:
+        return False
+
+    lengths = [8, 4, 4, 4, 12]
+
+    return all(
+        len(part) == expected
+        for part, expected in zip(parts, lengths)
+    )
+
+
+def register_agent(message):
+    agent_id = message["agent_id"]
+    payload = message["payload"]
+
+    if not validate_agent_id(agent_id):
+        return False, "Invalid Agent ID."
+
+    agent_file = REGISTRY_DIR / agent_id
+
+    if agent_file.exists():
+        return False, "Agent is already enrolled."
+
+    REGISTRY_DIR.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    registry_data = {
+        "agent_id": agent_id,
+        "hostname": payload["hostname"],
+        "agent_version": payload["agent_version"],
+        "public_key": payload["public_key"],
+        "enrollment_status": "enrolled",
+        "agent_status": "unknown",
+        "created_at": message["timestamp"],
+        "last_seen": message["timestamp"],
+    }
+
+    agent_file.write_text(
+        json.dumps(registry_data, indent=2) + "\n"
+    )
+
+    os.chmod(agent_file, 0o600)
+
+    return True, None
+
+def verify_message_signature(message):
+
+    agent_id = message.get("agent_id")
+    authentication = message.get("authentication")
+
+    if not agent_id:
+        return False, "Missing Agent ID."
+
+    if not isinstance(authentication, dict):
+        return False, "Missing authentication."
+
+    if authentication.get("algorithm") != "Ed25519":
+        return False, "Unsupported authentication algorithm."
+
+    signature = authentication.get("signature")
+
+    if not isinstance(signature, str) or not signature:
+        return False, "Missing signature."
+
+    agent_file = REGISTRY_DIR / agent_id
+
+    if not agent_file.is_file():
+        return False, "Agent is not registered."
+
+    try:
+        registry_data = json.loads(
+            agent_file.read_text(encoding="utf-8")
+        )
+    except (OSError, json.JSONDecodeError):
+        return False, "Invalid Agent registry record."
+
+    public_key = registry_data.get("public_key")
+
+    if not isinstance(public_key, str) or not public_key:
+        return False, "Agent public key not found."
+
+    payload = message.get("payload")
+
+    if not isinstance(payload, dict):
+        return False, "Invalid message payload."
+
+    message_type = message.get("message_type")
+
+    if message_type == "heartbeat":
+        required_fields = {
+            "hostname",
+            "agent_version",
+        }
+
+        if not required_fields.issubset(payload):
+            return False, "Missing heartbeat fields."
+
+        canonical_message = "|".join(
+            [
+                str(message.get("protocol_version")),
+                str(message.get("message_type")),
+                str(message.get("message_id")),
+                str(message.get("agent_id")),
+                str(message.get("timestamp")),
+                str(payload["hostname"]),
+                str(payload["agent_version"]),
+            ]
+        )
+
+    elif message_type == "diagnostic_result":
+        result = payload.get("result")
+
+        if not isinstance(result, dict):
+            return False, "Missing diagnostic result."
+
+        required_result_fields = {
+            "component",
+            "timestamp",
+            "status",
+            "metrics",
+        }
+
+        if not required_result_fields.issubset(result):
+            return False, "Missing diagnostic result fields."
+
+        if not isinstance(result["metrics"], dict):
+            return False, "Invalid diagnostic metrics."
+
+        metrics_json = ",".join(
+            f"{json.dumps(str(name))}:{json.dumps(str(value))}"
+            for name, value in result["metrics"].items()
+        )
+        canonical_message = "|".join(
+            [
+                str(message.get("protocol_version")),
+                str(message.get("message_type")),
+                str(message.get("message_id")),
+                str(message.get("agent_id")),
+                str(message.get("timestamp")),
+                str(result["component"]),
+                str(result["timestamp"]),
+                str(result["status"]),
+                metrics_json,
+            ]
+        )
+
+    else:
+        return False, "Unsupported message type."
+
+    try:
+        signature_bytes = base64.b64decode(
+            signature,
+            validate=True,
+        )
+    except Exception:
+        return False, "Invalid Base64 signature."
+
+    try:
+        with tempfile.TemporaryDirectory() as temp_dir:
+
+            message_file = Path(temp_dir) / "message"
+            signature_file = Path(temp_dir) / "signature"
+            public_key_file = Path(temp_dir) / "public.pem"
+
+            message_file.write_text(
+                canonical_message,
+                encoding="utf-8",
+            )
+
+            signature_file.write_bytes(signature_bytes)
+
+            public_key_file.write_text(
+                public_key,
+                encoding="utf-8",
+            )
+
+            result = subprocess.run(
+                [
+                    "openssl",
+                    "pkeyutl",
+                    "-verify",
+                    "-rawin",
+                    "-pubin",
+                    "-inkey",
+                    str(public_key_file),
+                    "-in",
+                    str(message_file),
+                    "-sigfile",
+                    str(signature_file),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+
+    except OSError:
+        return False, "Signature verification could not be executed."
+
+    if result.returncode != 0:
+        return False, "Invalid message signature."
+
+    return True, None
+
+def handle_diagnostic_result(message):
+    payload = message.get("payload")
+
+    if not isinstance(payload, dict):
+        return False, "Invalid diagnostic payload."
+
+    result = payload.get("result")
+
+    if not isinstance(result, dict):
+        return False, "Missing diagnostic result."
+
+    required_fields = {
+        "component",
+        "timestamp",
+        "status",
+        "metrics",
+    }
+
+    if not required_fields.issubset(result):
+        return False, "Missing diagnostic result fields."
+
+    if not isinstance(result["metrics"], dict):
+        return False, "Invalid diagnostic metrics."
+
+    print("\n=== Verified InfraGuard Diagnostic Result ===")
+    print(json.dumps(message, indent=2))
+
+    return True, None
+
+
+def update_agent_heartbeat(message):
+    agent_id = message["agent_id"]
+    agent_file = REGISTRY_DIR / agent_id
+
+    if not agent_file.is_file():
+        return False, "Agent is not registered."
+
+    try:
+        registry_data = json.loads(
+            agent_file.read_text(encoding="utf-8")
+        )
+    except (OSError, json.JSONDecodeError):
+        return False, "Invalid Agent registry record."
+
+    if registry_data.get("agent_id") != agent_id:
+        return False, "Agent registry identity mismatch."
+
+    previous_status = registry_data.get("agent_status", "unknown")
+    new_status = "online"
+
+    if previous_status != new_status:
+        events_dir = Path(MASTER_STATE_DIR) / "events"
+        event_log = events_dir / "agent-status.jsonl"
+
+        try:
+            events_dir.mkdir(mode=0o750, parents=True, exist_ok=True)
+
+            event = {
+                "event_type": "agent_status_changed",
+                "agent_id": agent_id,
+                "previous_status": previous_status,
+                "new_status": new_status,
+                "timestamp": message["timestamp"],
+            }
+
+            with event_log.open("a", encoding="utf-8") as file:
+                json.dump(event, file, separators=(",", ":"))
+                file.write("\n")
+
+            os.chmod(event_log, 0o640)
+
+        except OSError:
+            return False, "Failed to record Agent status transition."
+
+    registry_data["last_seen"] = message["timestamp"]
+    registry_data["agent_status"] = new_status
+
+    temp_file = agent_file.with_suffix(".tmp")
+
+    try:
+        temp_file.write_text(
+            json.dumps(registry_data, indent=2) + "\n",
+            encoding="utf-8",
+        )
+
+        os.chmod(temp_file, 0o600)
+        os.replace(temp_file, agent_file)
+
+    except OSError:
+        try:
+            temp_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+        return False, "Failed to update Agent registry."
+
+    return True, None
+
+def consume_enrollment_token():
+    state = read_enrollment_state()
+
+    if state is None:
+        return False
+
+    state["consumed"] = "true"
+
+    lines = [
+        f"token={state['token']}",
+        f"created_at={state['created_at']}",
+        f"expires_at={state['expires_at']}",
+        "consumed=true",
+    ]
+
+    ENROLLMENT_TOKEN_FILE.write_text(
+        "\n".join(lines) + "\n"
+    )
+
+    os.chmod(ENROLLMENT_TOKEN_FILE, 0o600)
+
+    return True
+
+
+class InfraGuardHandler(BaseHTTPRequestHandler):
+
+    def send_json(self, status_code, response):
+        body = json.dumps(response).encode("utf-8")
+
+        self.send_response(status_code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+
+        self.wfile.write(body)
+
+    def read_json_body(self):
+        try:
+            content_length = int(
+                self.headers.get("Content-Length", 0)
+            )
+        except ValueError:
+            return None
+
+        if content_length <= 0:
+            return None
+
+        body = self.rfile.read(content_length)
+
+        try:
+            return json.loads(body)
+        except json.JSONDecodeError:
+            return None
+
+    def do_POST(self):
+
+        if self.path == "/api/v1/messages":
+            self.handle_message()
+            return
+
+        if self.path == "/api/v1/enroll":
+            self.handle_enrollment()
+            return
+
+        self.send_json(
+            404,
+            {"status": "error", "message": "Not found"},
+        )
+
+    def handle_message(self):
+
+        message = self.read_json_body()
+
+        if message is None:
+            self.send_json(
+                400,
+                {
+                    "status": "rejected",
+                    "reason": "Invalid JSON",
+                },
+            )
+            return
+
+        required_fields = {
+            "protocol_version",
+            "message_type",
+            "message_id",
+            "agent_id",
+            "timestamp",
+            "payload",
+            "authentication",
+        }
+
+        if not required_fields.issubset(message):
+            self.send_json(
+                400,
+                {
+                    "status": "rejected",
+                    "reason": "Missing required message fields.",
+                },
+            )
+            return
+
+        if message["protocol_version"] != "1":
+            self.send_json(
+                400,
+                {
+                    "status": "rejected",
+                    "reason": "Unsupported protocol version.",
+                },
+            )
+            return
+
+        valid, reason = verify_message_signature(message)
+
+        if not valid:
+            self.send_json(
+                403,
+                {
+                    "status": "rejected",
+                    "reason": reason,
+                },
+            )
+            return
+
+        message_type = message["message_type"]
+
+        if message_type == "heartbeat":
+            updated, reason = update_agent_heartbeat(message)
+
+            if not updated:
+                self.send_json(
+                    500,
+                    {
+                        "status": "error",
+                        "reason": reason,
+                    },
+                )
+                return
+
+        elif message_type == "diagnostic_result":
+            accepted, reason = handle_diagnostic_result(message)
+
+            if not accepted:
+                self.send_json(
+                    400,
+                    {
+                        "status": "rejected",
+                        "reason": reason,
+                    },
+                )
+                return
+
+        self.send_json(
+            200,
+            {
+                "status": "accepted",
+                "authenticated": True,
+                "agent_id": message["agent_id"],
+                "message_type": message_type,
+            },
+        )
+
+    def handle_enrollment(self):
+
+        message = self.read_json_body()
+
+        if message is None:
+            self.send_json(
+                400,
+                {
+                    "status": "rejected",
+                    "reason": "Invalid JSON",
+                },
+            )
+            return
+
+        print("\n=== InfraGuard Enrollment Request ===")
+        print(json.dumps(message, indent=2))
+
+        required_fields = {
+            "protocol_version",
+            "message_type",
+            "message_id",
+            "agent_id",
+            "timestamp",
+            "payload",
+        }
+
+        if not required_fields.issubset(message):
+            self.send_json(
+                400,
+                {
+                    "status": "rejected",
+                    "reason": "Missing required message fields.",
+                },
+            )
+            return
+
+        if message["protocol_version"] != "1":
+            self.send_json(
+                400,
+                {
+                    "status": "rejected",
+                    "reason": "Unsupported protocol version.",
+                },
+            )
+            return
+
+        if message["message_type"] != "enrollment_request":
+            self.send_json(
+                400,
+                {
+                    "status": "rejected",
+                    "reason": "Invalid message type.",
+                },
+            )
+            return
+
+        payload = message["payload"]
+
+        required_payload_fields = {
+            "hostname",
+            "agent_version",
+            "public_key",
+            "enrollment_token",
+        }
+
+        if not required_payload_fields.issubset(payload):
+            self.send_json(
+                400,
+                {
+                    "status": "rejected",
+                    "reason": "Missing enrollment fields.",
+                },
+            )
+            return
+
+        valid, reason = validate_enrollment_token(
+            payload["enrollment_token"],
+            message["timestamp"],
+        )
+
+        if not valid:
+            self.send_json(
+                403,
+                {
+                    "status": "rejected",
+                    "reason": reason,
+                },
+            )
+            return
+
+        registered, reason = register_agent(message)
+
+        if not registered:
+            self.send_json(
+                409,
+                {
+                    "status": "rejected",
+                    "reason": reason,
+                },
+            )
+            return
+
+        consume_enrollment_token()
+
+        self.send_json(
+            200,
+            {
+                "status": "enrolled",
+                "agent_id": message["agent_id"],
+            },
+        )
+
+
+if __name__ == "__main__":
+
+    server = HTTPServer(
+        ("0.0.0.0", 8080),
+        InfraGuardHandler,
+    )
+
+    print(
+        "InfraGuard test Master listening "
+        "on 0.0.0.0:8080"
+    )
+
+    server.serve_forever()

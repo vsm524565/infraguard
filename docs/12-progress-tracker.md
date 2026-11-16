@@ -1,0 +1,185 @@
+# Progress Tracker
+
+Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
+
+## Foundation
+- [x] Repository
+- [x] Agent package
+- [x] Master package
+- [x] Installer
+- [x] Package validation
+- [x] Rollback
+- [x] Automated package publishing
+
+## Agent
+- [x] Persistent identity
+- [x] ED25519 keys
+- [x] Heartbeat
+- [x] Signed transport
+- [x] UTC timestamps
+- [x] Time synchronization
+- [x] Agent runtime foundation
+
+## Master
+- [x] Enrollment
+- [x] Registry
+- [x] Public-key authentication
+- [x] Heartbeat receiver
+- [x] Fleet liveness
+- [x] Status persistence
+- [x] Status transition events
+- [x] Event deduplication
+- [x] Deterministic liveness tests
+- [x] Agent/Master VM integration verification
+- [x] Production receiver/service integration — operational on test VM.
+
+## Diagnostics
+- [x] CPU
+- [x] Memory
+- [x] Disk
+- [x] Processes
+- [x] Services
+- [x] Network
+- [x] Connectivity
+- [x] Ports
+- [x] Shared result model
+- [x] Terminal formatter
+- [x] JSON formatter
+- [x] Persistent diagnostic logging
+- [x] Multi-interface discovery
+- [x] Multiple IPv4 address discovery
+- [x] Multiple IPv6 address discovery
+- [x] IPv4 default-route discovery
+- [x] IPv6 default-route discovery
+- [x] Private/virtual network discovery
+- [x] Agent diagnostic reporting to Master — eight categories persisted.
+- [ ] Master localhost diagnostic integration
+
+## Runtime Reliability
+- [x] Agent systemd service — installed, active and enabled.
+- [x] Master systemd service — installed, active and receiving.
+- [x] Automatic startup after reboot — verified on Ubuntu 26.04, Debian 13 and AlmaLinux 10.2.
+- [x] Process failure recovery — SIGKILL recovery verified on Ubuntu 26.04, Debian 13 and AlmaLinux 10.2.
+- [x] Reboot recovery verification — Agent reconnected to Master after reboot on Debian 13; services active after reboot on Ubuntu and AlmaLinux.
+- [x] Agent continues running during a Master outage and resumes delivery — verified on Debian 13 and Ubuntu 26.04 (same PID through the outage, NRestarts=0).
+- [ ] Scheduled fleet liveness evaluation (stale/offline detection currently runs manually).
+- [ ] Log rotation and retention.
+- [ ] Bounded message/audit history.
+- [ ] Controlled heartbeat logging.
+
+## Planned
+- [ ] External HTTP/DNS/TLS monitoring
+- [ ] Correlation
+- [ ] Alerting
+- [ ] Production Master API
+- [ ] Web UI
+- [ ] Controlled remediation
+
+## Current Milestone
+
+Runtime Reliability — Reboot Recovery, Process Failure Recovery and Log Retention.
+
+### Lab Validation — November 15, 2026
+
+Environment: Master 192.168.56.105 (Ubuntu 24.04), Agents 192.168.56.103 (Ubuntu 26.04), 192.168.56.20 (Debian 13), 192.168.56.104 (AlmaLinux 10.2, SELinux enforcing).
+
+- [x] Master v0.3.0 upgrade with SHA-256 verified bootstrap; existing Agent reconnected.
+- [x] Debian 13 Agent install, enrollment and eight-category diagnostic persistence.
+- [x] AlmaLinux 10.2 Agent install, enrollment and diagnostics — 0.3.0 needed a manual SELinux relabel; 0.3.1 installs with SELinux enforcing and no manual steps.
+- [x] Offline detection and recovery via manual `fleet_liveness.sh` run.
+- [x] Agent survives Master outage (curl exit 7, runtime continues).
+- [x] SIGKILL process recovery and reboot recovery on Ubuntu 26.04, Debian 13 and AlmaLinux 10.2.
+- [x] AlmaLinux SELinux relabel survives reboot (`runtime.sh` stays `bin_t`, Agent runs as `unconfined_service_t`); it is still lost on reinstall.
+
+Resolved in Agent 0.3.1 (verified on all three Agents the same day):
+- [x] SELinux labels: plain copy instead of `cp -a`, a `semanage fcontext` rule labels `agent/runtime.sh` as `bin_t`, then `restorecon`. AlmaLinux installs with no manual steps; the Agent runs as `unconfined_service_t` and `NoNewPrivileges` stays on.
+- [x] Install success check: the installer watches the service for 15 s (state, main PID, `NRestarts`) and rolls back if it does not stay running.
+- [x] Agent package checksum: bootstrap and installer both require `AGENT_PACKAGE_SHA256`; a wrong checksum is refused before extraction.
+
+Resolved in Master 0.3.1:
+- [x] Master installer uses the same plain copy, `restorecon` on SELinux hosts, and 15 s stability check. Upgrade verified on .105 (Ubuntu); all three Agents reconnected. The SELinux path is unit-tested but not yet run on an SELinux Master.
+
+Open findings from this validation (full list in the lab test sheet):
+- `master.conf` keeps `MASTER_VERSION` from the first install (still 0.3.0 after the upgrade); nothing reads it.
+- Default monitored service names are distribution-specific (`cron` vs `crond`, NetworkManager absent on Debian).
+- Agent does not start if no time server is reachable (`Requires=infraguard-time-sync.service`).
+- Enrollment token is printed to the Master service log.
+
+## Completed Milestones
+
+### Master Installer Transaction and Recovery — November 12, 2026
+
+- [x] Master software backup and rollback.
+- [x] External runtime backup and restoration.
+- [x] Recovery manifest and SHA-256 verification.
+- [x] Original systemd service-state restoration.
+- [x] Fresh-install and upgrade failure handling.
+- [x] Unsafe archive validation.
+- [x] Bootstrap checksum verification before extraction.
+- [x] Installer checksum verification before activation.
+- [x] 72/72 local regression assertions passed.
+- [x] Controlled same-version upgrade on Master VM.
+- [x] Master service active and enabled after upgrade.
+- [x] Agent-to-Master HTTP 200 communication verified.
+- [x] Eight diagnostic categories retained.
+- [x] Diagnostic history continued updating.
+- [x] Existing recovery artifacts and backup preserved.
+
+Validation environment:
+- Master VM: 192.168.56.105
+- Agent VM: 192.168.56.103
+- InfraGuard version: 0.3.0
+
+Remaining:
+- Real failure-injection rollback on disposable VMs.
+- Reboot recovery validation.
+- Process-failure recovery validation.
+- Log and diagnostic retention.
+
+### Agent Installer Recovery and Runtime Integration — November 2026
+
+- Agent software backup and rollback.
+- External runtime configuration backup and restoration.
+- Recovery manifest and SHA-256 integrity checks.
+- Original systemd service-state restoration.
+- Fresh-install failure handling.
+- Package structure and unsafe archive validation.
+- 51 regression/unit test cases passed.
+- 5 installer integration scenarios passed.
+- Controlled same-version upgrade completed on Agent VM.
+- Existing Agent identity and configuration retained.
+- Master received HTTP 200 messages after upgrade.
+- Eight diagnostic categories persisted successfully.
+- Post-upgrade Agent service health verified.
+
+Remaining:
+- Real rollback failure-injection on disposable VMs.
+- Reboot and process-failure recovery testing.
+- Master-side installer deployment validation.
+
+### Reliable authenticated Agent heartbeat state
+- Agent identity
+- Agent key pair
+- Authenticated heartbeat
+- Master registry
+- Online state
+- Stale detection
+- Offline detection
+- Offline→online recovery
+- Status transition events
+- Event deduplication
+- Deterministic liveness tests
+- Agent/Master VM integration verification
+
+### Shared Node Diagnostic Pipeline
+- CPU, memory, disk and process diagnostics
+- Service and network diagnostics
+- Connectivity and listening-port diagnostics
+- Shared result model
+- Terminal, JSON and logging consumers
+- Multi-interface IPv4/IPv6 discovery
+- Private/virtual network visibility
+- Complete local diagnostic verification
+
+## Rule
+Update this tracker whenever a meaningful milestone changes before the corresponding Git checkpoint.

@@ -37,8 +37,13 @@ check_connectivity() {
         CONNECTIVITY_STATUS="CRITICAL"
     fi
 
-    echo "Gateway Reachability  : ${GATEWAY_STATUS}"
-    echo "DNS Resolution        : ${DNS_STATUS}"
-    echo "Internet Connectivity : ${INTERNET_STATUS}"
-    echo "Connectivity Status   : ${CONNECTIVITY_STATUS}"
+    create_result \
+        "connectivity" \
+        "$RUN_TIMESTAMP" \
+        "$CONNECTIVITY_STATUS"
+
+    set_result_metric "gateway_status" "$GATEWAY_STATUS"
+    set_result_metric "dns_status" "$DNS_STATUS"
+    set_result_metric "internet_status" "$INTERNET_STATUS"
+    set_result_metric "connectivity_status" "$CONNECTIVITY_STATUS"
 }

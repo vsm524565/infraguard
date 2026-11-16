@@ -14,6 +14,14 @@ check_cpu() {
         CPU_STATUS="CRITICAL"
     fi
 
-    echo "CPU Usage  : ${CPU_USAGE}%"
-    echo "CPU Status : ${CPU_STATUS}"
+    create_result \
+        "cpu" \
+        "$RUN_TIMESTAMP" \
+        "$CPU_STATUS"
+
+    set_result_metric \
+        "usage_percent" \
+        "$CPU_USAGE"
 }
+
+
