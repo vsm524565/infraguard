@@ -530,6 +530,72 @@ def handle_diagnostic_result(message):
     return True, 200, None
 
 
+def append_event(event):
+    """Append one event to the Agent event log (rotated at 1 MB).
+
+    Called with the registry lock held. Raises OSError on failure.
+    """
+    events_dir = Path(MASTER_STATE_DIR) / "events"
+    event_log = events_dir / "agent-status.jsonl"
+
+    events_dir.mkdir(mode=0o750, parents=True, exist_ok=True)
+    rotate_event_log(event_log)
+
+    with event_log.open("a", encoding="utf-8") as file:
+        json.dump(event, file, separators=(",", ":"))
+        file.write("\n")
+
+    os.chmod(event_log, 0o640)
+
+
+def plausible_detail(value, max_length):
+    """True for a non-empty string of printable ASCII up to max_length."""
+    return (
+        isinstance(value, str)
+        and 0 < len(value) <= max_length
+        and value.isascii()
+        and value.isprintable()
+    )
+
+
+# Registry fields refreshed from every accepted heartbeat, with their
+# maximum length (253 is the DNS limit for a host name).
+AGENT_DETAIL_LIMITS = {
+    "hostname": 253,
+    "agent_version": 64,
+}
+
+
+def update_agent_details(registry_data, payload, received_at):
+    """Refresh hostname and agent_version from a heartbeat payload.
+
+    The registry used to keep the values from enrollment forever, so an
+    upgraded Agent still showed its first version (finding 24). Values
+    that look wrong are ignored rather than stored; the heartbeat itself
+    is still accepted, because liveness must not depend on them.
+    Returns the changes made, as {field: {"previous": ..., "new": ...}}.
+    """
+    changes = {}
+
+    for field, max_length in AGENT_DETAIL_LIMITS.items():
+        new_value = payload.get(field) if isinstance(payload, dict) else None
+
+        if not plausible_detail(new_value, max_length):
+            continue
+
+        if registry_data.get(field) != new_value:
+            changes[field] = {
+                "previous": registry_data.get(field),
+                "new": new_value,
+            }
+            registry_data[field] = new_value
+
+    if changes:
+        registry_data["details_updated_at"] = received_at
+
+    return changes
+
+
 def update_agent_heartbeat(message):
     """Record a heartbeat. Returns (accepted, http_status, reason)."""
     try:
@@ -578,31 +644,31 @@ def _update_agent_heartbeat_locked(message):
     previous_status = registry_data.get("agent_status", "unknown")
     new_status = "online"
 
-    if previous_status != new_status:
-        events_dir = Path(MASTER_STATE_DIR) / "events"
-        event_log = events_dir / "agent-status.jsonl"
+    detail_changes = update_agent_details(
+        registry_data, message.get("payload"), received_at
+    )
 
-        try:
-            events_dir.mkdir(mode=0o750, parents=True, exist_ok=True)
-
-            event = {
+    try:
+        if previous_status != new_status:
+            append_event({
                 "event_type": "agent_status_changed",
                 "agent_id": agent_id,
                 "previous_status": previous_status,
                 "new_status": new_status,
                 "timestamp": received_at,
-            }
+            })
 
-            rotate_event_log(event_log)
+        # An audit trail of upgrades and renames, e.g. 0.3.0 -> 0.3.7.
+        if detail_changes:
+            append_event({
+                "event_type": "agent_details_changed",
+                "agent_id": agent_id,
+                "changes": detail_changes,
+                "timestamp": received_at,
+            })
 
-            with event_log.open("a", encoding="utf-8") as file:
-                json.dump(event, file, separators=(",", ":"))
-                file.write("\n")
-
-            os.chmod(event_log, 0o640)
-
-        except OSError:
-            return False, 500, "Failed to record Agent status transition."
+    except OSError:
+        return False, 500, "Failed to record Agent event."
 
     registry_data["last_seen"] = received_at
     registry_data["last_heartbeat_timestamp"] = message["timestamp"]

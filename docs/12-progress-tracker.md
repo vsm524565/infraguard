@@ -77,7 +77,7 @@ Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
 
 ## Current Milestone
 
-Runtime Reliability — complete (November 16, 2026). Next: Agent CPU cost (Agent 0.3.6) and receiver hardening (Master 0.3.5) done; service names (Agent 0.3.7) done; remaining candidates: Agent version in the registry (finding 24), time-sync dependency (finding 9).
+Runtime Reliability — complete (November 16, 2026). Next: Agent CPU cost (Agent 0.3.6) and receiver hardening (Master 0.3.5) done; service names (Agent 0.3.7) done; Agent version in the registry (Master 0.3.6) done; remaining candidate: time-sync dependency (finding 9).
 
 Closing notes:
 - [x] Agent CPU cost measured at default intervals: 2.1% of one core (Ubuntu 26.04, Agent 0.3.5).
@@ -135,8 +135,10 @@ Resolved in Master 0.3.5 (November 17, 2026) — receiver hardening:
 Resolved in Agent 0.3.7 (November 17, 2026):
 - [x] Monitored service names per distribution (finding 6): default `sshd|ssh cron|crond chronyd|chrony`, reported under the first name everywhere; a per-server `SERVICES` in `agent.conf` (or `INFRAGUARD_SERVICES` at install) wins and survives upgrades.
 
+Resolved in Master 0.3.6 (November 17, 2026):
+- [x] Registry details follow the Agent (finding 24): each accepted heartbeat updates `agent_version` and `hostname` (plausible values only) and records an `agent_details_changed` event; verified 0.3.0 -> 0.3.7 on all three Agents.
+
 Open findings from this validation (full list in the lab test sheet):
-- Registry keeps the Agent version from enrollment; heartbeats carry the current one (finding 24).
 - `master.conf` keeps `MASTER_VERSION` from the first install (still 0.3.0 after the upgrade); nothing reads it.
 - Agent does not start if no time server is reachable (`Requires=infraguard-time-sync.service`).
 - `fleet_liveness.sh` starts 2–3 Python processes per Agent per run; needs a single pass before large fleets.
