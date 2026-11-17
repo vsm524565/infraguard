@@ -98,18 +98,18 @@ class ReceiverTestCase(unittest.TestCase):
         ).stdout
         return base64.b64encode(signature).decode()
 
-    def heartbeat(self, timestamp):
+    def heartbeat(self, timestamp, hostname="test-agent", version="0.3.6"):
         message = {
             "protocol_version": "1",
             "message_type": "heartbeat",
             "message_id": str(uuid4()),
             "agent_id": self.agent_id,
             "timestamp": timestamp,
-            "payload": {"hostname": "test-agent", "agent_version": "0.3.6"},
+            "payload": {"hostname": hostname, "agent_version": version},
         }
         canonical = "|".join([
             "1", "heartbeat", message["message_id"], self.agent_id,
-            timestamp, "test-agent", "0.3.6",
+            timestamp, hostname, version,
         ])
         message["authentication"] = {
             "algorithm": "Ed25519",
@@ -247,6 +247,64 @@ class ReplayTests(ReceiverTestCase):
             time.strptime(self.record()["last_seen"], "%Y-%m-%dT%H:%M:%SZ")
         ) - time.timezone
         self.assertGreaterEqual(last_seen, int(before) - 1)
+
+
+class AgentDetailsTests(ReceiverTestCase):
+    """Finding 24: the registry must follow the Agent's version and name."""
+
+    def events(self):
+        path = self.root / "events" / "agent-status.jsonl"
+        if not path.exists():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines()]
+
+    def test_upgrade_updates_version_and_records_it(self):
+        self.register(agent_version="0.3.0", hostname="test-agent")
+
+        status, _ = self.post(
+            "/api/v1/messages", self.heartbeat(utc_iso(time.time()), version="0.3.7")
+        )
+
+        self.assertEqual(status, 200)
+        self.assertEqual(self.record()["agent_version"], "0.3.7")
+        changes = [e for e in self.events() if e["event_type"] == "agent_details_changed"]
+        self.assertEqual(len(changes), 1)
+        self.assertEqual(
+            changes[0]["changes"],
+            {"agent_version": {"previous": "0.3.0", "new": "0.3.7"}},
+        )
+
+    def test_hostname_change_is_recorded(self):
+        self.register(agent_version="0.3.6", hostname="old-name")
+
+        self.post("/api/v1/messages", self.heartbeat(utc_iso(time.time()), hostname="new-name"))
+
+        self.assertEqual(self.record()["hostname"], "new-name")
+        changes = [e for e in self.events() if e["event_type"] == "agent_details_changed"]
+        self.assertEqual(changes[0]["changes"], {"hostname": {"previous": "old-name", "new": "new-name"}})
+
+    def test_unchanged_details_record_no_event(self):
+        self.register(agent_version="0.3.6", hostname="test-agent")
+
+        self.post("/api/v1/messages", self.heartbeat(utc_iso(time.time())))
+
+        self.assertEqual(
+            [e for e in self.events() if e["event_type"] == "agent_details_changed"], []
+        )
+
+    def test_implausible_values_are_not_stored(self):
+        """A signed heartbeat is still accepted, but junk is not written."""
+        self.register(agent_version="0.3.6", hostname="test-agent")
+
+        status, _ = self.post(
+            "/api/v1/messages",
+            self.heartbeat(utc_iso(time.time()), hostname="x" * 300, version="1\n2"),
+        )
+
+        self.assertEqual(status, 200)
+        record = self.record()
+        self.assertEqual(record["hostname"], "test-agent")
+        self.assertEqual(record["agent_version"], "0.3.6")
 
 
 class EnrollmentTests(ReceiverTestCase):
