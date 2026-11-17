@@ -33,15 +33,63 @@ service_state() {
 }
 
 
+# Characters a systemd unit name may contain. Anything else is reported
+# as INVALID_NAME rather than passed to systemctl.
+SERVICE_NAME_PATTERN='^[A-Za-z0-9@._-]+$'
+
+
+# Print the entries of SERVICES, one per line, without glob expansion.
+service_entries() {
+
+    local -a entries=()
+
+    read -r -a entries <<< "$SERVICES"
+
+    if (( ${#entries[@]} > 0 )); then
+        printf '%s\n' "${entries[@]}"
+    fi
+}
+
+
+# State of one entry such as "cron|crond": the first alternative that is
+# installed is checked; NOT_INSTALLED if none of them is.
+service_entry_state() {
+
+    local entry="$1"
+    local name
+    local -a names=()
+
+    IFS='|' read -r -a names <<< "$entry"
+
+    for name in "${names[@]}"; do
+        if [[ ! "$name" =~ $SERVICE_NAME_PATTERN ]]; then
+            echo "INVALID_NAME"
+            return
+        fi
+    done
+
+    for name in "${names[@]}"; do
+        if systemctl cat "$name" >/dev/null 2>&1; then
+            service_state "$name"
+            return
+        fi
+    done
+
+    echo "NOT_INSTALLED"
+}
+
+
 check_services() {
 
-    local service
+    local entry
 
     SERVICE_STATES=()
 
-    for service in $SERVICES; do
-        SERVICE_STATES["$service"]="$(service_state "$service")"
-    done
+    while IFS= read -r entry; do
+        [[ -n "$entry" ]] || continue
+        # Reported under the first name, whichever alternative matched.
+        SERVICE_STATES["${entry%%|*}"]="$(service_entry_state "$entry")"
+    done < <(service_entries)
 }
 
 
