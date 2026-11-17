@@ -10,7 +10,7 @@ set -o pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/time_sync.sh"
 
-AGENT_VERSION="${AGENT_VERSION:-0.3.6}"
+AGENT_VERSION="${AGENT_VERSION:-0.3.7}"
 
 AGENT_USER="infraguard"
 AGENT_GROUP="infraguard"
@@ -24,6 +24,8 @@ AGENT_SERVICE_WAS_INSTALLED="unknown"
 MASTER_ENDPOINT="${INFRAGUARD_MASTER_ENDPOINT:-${MASTER_ENDPOINT:-}}"
 RUNTIME_INTERVAL="${INFRAGUARD_RUNTIME_INTERVAL:-${RUNTIME_INTERVAL:-}}"
 DIAGNOSTIC_INTERVAL="${INFRAGUARD_DIAGNOSTIC_INTERVAL:-${DIAGNOSTIC_INTERVAL:-}}"
+# Optional per-server service list, e.g. "sshd|ssh cron|crond nginx".
+AGENT_SERVICES="${INFRAGUARD_SERVICES:-}"
 
 INSTALL_LOG="$AGENT_LOG_DIR/install.log"
 
@@ -1310,6 +1312,24 @@ configure_runtime() {
             printf 'DIAGNOSTIC_INTERVAL=%s\n' "$DIAGNOSTIC_INTERVAL" \
                 >> "$config_file" || return 1
         fi
+    fi
+
+    if [[ -n "$AGENT_SERVICES" ]]; then
+        # Space-separated entries; each entry is one or more systemd unit
+        # names joined by "|". Nothing else is allowed, so the value is
+        # safe inside the double quotes systemd's EnvironmentFile reads.
+        if ! [[ "$AGENT_SERVICES" =~ ^[A-Za-z0-9@._|-]+(\ [A-Za-z0-9@._|-]+)*$ ]] ||
+           [[ "$AGENT_SERVICES" == *"||"* ||
+              "$AGENT_SERVICES" =~ (^|\ )\| ||
+              "$AGENT_SERVICES" =~ \|(\ |$) ]]; then
+            log_error "INFRAGUARD_SERVICES must be unit names separated by spaces, with | between alternatives."
+            return 1
+        fi
+
+        # The value contains "|", so it cannot go through the sed
+        # s|...|...| used above: drop the old line and append the new one.
+        sed -i '/^SERVICES=/d' "$config_file" || return 1
+        printf 'SERVICES="%s"\n' "$AGENT_SERVICES" >> "$config_file" || return 1
     fi
 
     chown -- "$AGENT_USER:$AGENT_GROUP" "$config_file" || return 1

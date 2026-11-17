@@ -55,12 +55,14 @@ format_result() {
             ;;
 
         services)
-            # Monitored services in the order they are configured.
-            for service in $SERVICES; do
+            # Monitored services in the order they are configured,
+            # each under its first name (see config/infraguard.conf).
+            while IFS= read -r service; do
+                service="${service%%|*}"
                 printf '%-15s : %s\n' \
                     "$service" \
                     "${RESULT_METRICS["service_${service}"]:-UNKNOWN}"
-            done
+            done < <(service_entries)
             echo "Failed Services : ${RESULT_METRICS["failed_services"]}"
             ;;
 
