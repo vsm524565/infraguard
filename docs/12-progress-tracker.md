@@ -77,7 +77,7 @@ Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
 
 ## Current Milestone
 
-Runtime Reliability — complete (November 16, 2026). Next milestone to be chosen; candidates: Agent CPU cost (finding 16), distribution-specific service names (finding 6), receiver security hardening.
+Runtime Reliability — complete (November 16, 2026). Next: Agent CPU cost done (Agent 0.3.6); remaining candidates: distribution-specific service names (finding 6), receiver security hardening, time-sync dependency (finding 9).
 
 Closing notes:
 - [x] Agent CPU cost measured at default intervals: 2.1% of one core (Ubuntu 26.04, Agent 0.3.5).
@@ -123,8 +123,10 @@ Resolved in Master 0.3.4:
 Resolved in Agent 0.3.5:
 - [x] CPU usage measured from two `/proc/stat` samples instead of parsing `top`; an idle CPU no longer reads 100% (finding 23). Load test still detected as CRITICAL.
 
+Resolved in Agent 0.3.6 (November 17, 2026):
+- [x] Agent CPU cost (finding 16): JSON escaped in Bash instead of one `python3` per value (172 starts per cycle -> 0), metrics serialised once per message. 0.26% of one core at default intervals (was 2.1%), 0.63% at test intervals (was 6.7%).
+
 Open findings from this validation (full list in the lab test sheet):
-- Agent CPU cost is 2.1% of one core at default intervals, almost all in diagnostic cycles; `protocol/json.sh` starts `python3` for every escaped value (finding 16).
 - `master.conf` keeps `MASTER_VERSION` from the first install (still 0.3.0 after the upgrade); nothing reads it.
 - Default monitored service names are distribution-specific (`cron` vs `crond`, NetworkManager absent on Debian).
 - Agent does not start if no time server is reachable (`Requires=infraguard-time-sync.service`).

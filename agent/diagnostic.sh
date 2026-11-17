@@ -37,45 +37,16 @@ AGENT_DIAGNOSTIC_ENDPOINT=""
 # Create and sign a diagnostic message from the current result.
 create_agent_diagnostic_message() {
     local timestamp
-    local metrics_json=""
-    local metric
-    local metric_name_json
-    local metric_value_json
-    local metrics_count
-    local current=0
     local canonical_message
     local signature
 
     timestamp="$(date -u '+%Y-%m-%dT%H:%M:%SZ')" || return 1
 
+    # Builds the payload and MESSAGE_METRICS_JSON, which the signature
+    # below reuses instead of serialising the metrics a second time.
     create_diagnostic_result_message \
         "$AGENT_RUNTIME_ID" \
         "$timestamp" || return 1
-
-    metrics_count=${#RESULT_METRICS[@]}
-
-    if (( metrics_count > 0 )); then
-        while IFS= read -r metric; do
-            ((current += 1))
-
-            metric_name_json="$(
-                printf '%s' "$metric" | json_escape
-            )" || return 1
-
-            metric_value_json="$(
-                printf '%s' "${RESULT_METRICS[$metric]}" | json_escape
-            )" || return 1
-
-            metrics_json+="$metric_name_json:$metric_value_json"
-
-            if (( current < metrics_count )); then
-                metrics_json+=","
-            fi
-        done < <(
-            printf '%s\n' "${!RESULT_METRICS[@]}" |
-                LC_ALL=C sort
-        )
-    fi
 
     canonical_message="$(
         canonicalize_diagnostic_result \
@@ -85,7 +56,7 @@ create_agent_diagnostic_message() {
             "${RESULT_METADATA["component"]}" \
             "${RESULT_METADATA["timestamp"]}" \
             "${RESULT_METADATA["status"]}" \
-            "$metrics_json"
+            "$MESSAGE_METRICS_JSON"
     )" || return 1
 
     signature="$(sign_message "$canonical_message")" || return 1

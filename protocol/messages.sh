@@ -16,7 +16,8 @@ create_message() {
 
     MESSAGE_PROTOCOL_VERSION="$PROTOCOL_VERSION"
     MESSAGE_TYPE="$message_type"
-    MESSAGE_ID="$(cat /proc/sys/kernel/random/uuid)"
+    # Kernel-generated UUID, read with a builtin (no cat process).
+    read -r MESSAGE_ID < /proc/sys/kernel/random/uuid
     MESSAGE_AGENT_ID="$agent_id"
     MESSAGE_TIMESTAMP="$timestamp"
     MESSAGE_PAYLOAD="$payload"
@@ -55,15 +56,17 @@ create_heartbeat_message() {
     local hostname_json
     local agent_version_json
 
-    hostname_json=$(printf '%s' "$hostname" | json_escape)
-    agent_version_json=$(printf '%s' "$agent_version" | json_escape)
+    json_quote "$hostname" || return 1
+    hostname_json="$JSON_QUOTED"
+    json_quote "$agent_version" || return 1
+    agent_version_json="$JSON_QUOTED"
 
     local payload
 
-    payload=$(printf \
+    printf -v payload \
         '{"hostname":%s,"agent_version":%s}' \
         "$hostname_json" \
-        "$agent_version_json")
+        "$agent_version_json"
 
     create_message \
         "heartbeat" \
@@ -84,10 +87,14 @@ create_enrollment_request_message() {
     local public_key_json
     local enrollment_token_json
 
-    hostname_json=$(printf '%s' "$hostname" | json_escape)
-    agent_version_json=$(printf '%s' "$agent_version" | json_escape)
-    public_key_json=$(printf '%s' "$public_key" | json_escape)
-    enrollment_token_json=$(printf '%s' "$enrollment_token" | json_escape)
+    json_quote "$hostname" || return 1
+    hostname_json="$JSON_QUOTED"
+    json_quote "$agent_version" || return 1
+    agent_version_json="$JSON_QUOTED"
+    json_quote "$public_key" || return 1
+    public_key_json="$JSON_QUOTED"
+    json_quote "$enrollment_token" || return 1
+    enrollment_token_json="$JSON_QUOTED"
 
     local payload
 
@@ -105,54 +112,62 @@ create_enrollment_request_message() {
         "$payload"
 }
 
+# Build the metrics object body ("name":"value",...) of the current
+# result into MESSAGE_METRICS_JSON, keys in byte order (LC_ALL=C).
+# The same string goes into the payload and into the signed canonical
+# message, so it is built once and reused (agent/diagnostic.sh).
+build_metrics_json() {
+
+    local metric
+    local name_json
+    local -a names=()
+
+    MESSAGE_METRICS_JSON=""
+
+    if (( ${#RESULT_METRICS[@]} == 0 )); then
+        return 0
+    fi
+
+    mapfile -t names < <(printf '%s\n' "${!RESULT_METRICS[@]}" | LC_ALL=C sort)
+
+    for metric in "${names[@]}"; do
+        json_quote "$metric" || return 1
+        name_json="$JSON_QUOTED"
+        json_quote "${RESULT_METRICS[$metric]}" || return 1
+
+        if [[ -n "$MESSAGE_METRICS_JSON" ]]; then
+            MESSAGE_METRICS_JSON+=","
+        fi
+
+        MESSAGE_METRICS_JSON+="$name_json:$JSON_QUOTED"
+    done
+}
+
 create_diagnostic_result_message() {
 
     local agent_id="$1"
     local timestamp="$2"
 
-    local component="${RESULT_METADATA["component"]}"
-    local result_timestamp="${RESULT_METADATA["timestamp"]}"
-    local status="${RESULT_METADATA["status"]}"
-
     local component_json
     local result_timestamp_json
     local status_json
-
-    component_json=$(printf '%s' "$component" | json_escape)
-    result_timestamp_json=$(printf '%s' "$result_timestamp" | json_escape)
-    status_json=$(printf '%s' "$status" | json_escape)
-
-    local metrics_json=""
-    local metric
-    local metric_name_json
-    local metric_value_json
-    local metrics_count=0
-    local current=0
-
-    metrics_count=${#RESULT_METRICS[@]}
-
-    while IFS= read -r metric; do
-
-        ((current += 1))
-
-        metric_name_json=$(printf '%s' "$metric" | json_escape)
-        metric_value_json=$(printf '%s' "${RESULT_METRICS[$metric]}" | json_escape)
-
-        metrics_json+="$metric_name_json:$metric_value_json"
-
-        if (( current < metrics_count )); then
-            metrics_json+=","
-        fi
-    done < <(printf '%s\n' "${!RESULT_METRICS[@]}" | LC_ALL=C sort)
-
     local payload
 
-    payload=$(printf \
+    json_quote "${RESULT_METADATA["component"]}" || return 1
+    component_json="$JSON_QUOTED"
+    json_quote "${RESULT_METADATA["timestamp"]}" || return 1
+    result_timestamp_json="$JSON_QUOTED"
+    json_quote "${RESULT_METADATA["status"]}" || return 1
+    status_json="$JSON_QUOTED"
+
+    build_metrics_json || return 1
+
+    printf -v payload \
         '{"result":{"component":%s,"timestamp":%s,"status":%s,"metrics":{%s}}}' \
         "$component_json" \
         "$result_timestamp_json" \
         "$status_json" \
-        "$metrics_json")
+        "$MESSAGE_METRICS_JSON"
 
     create_message \
         "diagnostic_result" \
