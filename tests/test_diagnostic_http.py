@@ -4,6 +4,7 @@
 import json
 import sys
 import threading
+import time
 import unittest
 from http.client import HTTPConnection
 from http.server import HTTPServer
@@ -147,16 +148,20 @@ class DiagnosticHTTPTests(unittest.TestCase):
             encoding="utf-8",
         )
 
+        # A current timestamp: the receiver rejects messages more than
+        # five minutes from its clock.
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
         message = {
             "protocol_version": "1",
             "message_type": "diagnostic_result",
             "message_id": str(uuid4()),
             "agent_id": self.agent_id,
-            "timestamp": "2026-11-04T00:00:00Z",
+            "timestamp": now,
             "payload": {
                 "result": {
                     "component": "cpu",
-                    "timestamp": "2026-11-04T00:00:00Z",
+                    "timestamp": now,
                     "status": "OK",
                     "metrics": {
                         "usage_percent": "25",

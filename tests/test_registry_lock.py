@@ -70,14 +70,17 @@ class RegistryLockTests(ReceiverStateTestCase):
         agent_id = str(uuid4())
         self.write_record(agent_id)
 
-        updated, reason = receiver.update_agent_heartbeat(
+        updated, _status, reason = receiver.update_agent_heartbeat(
             {"agent_id": agent_id, "timestamp": "2026-11-15T10:00:00Z"}
         )
 
         self.assertTrue(updated, reason)
         record = self.read_record(agent_id)
         self.assertEqual(record["agent_status"], "online")
-        self.assertEqual(record["last_seen"], "2026-11-15T10:00:00Z")
+        # last_seen is the Master's receive time; the Agent's own
+        # timestamp is kept for the replay check.
+        self.assertRegex(record["last_seen"], r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
+        self.assertEqual(record["last_heartbeat_timestamp"], "2026-11-15T10:00:00Z")
         self.assertTrue(self.lock_file.exists())
 
     def test_heartbeat_waits_for_lock_and_gives_up_without_writing(self):
@@ -86,7 +89,7 @@ class RegistryLockTests(ReceiverStateTestCase):
         self.hold_lock()
 
         started = time.monotonic()
-        updated, reason = receiver.update_agent_heartbeat(
+        updated, _status, reason = receiver.update_agent_heartbeat(
             {"agent_id": agent_id, "timestamp": "2026-11-15T10:00:00Z"}
         )
         waited = time.monotonic() - started
@@ -105,7 +108,7 @@ class RegistryLockTests(ReceiverStateTestCase):
         threading.Timer(0.1, os.close, args=(fd,)).start()
 
         with patch.object(receiver, "REGISTRY_LOCK_TIMEOUT", 2):
-            updated, reason = receiver.update_agent_heartbeat(
+            updated, _status, reason = receiver.update_agent_heartbeat(
                 {"agent_id": agent_id, "timestamp": "2026-11-15T10:00:00Z"}
             )
 
