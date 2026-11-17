@@ -77,7 +77,7 @@ Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
 
 ## Current Milestone
 
-Runtime Reliability — complete (November 16, 2026). Next: Agent CPU cost done (Agent 0.3.6); remaining candidates: distribution-specific service names (finding 6), receiver security hardening, time-sync dependency (finding 9).
+Runtime Reliability — complete (November 16, 2026). Next: Agent CPU cost (Agent 0.3.6) and receiver hardening (Master 0.3.5) done; remaining candidates: distribution-specific service names (finding 6), time-sync dependency (finding 9).
 
 Closing notes:
 - [x] Agent CPU cost measured at default intervals: 2.1% of one core (Ubuntu 26.04, Agent 0.3.5).
@@ -126,7 +126,14 @@ Resolved in Agent 0.3.5:
 Resolved in Agent 0.3.6 (November 17, 2026):
 - [x] Agent CPU cost (finding 16): JSON escaped in Bash instead of one `python3` per value (172 starts per cycle -> 0), metrics serialised once per message. 0.26% of one core at default intervals (was 2.1%), 0.63% at test intervals (was 6.7%).
 
+Resolved in Master 0.3.5 (November 17, 2026) — receiver hardening:
+- [x] Request bodies over 64 KB refused with 413 before reading; 15 s request timeout so a stalled client cannot block other Agents.
+- [x] Replay protection: signed message timestamps must be within 5 minutes of the Master clock; each heartbeat must be newer than the last accepted one (409 otherwise).
+- [x] Enrollment token compared in constant time (`hmac.compare_digest`).
+- [x] `last_seen` uses the Master clock; new enrollments store ISO times (finding 11).
+
 Open findings from this validation (full list in the lab test sheet):
+- Registry keeps the Agent version from enrollment; heartbeats carry the current one (finding 24).
 - `master.conf` keeps `MASTER_VERSION` from the first install (still 0.3.0 after the upgrade); nothing reads it.
 - Default monitored service names are distribution-specific (`cron` vs `crond`, NetworkManager absent on Debian).
 - Agent does not start if no time server is reachable (`Requires=infraguard-time-sync.service`).

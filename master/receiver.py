@@ -7,7 +7,9 @@ import json
 import os
 import time
 import base64
+import calendar
 import fcntl
+import hmac
 import subprocess
 import tempfile
 from contextlib import contextmanager
@@ -156,6 +158,51 @@ def registry_lock():
         os.close(fd)
 MAX_CLOCK_SKEW = 300
 
+# Largest request body accepted. A diagnostic message is a few KB; the
+# limit stops one request from making the Master allocate whatever
+# Content-Length claims.
+MAX_BODY_BYTES = 65536
+
+# Seconds a client may take to send its request. The receiver handles
+# one request at a time, so without this a client that never finishes
+# its body would block every Agent.
+REQUEST_TIMEOUT = 15
+
+# Returned by read_json_body() when it has already sent the error reply.
+BODY_REJECTED = object()
+
+
+def utc_now_iso():
+    """Current Master time as 2026-11-17T08:00:00Z."""
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def parse_message_timestamp(value):
+    """Return epoch seconds for a 2026-11-17T08:00:00Z timestamp, or None."""
+    if not isinstance(value, str):
+        return None
+
+    try:
+        return calendar.timegm(time.strptime(value, "%Y-%m-%dT%H:%M:%SZ"))
+    except ValueError:
+        return None
+
+
+def message_time_is_current(value):
+    """Reject messages older or newer than MAX_CLOCK_SKEW seconds.
+
+    This bounds replay: a captured message stops being accepted after
+    five minutes. Inside that window, duplicates are caught by message
+    ID (diagnostics) or by requiring each heartbeat to be newer than the
+    last one accepted (heartbeats).
+    """
+    message_time = parse_message_timestamp(value)
+
+    if message_time is None:
+        return False
+
+    return abs(time.time() - message_time) <= MAX_CLOCK_SKEW
+
 
 def read_enrollment_state():
     if not ENROLLMENT_TOKEN_FILE.is_file():
@@ -182,7 +229,18 @@ def validate_enrollment_token(token, request_timestamp):
     if state.get("consumed") == "true":
         return False, "Enrollment token has already been consumed."
 
-    if token != state.get("token"):
+    expected = state.get("token")
+
+    # compare_digest takes the same time whether the first or the last
+    # character differs, so response timing reveals nothing about how
+    # much of a guessed token was right.
+    if (
+        not isinstance(token, str)
+        or not isinstance(expected, str)
+        or not hmac.compare_digest(
+            token.encode("utf-8"), expected.encode("utf-8")
+        )
+    ):
         return False, "Invalid enrollment token."
 
     try:
@@ -251,8 +309,10 @@ def _register_agent_locked(message):
         "public_key": payload["public_key"],
         "enrollment_status": "enrolled",
         "agent_status": "unknown",
-        "created_at": message["timestamp"],
-        "last_seen": message["timestamp"],
+        # Master time, ISO like every other timestamp. The enrollment
+        # request carries epoch seconds, which liveness cannot parse.
+        "created_at": utc_now_iso(),
+        "last_seen": utc_now_iso(),
     }
 
     agent_file.write_text(
@@ -471,11 +531,12 @@ def handle_diagnostic_result(message):
 
 
 def update_agent_heartbeat(message):
+    """Record a heartbeat. Returns (accepted, http_status, reason)."""
     try:
         with registry_lock():
             return _update_agent_heartbeat_locked(message)
     except (OSError, TimeoutError):
-        return False, "Agent registry is busy."
+        return False, 500, "Agent registry is busy."
 
 
 def _update_agent_heartbeat_locked(message):
@@ -483,17 +544,36 @@ def _update_agent_heartbeat_locked(message):
     agent_file = REGISTRY_DIR / agent_id
 
     if not agent_file.is_file():
-        return False, "Agent is not registered."
+        return False, 500, "Agent is not registered."
 
     try:
         registry_data = json.loads(
             agent_file.read_text(encoding="utf-8")
         )
     except (OSError, json.JSONDecodeError):
-        return False, "Invalid Agent registry record."
+        return False, 500, "Invalid Agent registry record."
 
     if registry_data.get("agent_id") != agent_id:
-        return False, "Agent registry identity mismatch."
+        return False, 500, "Agent registry identity mismatch."
+
+    # Each heartbeat must be newer than the last one accepted. A copy of
+    # a heartbeat (or an older one) inside the 5-minute timestamp window
+    # would otherwise make a dead Agent look alive.
+    heartbeat_time = parse_message_timestamp(message["timestamp"])
+    last_heartbeat_time = parse_message_timestamp(
+        registry_data.get("last_heartbeat_timestamp")
+    )
+
+    if (
+        last_heartbeat_time is not None
+        and heartbeat_time <= last_heartbeat_time
+    ):
+        return False, 409, "Replayed or out-of-order heartbeat."
+
+    # Liveness is judged by the Master's clock. Using the Agent's own
+    # timestamp would make an Agent whose clock runs a few minutes
+    # behind look stale while it is delivering normally.
+    received_at = utc_now_iso()
 
     previous_status = registry_data.get("agent_status", "unknown")
     new_status = "online"
@@ -510,7 +590,7 @@ def _update_agent_heartbeat_locked(message):
                 "agent_id": agent_id,
                 "previous_status": previous_status,
                 "new_status": new_status,
-                "timestamp": message["timestamp"],
+                "timestamp": received_at,
             }
 
             rotate_event_log(event_log)
@@ -522,9 +602,10 @@ def _update_agent_heartbeat_locked(message):
             os.chmod(event_log, 0o640)
 
         except OSError:
-            return False, "Failed to record Agent status transition."
+            return False, 500, "Failed to record Agent status transition."
 
-    registry_data["last_seen"] = message["timestamp"]
+    registry_data["last_seen"] = received_at
+    registry_data["last_heartbeat_timestamp"] = message["timestamp"]
     registry_data["agent_status"] = new_status
 
     temp_file = agent_file.with_suffix(".tmp")
@@ -544,9 +625,9 @@ def _update_agent_heartbeat_locked(message):
         except OSError:
             pass
 
-        return False, "Failed to update Agent registry."
+        return False, 500, "Failed to update Agent registry."
 
-    return True, None
+    return True, 200, None
 
 def consume_enrollment_token():
     state = read_enrollment_state()
@@ -625,6 +706,9 @@ REQUEST_SUMMARY = RequestSummary(REQUEST_SUMMARY_INTERVAL)
 
 class InfraGuardHandler(BaseHTTPRequestHandler):
 
+    # Socket timeout for reading a request (StreamRequestHandler).
+    timeout = REQUEST_TIMEOUT
+
     def log_request(self, code="-", size="-"):
         """Log failed requests; count accepted ones for the summary."""
         try:
@@ -652,17 +736,55 @@ class InfraGuardHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def read_json_body(self):
+        """Return the parsed JSON body (None if it is not valid JSON).
+
+        Returns BODY_REJECTED after replying 400/413 itself when the
+        declared size is missing, invalid or too large.
+
+        The body is only read once its declared size is known to be
+        within MAX_BODY_BYTES.
+        """
         try:
             content_length = int(
                 self.headers.get("Content-Length", 0)
             )
         except ValueError:
-            return None
+            content_length = -1
+
+        if content_length > MAX_BODY_BYTES:
+            # Do not read the body; close the connection after replying.
+            self.close_connection = True
+            self.send_json(
+                413,
+                {
+                    "status": "rejected",
+                    "reason": f"Request body larger than {MAX_BODY_BYTES} bytes.",
+                },
+            )
+            return BODY_REJECTED
 
         if content_length <= 0:
-            return None
+            self.send_json(
+                400,
+                {
+                    "status": "rejected",
+                    "reason": "Missing or invalid Content-Length.",
+                },
+            )
+            return BODY_REJECTED
 
-        body = self.rfile.read(content_length)
+        try:
+            body = self.rfile.read(content_length)
+        except (TimeoutError, OSError):
+            # The client stopped sending before the declared length
+            # (REQUEST_TIMEOUT). Log one line instead of a traceback and
+            # drop the connection; nothing is replied.
+            self.close_connection = True
+            self.log_error(
+                "Request body not received within %ss; connection closed.",
+                REQUEST_TIMEOUT,
+            )
+            return BODY_REJECTED
 
         try:
             return json.loads(body)
@@ -687,6 +809,9 @@ class InfraGuardHandler(BaseHTTPRequestHandler):
     def handle_message(self):
 
         message = self.read_json_body()
+
+        if message is BODY_REJECTED:
+            return
 
         if not isinstance(message, dict):
             self.send_json(
@@ -740,16 +865,31 @@ class InfraGuardHandler(BaseHTTPRequestHandler):
             )
             return
 
+        # Checked after the signature, so the timestamp is the Agent's
+        # own signed value, not something added in transit.
+        if not message_time_is_current(message["timestamp"]):
+            self.send_json(
+                400,
+                {
+                    "status": "rejected",
+                    "reason": (
+                        "Message timestamp missing, malformed or more than "
+                        f"{MAX_CLOCK_SKEW} seconds from the Master clock."
+                    ),
+                },
+            )
+            return
+
         message_type = message["message_type"]
 
         if message_type == "heartbeat":
-            updated, reason = update_agent_heartbeat(message)
+            updated, status_code, reason = update_agent_heartbeat(message)
 
             if not updated:
                 self.send_json(
-                    500,
+                    status_code,
                     {
-                        "status": "error",
+                        "status": "rejected" if status_code == 409 else "error",
                         "reason": reason,
                     },
                 )
@@ -783,7 +923,10 @@ class InfraGuardHandler(BaseHTTPRequestHandler):
 
         message = self.read_json_body()
 
-        if message is None:
+        if message is BODY_REJECTED:
+            return
+
+        if not isinstance(message, dict):
             self.send_json(
                 400,
                 {
