@@ -31,5 +31,8 @@ run_diagnostics() {
     check_listening_ports || return $?
     consume_diagnostic_result || return $?
 
+    check_clock || return $?
+    consume_diagnostic_result || return $?
+
     return 0
 }

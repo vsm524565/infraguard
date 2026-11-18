@@ -12,6 +12,7 @@ show_usage() {
     echo "  services       Check services"
     echo "  connectivity   Check connectivity"
     echo "  ports          Check listening ports"
+    echo "  clock          Check clock synchronisation"
     echo
     echo "Groups:"
     echo "  system         Run system checks"
@@ -164,6 +165,14 @@ run_check() {
         ports)
             print_section "PORTS"
             check_listening_ports
+            ;;
+
+        clock)
+            print_section "CLOCK"
+            check_clock
+            consume_result
+            calculate_status "$CLOCK_STATUS"
+            set_exit_code
             ;;
 
         help|-h|--help)

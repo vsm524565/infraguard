@@ -41,6 +41,7 @@ source "$SCRIPT_DIR/modules/services.sh"
 source "$SCRIPT_DIR/modules/network.sh"
 source "$SCRIPT_DIR/modules/connectivity.sh"
 source "$SCRIPT_DIR/modules/ports.sh"
+source "$SCRIPT_DIR/modules/clock.sh"
 source "$SCRIPT_DIR/modules/status.sh"
 source "$SCRIPT_DIR/modules/cli.sh"
 

@@ -132,7 +132,7 @@ test_diagnostic_delivery_accounting() {
     [[ "$AGENT_DIAGNOSTIC_DELIVERY_FAILURES" -eq 1 ]]
 }
 
-test_eight_diagnostics_during_outage() {
+test_all_diagnostics_during_outage() {
     source "$ROOT/core/diagnostics.sh"
 
     local category
@@ -140,7 +140,7 @@ test_eight_diagnostics_during_outage() {
 
     for category in \
         cpu memory disk processes services \
-        failed_services network connectivity listening_ports
+        failed_services network connectivity listening_ports clock
     do
         eval "check_${category}() { return 0; }"
     done
@@ -151,7 +151,7 @@ test_eight_diagnostics_during_outage() {
     }
 
     run_diagnostics || return 1
-    [[ "$attempts" -eq 8 ]]
+    [[ "$attempts" -eq 9 ]]
 }
 
 test_collector_failure_propagates() {
@@ -163,7 +163,7 @@ test_collector_failure_propagates() {
 
     for category in \
         cpu memory disk processes services \
-        failed_services network connectivity listening_ports
+        failed_services network connectivity listening_ports clock
     do
         eval "check_${category}() { return 0; }"
     done
@@ -267,7 +267,7 @@ run_test "Unknown transport error not classified as recoverable" test_unexpected
 run_test "Heartbeat delivery maps to recoverable status" test_heartbeat_delivery_failure
 run_test "Heartbeat signing failure remains fatal" test_heartbeat_signing_failure
 run_test "Diagnostic delivery failure counted" test_diagnostic_delivery_accounting
-run_test "All eight diagnostics attempted during outage" test_eight_diagnostics_during_outage
+run_test "All nine diagnostics attempted during outage" test_all_diagnostics_during_outage
 run_test "Collector failure propagates" test_collector_failure_propagates
 run_test "Runtime continues after recoverable failures" test_runtime_continues
 run_test "Runtime stops on internal failure" test_runtime_stops_on_internal_failure

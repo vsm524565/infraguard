@@ -77,7 +77,7 @@ Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
 
 ## Current Milestone
 
-Runtime Reliability — complete (November 16, 2026). Next: Agent CPU cost (Agent 0.3.6) and receiver hardening (Master 0.3.5) done; service names (Agent 0.3.7) done; Agent version in the registry (Master 0.3.6) done; remaining candidate: time-sync dependency (finding 9).
+Runtime Reliability — complete (November 16, 2026). Next: Agent CPU cost (Agent 0.3.6) and receiver hardening (Master 0.3.5) done; service names (Agent 0.3.7) done; Agent version in the registry (Master 0.3.6) done; time-sync dependency (Agent 0.3.8 / Master 0.3.7) done.
 
 Closing notes:
 - [x] Agent CPU cost measured at default intervals: 2.1% of one core (Ubuntu 26.04, Agent 0.3.5).
@@ -138,9 +138,11 @@ Resolved in Agent 0.3.7 (November 17, 2026):
 Resolved in Master 0.3.6 (November 17, 2026):
 - [x] Registry details follow the Agent (finding 24): each accepted heartbeat updates `agent_version` and `hostname` (plausible values only) and records an `agent_details_changed` event; verified 0.3.0 -> 0.3.7 on all three Agents.
 
+Resolved in Agent 0.3.8 / Master 0.3.7 (November 18, 2026):
+- [x] Agent and Master start without a reachable time server (finding 9): time sync is `Wants=` instead of `Requires=` (still ordered first, bounded to 150 s); the Agent logs one warning instead of exiting. New `clock` diagnostic: synchronised state, offset and time source; WARNING when not synchronised, CRITICAL at 60 s offset. `INFRAGUARD_TIME_SERVERS` adds internal time servers to chrony. Verified on Debian .20 with NTP blocked.
+
 Open findings from this validation (full list in the lab test sheet):
 - `master.conf` keeps `MASTER_VERSION` from the first install (still 0.3.0 after the upgrade); nothing reads it.
-- Agent does not start if no time server is reachable (`Requires=infraguard-time-sync.service`).
 - `fleet_liveness.sh` starts 2–3 Python processes per Agent per run; needs a single pass before large fleets.
 
 ## Completed Milestones

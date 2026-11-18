@@ -33,6 +33,7 @@ ALLOWED_COMPONENTS = {
     "network",
     "connectivity",
     "ports",
+    "clock",
 }
 
 HISTORY_FILE_FORMAT = "%Y-%m-%dT%H"

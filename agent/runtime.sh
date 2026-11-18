@@ -14,7 +14,6 @@ source "$SCRIPT_DIR/heartbeat.sh"
 source "$SCRIPT_DIR/send_heartbeat.sh"
 source "$SCRIPT_DIR/diagnostic.sh"
 source "$SCRIPT_DIR/send_diagnostic.sh"
-source "$SCRIPT_DIR/../installer/time_sync.sh"
 
 
 MASTER_ENDPOINT="${INFRAGUARD_MASTER_ENDPOINT:-${MASTER_ENDPOINT:-}}"
@@ -137,9 +136,26 @@ wait_for_next_cycle() {
 }
 
 
+# Warn, but keep running, when the clock is not synchronised. The Agent
+# runs unprivileged and cannot step the clock; infraguard-time-sync.service
+# (root) has already tried before the Agent started. Stopping here made
+# the server disappear from the Master whenever no time server was
+# reachable (finding 9). The clock diagnostic reports the state every
+# cycle from now on.
+report_clock_at_start() {
+
+    read_clock_state
+
+    if [[ "$CLOCK_SYNCHRONIZED" != "yes" ]]; then
+        log_runtime "WARN" \
+            "System clock is not synchronised (chrony: $CLOCK_SYNCHRONIZED); starting anyway. The Master rejects messages if the clock is more than 5 minutes off."
+    fi
+}
+
+
 initialize_runtime() {
 
-    ensure_time_synchronized
+    report_clock_at_start
 
     initialize_agent_identity
 

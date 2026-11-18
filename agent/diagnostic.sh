@@ -30,6 +30,7 @@ source "$DIAGNOSTIC_SCRIPT_DIR/../modules/services.sh"
 source "$DIAGNOSTIC_SCRIPT_DIR/../modules/network.sh"
 source "$DIAGNOSTIC_SCRIPT_DIR/../modules/connectivity.sh"
 source "$DIAGNOSTIC_SCRIPT_DIR/../modules/ports.sh"
+source "$DIAGNOSTIC_SCRIPT_DIR/../modules/clock.sh"
 
 AGENT_DIAGNOSTIC_ENDPOINT=""
 

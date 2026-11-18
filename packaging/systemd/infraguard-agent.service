@@ -1,8 +1,11 @@
 [Unit]
 Description=InfraGuard Agent
 After=network-online.target infraguard-time-sync.service
-Wants=network-online.target
-Requires=infraguard-time-sync.service
+# Time sync is wanted, not required: the service waits for it (After=)
+# but still starts if no time server is reachable (finding 9). A clock
+# that is far off shows up as a clock diagnostic or as rejected messages
+# instead of a server that silently never starts.
+Wants=network-online.target infraguard-time-sync.service
 
 [Service]
 Type=simple
