@@ -148,7 +148,7 @@ report_clock_at_start() {
 
     if [[ "$CLOCK_SYNCHRONIZED" != "yes" ]]; then
         log_runtime "WARN" \
-            "System clock is not synchronised (chrony: $CLOCK_SYNCHRONIZED); starting anyway. The Master rejects messages if the clock is more than 5 minutes off."
+            "System clock is not synchronised (state: $CLOCK_SYNCHRONIZED); starting anyway. The Master rejects messages if the clock is more than 5 minutes off."
     fi
 }
 

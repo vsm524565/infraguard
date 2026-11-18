@@ -150,6 +150,9 @@ Resolved in Master 0.3.8 (November 18, 2026):
 Resolved in Agent 0.3.9 (November 18, 2026):
 - [x] Schedule drift (finding 13): heartbeats and diagnostics each have a due time on the monotonic clock (`/proc/uptime`), so work time no longer adds to the interval and a wall-clock step cannot move the schedule; missed slots are skipped with one warning; invalid intervals refused at start-up. Verified: 13 cycles per Agent within -0.5..+1.24 s of schedule.
 
+Resolved in Agent 0.3.10 (November 18, 2026):
+- [x] Time-sync opt-out (finding 5): the installer says that chrony replaces systemd-timesyncd and how to opt out; `INFRAGUARD_TIME_SYNC=existing` keeps the host's own time service (the clock must already be synchronised) and removes InfraGuard's time-sync unit; the mode is saved as `TIME_SYNC_MODE` for upgrades; the clock diagnostic falls back to `timedatectl` in that mode. Verified on Debian .20 with systemd-timesyncd. Clean-up batch (findings 5, 13, 15, 21) complete.
+
 Open findings from this validation (full list in the lab test sheet):
 - `fleet_liveness.sh` starts 2–3 Python processes per Agent per run; needs a single pass before large fleets.
 
