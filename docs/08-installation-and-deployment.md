@@ -138,10 +138,14 @@ curl -fsSL   http://<package-server>:8001/install-master.sh   -o install-master.
 
 chmod +x install-master.sh
 
-sudo MASTER_PACKAGE_URL="http://<package-server>:8001"   ./install-master.sh
+sudo MASTER_PACKAGE_URL="http://<package-server>:8001" \
+     MASTER_PACKAGE_SHA256="<sha256 printed by build-master.sh>" \
+     ./install-master.sh
 ```
 
-The bootstrap retrieves the versioned Master package and invokes the packaged installer.
+The bootstrap verifies the package checksum, then invokes the packaged installer.
+
+The Master installer takes the same time options as the Agent: `INFRAGUARD_TIME_SYNC` (`chrony` by default, or `existing` to keep the host's own synchronised time service; saved in `master.conf` as `TIME_SYNC_MODE`) and `INFRAGUARD_TIME_SERVERS` (chrony mode only). The Master's clock matters more than an Agent's: it rejects every Agent message more than 5 minutes away from its own time.
 
 ## Deployment Principles
 

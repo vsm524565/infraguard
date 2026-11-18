@@ -14,7 +14,7 @@ export INFRAGUARD_STATE_DIR
 
 source "$SCRIPT_DIR/time_sync.sh"
 
-MASTER_VERSION="${MASTER_VERSION:-0.3.8}"
+MASTER_VERSION="${MASTER_VERSION:-0.3.9}"
 
 MASTER_USER="infraguard-master"
 MASTER_GROUP="infraguard-master"
@@ -39,6 +39,12 @@ MASTER_PACKAGE_URL="${MASTER_PACKAGE_URL:-}"
 # It must be longer than RestartSec=5 in the unit.
 MASTER_SERVICE_SETTLE_SECONDS="${INFRAGUARD_SERVICE_SETTLE_SECONDS:-15}"
 TIME_SYNC_INSTALL_DIR="/usr/local/lib/infraguard-time-sync"
+# How the host keeps time, as for the Agent (installer/install.sh):
+# "chrony" (default) installs and configures chrony, which replaces
+# systemd-timesyncd on Debian/Ubuntu; "existing" keeps the host's own
+# time service untouched. Saved in master.conf as TIME_SYNC_MODE so an
+# upgrade keeps the same choice.
+MASTER_TIME_SYNC_MODE="${INFRAGUARD_TIME_SYNC:-}"
 
 TEMP_DIR=""
 STAGING_DIR=""
@@ -342,7 +348,111 @@ restore_external_runtime() {
 
     log_info "External Master runtime files restored."
 }
+# Decide the time-sync mode: the installer option, else the mode saved
+# in master.conf by an earlier install, else chrony.
+resolve_time_sync_mode() {
+    local saved=""
+    local config_file="$MASTER_CONFIG_DIR/master.conf"
+
+    if [[ -z "$MASTER_TIME_SYNC_MODE" && -f "$config_file" && ! -L "$config_file" ]]; then
+        saved="$(grep -m1 '^TIME_SYNC_MODE=' "$config_file" 2>/dev/null)" || true
+        MASTER_TIME_SYNC_MODE="${saved#TIME_SYNC_MODE=}"
+    fi
+
+    MASTER_TIME_SYNC_MODE="${MASTER_TIME_SYNC_MODE:-chrony}"
+
+    case "$MASTER_TIME_SYNC_MODE" in
+        chrony|existing)
+            ;;
+        *)
+            log_error "INFRAGUARD_TIME_SYNC must be chrony or existing (got '$MASTER_TIME_SYNC_MODE')."
+            return 1
+            ;;
+    esac
+}
+
+
+# INFRAGUARD_TIME_SYNC=existing: change nothing, but the clock must
+# already be synchronised. The Master rejects Agent messages more than
+# 5 minutes away from its own clock, so a wrong Master clock rejects the
+# whole fleet.
+verify_existing_time_sync() {
+    local state
+    local ntp_active
+    local synchronized
+    local service=""
+    local candidate
+
+    state="$(timedatectl show -p NTP -p NTPSynchronized 2>/dev/null)" || true
+    ntp_active="$(sed -n 's/^NTP=//p' <<< "$state")"
+    synchronized="$(sed -n 's/^NTPSynchronized=//p' <<< "$state")"
+
+    for candidate in chronyd chrony systemd-timesyncd ntpd ntpsec ntp; do
+        if systemctl is-active --quiet "$candidate" 2>/dev/null; then
+            service="$candidate"
+            break
+        fi
+    done
+
+    if [[ "$synchronized" != "yes" ]]; then
+        log_error "INFRAGUARD_TIME_SYNC=existing, but the system clock is not synchronised (NTPSynchronized=${synchronized:-unknown}, time service: ${service:-none found}). Fix the existing time service, or install without this option to let InfraGuard set up chrony."
+        return 1
+    fi
+
+    log_info "Keeping the existing time service (${service:-unknown}, NTP=${ntp_active:-unknown}); the clock is synchronised. Nothing was installed or changed."
+}
+
+
+# The "Bootstrapping host time synchronization" step, for either mode.
+bootstrap_time_sync() {
+    resolve_time_sync_mode || return 1
+
+    if [[ "$MASTER_TIME_SYNC_MODE" == "existing" ]]; then
+        verify_existing_time_sync
+        return $?
+    fi
+
+    log_info "Time sync: installing and configuring chrony. On Debian/Ubuntu this replaces systemd-timesyncd (they cannot run together). To keep the existing time service, install with INFRAGUARD_TIME_SYNC=existing."
+    initialize_time_sync
+}
+
+
+# INFRAGUARD_TIME_SYNC=existing: remove InfraGuard's own time-sync unit
+# and script if an earlier chrony-mode install left them. Both are in the
+# external runtime backup, so a failed install restores them. chrony
+# itself is not uninstalled.
+remove_time_sync_runtime() {
+    local file
+    local removed=false
+
+    for file in "$MASTER_TIME_SYNC_UNIT" "$MASTER_TIME_SYNC_SCRIPT"; do
+        if [[ -L "$file" ]]; then
+            log_error "Unexpected symlink: $file"
+            return 1
+        fi
+
+        if [[ -f "$file" ]]; then
+            rm -f -- "$file" || return 1
+            removed=true
+        fi
+    done
+
+    if [[ "$removed" == "true" ]]; then
+        rmdir -- "$(dirname "$MASTER_TIME_SYNC_SCRIPT")" 2>/dev/null || true
+        systemctl daemon-reload || return 1
+        log_info "Removed InfraGuard's time-sync unit (time sync mode: existing). Installed packages such as chrony were left in place."
+    else
+        log_info "Time sync mode: existing; no InfraGuard time-sync unit installed."
+    fi
+}
+
+
 install_time_sync_runtime() {
+    if [[ "${MASTER_TIME_SYNC_MODE:-chrony}" == "existing" ]]; then
+        remove_time_sync_runtime
+        return $?
+    fi
+
     local runtime_source="$MASTER_INSTALL_DIR/infraguard-time-sync/time_sync.sh"
     local runtime_target_dir="/usr/local/lib/infraguard-time-sync"
     local runtime_target="$runtime_target_dir/time_sync.sh"
@@ -1173,6 +1283,34 @@ remove_config_version() {
 }
 
 
+# Save the time-sync mode in master.conf so later upgrades keep it.
+# Rewritten in place (owner, mode and SELinux label kept), only when the
+# saved value differs.
+save_time_sync_mode() {
+    local config_file="$1"
+    local staged
+    local rc
+
+    [[ -n "${MASTER_TIME_SYNC_MODE:-}" ]] || return 0
+    grep -qx "TIME_SYNC_MODE=$MASTER_TIME_SYNC_MODE" "$config_file" && return 0
+
+    staged="$(mktemp)" || return 1
+
+    grep -v '^TIME_SYNC_MODE=' "$config_file" > "$staged"
+    rc=$?
+
+    if (( rc > 1 )) ||
+       ! printf 'TIME_SYNC_MODE=%s\n' "$MASTER_TIME_SYNC_MODE" >> "$staged" ||
+       ! cat "$staged" > "$config_file"; then
+        rm -f -- "$staged"
+        log_error "Failed to save the time-sync mode in master.conf."
+        return 1
+    fi
+
+    rm -f -- "$staged"
+}
+
+
 create_default_config() {
     # Preserve an existing regular configuration file.
 
@@ -1186,6 +1324,7 @@ create_default_config() {
     if [[ -f "$config_file" ]]; then
         log_info "Master configuration already exists."
         remove_config_version "$config_file" || return 1
+        save_time_sync_mode "$config_file" || return 1
         return 0
     fi
 
@@ -1204,6 +1343,8 @@ EOF
         log_error "Failed to create Master configuration."
         return 1
     fi
+
+    save_time_sync_mode "$config_file" || return 1
 
     chown "$MASTER_USER:$MASTER_GROUP" "$config_file" || return 1
     chmod 0640 "$config_file" || return 1
@@ -1677,7 +1818,7 @@ main() {
         check_prerequisites || return $?
 
     run_step "Bootstrapping host time synchronization" \
-        initialize_time_sync || return $?
+        bootstrap_time_sync || return $?
 
     run_step "Creating Master account" \
         create_master_account || return $?

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 
 # InfraGuard — size-based log rotation (1 MB, keep 5).
-# Checks the same rule in its four places: the event log writer in
-# master/events.sh and master/receiver.py, and install.log in both
-# installers. Uses small limits and isolated files only.
+# Checks the same rule in its three places: the event log writer in
+# master/receiver.py (also used by master/fleet_liveness.py), and
+# install.log in both installers. Uses small limits and isolated files only.
 
 set -uo pipefail
 
@@ -76,28 +76,7 @@ check_rotation() {
 
 echo "=== LOG ROTATION ==="
 
-# 1 — events.sh: rotates at the limit, keeps 5.
-load_function master/events.sh rotate_event_log
-EVENT_LOG_KEEP=5
-EVENT_LOG_MAX_BYTES=10
-
-mkdir -p "$WORK/events"
-check_rotation "events.sh keeps 5 rotated files, newest in .1" \
-    "$WORK/events/agent-status.jsonl" \
-    rotate_event_log "$WORK/events/agent-status.jsonl"
-
-# 2 — events.sh: a file under the limit is left alone.
-EVENT_LOG_MAX_BYTES=1048576
-fill "$WORK/events/small.jsonl" 100
-rotate_event_log "$WORK/events/small.jsonl"
-
-if [[ -f "$WORK/events/small.jsonl" && ! -e "$WORK/events/small.jsonl.1" ]]; then
-    pass "events.sh leaves a file under the limit alone"
-else
-    fail "events.sh leaves a file under the limit alone"
-fi
-
-# 3 — receiver.py: same rule as events.sh.
+# 1 — receiver.py: the one event log writer (fleet_liveness.py uses it too).
 mkdir -p "$WORK/py"
 python_rotate() {
     PYTHONPATH="$ROOT/master" python3 - "$1" <<'PY'
@@ -116,7 +95,7 @@ check_rotation "receiver.py keeps 5 rotated files, newest in .1" \
     "$WORK/py/agent-status.jsonl" \
     python_rotate "$WORK/py/agent-status.jsonl"
 
-# 4 — both installers rotate install.log the same way.
+# 2 — both installers rotate install.log the same way.
 for installer in installer/install.sh master-installer/install.sh; do
     load_function "$installer" rotate_install_log
     INSTALL_LOG_KEEP=5
@@ -128,10 +107,17 @@ for installer in installer/install.sh master-installer/install.sh; do
         rotate_install_log
 done
 
-# 5 — the production limits are 1 MB and 5 files everywhere.
-if grep -q '^EVENT_LOG_MAX_BYTES=1048576$' "$ROOT/master/events.sh" &&
-   grep -q '^EVENT_LOG_KEEP=5$' "$ROOT/master/events.sh" &&
-   grep -q '^EVENT_LOG_MAX_BYTES = 1048576$' "$ROOT/master/receiver.py" &&
+# 3 — the liveness pass writes events only through receiver.append_event,
+#     so there is no second rotation rule to keep in step.
+if grep -q 'receiver.append_event(' "$ROOT/master/fleet_liveness.py" &&
+   ! grep -q 'agent-status.jsonl", "a"\|open(.*"a"' "$ROOT/master/fleet_liveness.py"; then
+    pass "fleet_liveness.py appends events only through receiver.append_event"
+else
+    fail "fleet_liveness.py appends events only through receiver.append_event"
+fi
+
+# 4 — the production limits are 1 MB and 5 files everywhere.
+if grep -q '^EVENT_LOG_MAX_BYTES = 1048576$' "$ROOT/master/receiver.py" &&
    grep -q '^EVENT_LOG_KEEP = 5$' "$ROOT/master/receiver.py" &&
    grep -q '^INSTALL_LOG_MAX_BYTES=1048576$' "$ROOT/installer/install.sh" &&
    grep -q '^INSTALL_LOG_MAX_BYTES=1048576$' "$ROOT/master-installer/install.sh"; then

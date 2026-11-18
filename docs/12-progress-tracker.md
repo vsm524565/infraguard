@@ -77,7 +77,7 @@ Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
 
 ## Current Milestone
 
-Runtime Reliability — complete (November 16, 2026). Next: Agent CPU cost (Agent 0.3.6) and receiver hardening (Master 0.3.5) done; service names (Agent 0.3.7) done; Agent version in the registry (Master 0.3.6) done; time-sync dependency (Agent 0.3.8 / Master 0.3.7) done.
+Runtime Reliability — complete (November 16, 2026). Next: Agent CPU cost (Agent 0.3.6) and receiver hardening (Master 0.3.5) done; service names (Agent 0.3.7) done; Agent version in the registry (Master 0.3.6) done; time-sync dependency (Agent 0.3.8 / Master 0.3.7) done. Fleet liveness single pass and Master time-sync opt-out (Master 0.3.9) done.
 
 Closing notes:
 - [x] Agent CPU cost measured at default intervals: 2.1% of one core (Ubuntu 26.04, Agent 0.3.5).
@@ -153,8 +153,12 @@ Resolved in Agent 0.3.9 (November 18, 2026):
 Resolved in Agent 0.3.10 (November 18, 2026):
 - [x] Time-sync opt-out (finding 5): the installer says that chrony replaces systemd-timesyncd and how to opt out; `INFRAGUARD_TIME_SYNC=existing` keeps the host's own time service (the clock must already be synchronised) and removes InfraGuard's time-sync unit; the mode is saved as `TIME_SYNC_MODE` for upgrades; the clock diagnostic falls back to `timedatectl` in that mode. Verified on Debian .20 with systemd-timesyncd. Clean-up batch (findings 5, 13, 15, 21) complete.
 
+Resolved in Master 0.3.9 (November 18, 2026):
+- [x] Fleet liveness in one pass: `fleet_liveness.py` evaluates the whole registry in one Python process, using the receiver's registry lock (taken per Agent), event log and rotation; the duplicate Bash `events.sh` and `liveness.sh` are removed. 500 simulated Agents: 0.10 s steady state instead of 14.7 s. Verified on .105: online→stale→offline→online for AlmaLinux .104, timer run 111 ms CPU.
+- [x] Master time-sync opt-out: `INFRAGUARD_TIME_SYNC=existing` for the Master installer, saved as `TIME_SYNC_MODE` in `master.conf`; the default chrony mode now says it replaces systemd-timesyncd.
+
 Open findings from this validation (full list in the lab test sheet):
-- `fleet_liveness.sh` starts 2–3 Python processes per Agent per run; needs a single pass before large fleets.
+- Results sent while the Master is down are lost (finding 10); to be decided together with alerting.
 
 ## Completed Milestones
 
