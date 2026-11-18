@@ -144,8 +144,10 @@ Resolved in Agent 0.3.8 / Master 0.3.7 (November 18, 2026):
 Resolved in the build scripts (November 18, 2026):
 - [x] Reproducible packages (finding 15): fixed file times (`SOURCE_DATE_EPOCH`, default 2026-01-01), root owner, sorted entries, gzip without a time stamp, so a rebuild gives the same SHA-256. A published version is never overwritten with different bytes (`ALLOW_REPUBLISH=1` only for unreleased versions). First applies to the next release.
 
+Resolved in Master 0.3.8 (November 18, 2026):
+- [x] `master.conf` no longer carries a stale `MASTER_VERSION` (finding 21): not written on new installs, removed in place on upgrade; the installed `VERSION` file is the only version record. First reproducible package (same SHA-256 across builds).
+
 Open findings from this validation (full list in the lab test sheet):
-- `master.conf` keeps `MASTER_VERSION` from the first install (still 0.3.0 after the upgrade); nothing reads it.
 - `fleet_liveness.sh` starts 2–3 Python processes per Agent per run; needs a single pass before large fleets.
 
 ## Completed Milestones
