@@ -147,6 +147,9 @@ Resolved in the build scripts (November 18, 2026):
 Resolved in Master 0.3.8 (November 18, 2026):
 - [x] `master.conf` no longer carries a stale `MASTER_VERSION` (finding 21): not written on new installs, removed in place on upgrade; the installed `VERSION` file is the only version record. First reproducible package (same SHA-256 across builds).
 
+Resolved in Agent 0.3.9 (November 18, 2026):
+- [x] Schedule drift (finding 13): heartbeats and diagnostics each have a due time on the monotonic clock (`/proc/uptime`), so work time no longer adds to the interval and a wall-clock step cannot move the schedule; missed slots are skipped with one warning; invalid intervals refused at start-up. Verified: 13 cycles per Agent within -0.5..+1.24 s of schedule.
+
 Open findings from this validation (full list in the lab test sheet):
 - `fleet_liveness.sh` starts 2–3 Python processes per Agent per run; needs a single pass before large fleets.
 

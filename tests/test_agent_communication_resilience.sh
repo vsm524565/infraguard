@@ -184,12 +184,20 @@ test_collector_failure_propagates() {
     [[ "$rc" -eq 9 && "$attempts" -eq 2 ]]
 }
 
+# A simulated monotonic clock: only the stubbed wait moves it forward.
+use_fake_clock() {
+    load_function agent/runtime.sh advance_schedule || return 1
+    FAKE_NOW=1000
+    monotonic_seconds() { MONOTONIC_NOW="$FAKE_NOW"; }
+}
+
 test_runtime_continues() {
     load_function agent/runtime.sh run_runtime || return 1
+    use_fake_clock || return 1
 
     RUNNING=true
-    AGENT_RUNTIME_INTERVAL=0
-    AGENT_DIAGNOSTIC_INTERVAL=0
+    AGENT_RUNTIME_INTERVAL=1
+    AGENT_DIAGNOSTIC_INTERVAL=1
 
     local heartbeats=0
     local diagnostics=0
@@ -211,6 +219,7 @@ test_runtime_continues() {
     }
 
     wait_for_next_cycle() {
+        FAKE_NOW=$(( FAKE_NOW + $1 ))
         if (( heartbeats >= 3 )); then
             RUNNING=false
         fi
@@ -229,10 +238,11 @@ test_runtime_continues() {
 
 test_runtime_stops_on_internal_failure() {
     load_function agent/runtime.sh run_runtime || return 1
+    use_fake_clock || return 1
 
     RUNNING=true
-    AGENT_RUNTIME_INTERVAL=0
-    AGENT_DIAGNOSTIC_INTERVAL=0
+    AGENT_RUNTIME_INTERVAL=1
+    AGENT_DIAGNOSTIC_INTERVAL=1
 
     local rc
     local heartbeats=0
