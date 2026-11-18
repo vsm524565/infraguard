@@ -22,6 +22,7 @@ modules/services.sh
 modules/network.sh
 modules/connectivity.sh
 modules/ports.sh
+modules/clock.sh
 modules/status.sh
 modules/cli.sh
 

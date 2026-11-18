@@ -71,6 +71,12 @@ format_result() {
             echo "UDP Bound       : ${RESULT_METRICS["udp_bound"]}"
             ;;
 
+        clock)
+            echo "Synchronized     : ${RESULT_METRICS["synchronized"]}"
+            echo "Offset           : ${RESULT_METRICS["offset_seconds"]:-unknown} s"
+            echo "Time Source      : ${RESULT_METRICS["time_source"]:-unknown}"
+            ;;
+
         connectivity)
             echo "Gateway          : ${RESULT_METRICS["gateway_status"]}"
             echo "DNS              : ${RESULT_METRICS["dns_status"]}"

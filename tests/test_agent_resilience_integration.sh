@@ -200,6 +200,7 @@ check_failed_services() { collect services; }
 check_network() { collect network WARNING; }
 check_connectivity() { collect connectivity CRITICAL; }
 check_listening_ports() { collect ports; }
+check_clock() { collect clock; }
 
 ENDPOINT="http://mock-master:8080/api/v1/messages"
 
@@ -217,15 +218,15 @@ else
     fi
 fi
 
-# Scenario 2: All eight signed diagnostics are attempted.
+# Scenario 2: All nine signed diagnostics are attempted.
 if run_agent_diagnostic "$ENDPOINT" >/dev/null 2>&1; then
     fail "Offline diagnostics report incomplete delivery"
 else
     rc=$?
-    if (( rc == 75 && $(count diagnostic) == 8 )); then
-        pass "Eight signed diagnostics attempted during outage"
+    if (( rc == 75 && $(count diagnostic) == 9 )); then
+        pass "Nine signed diagnostics attempted during outage"
     else
-        fail "Eight signed diagnostics attempted during outage"
+        fail "Nine signed diagnostics attempted during outage"
     fi
 fi
 
@@ -248,17 +249,17 @@ fi
 
 # Scenario 5: Diagnostics resume successfully.
 if run_agent_diagnostic "$ENDPOINT" >/dev/null 2>&1 &&
-   [[ "$(count diagnostic)" -eq 16 ]]; then
-    pass "All eight diagnostics delivered after recovery"
+   [[ "$(count diagnostic)" -eq 18 ]]; then
+    pass "All nine diagnostics delivered after recovery"
 else
-    fail "All eight diagnostics delivered after recovery"
+    fail "All nine diagnostics delivered after recovery"
 fi
 
 # Scenario 6: Every request was signed and JSON-validated.
-if (( $(count request) == 18 )); then
-    pass "Eighteen requests validated and signed"
+if (( $(count request) == 20 )); then
+    pass "Twenty requests validated and signed"
 else
-    fail "Eighteen requests validated and signed"
+    fail "Twenty requests validated and signed"
 fi
 
 # Scenario 7: Missing private key blocks message transmission.

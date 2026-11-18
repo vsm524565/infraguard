@@ -13,6 +13,15 @@ TIME_SYNC_MARKER="$TIME_SYNC_STATE_DIR/time-sync-bootstrap-v1"
 CHRONY_CONFIG=""
 CHRONY_SERVICE=""
 
+# Optional internal time servers (installer option), for networks that
+# cannot reach the distribution's public NTP pool (finding 9). They are
+# added alongside the existing sources, inside a marked block that a
+# later install replaces; an install without the option leaves the block
+# as it is.
+TIME_SYNC_SERVERS="${INFRAGUARD_TIME_SERVERS:-}"
+TIME_SYNC_BLOCK_BEGIN="# BEGIN InfraGuard time servers"
+TIME_SYNC_BLOCK_END="# END InfraGuard time servers"
+
 log_time_sync() {
     local message="$1"
     printf '[TIME-SYNC] %s\n' "$message"
@@ -101,6 +110,72 @@ configure_chrony() {
     ensure_chrony_setting \
         '^[[:space:]]*makestep[[:space:]]+1([.]0)?[[:space:]]+3([[:space:]]|$)' \
         'makestep 1 3'
+
+    configure_time_servers || return 1
+}
+
+# Host names or IPv4/IPv6 addresses separated by single spaces. Each one
+# starts with a letter, digit or ":" so it cannot be read as an option.
+# read -a splits without glob expansion, so "*" is checked as written.
+valid_time_servers() {
+
+    local servers=()
+    local server
+    local LC_ALL=C
+
+    # Printable ASCII words and single spaces only: no tabs or newlines.
+    [[ "$1" =~ ^[!-~]+(\ [!-~]+)*$ ]] || return 1
+
+    read -r -a servers <<< "$1"
+
+    for server in "${servers[@]}"; do
+        [[ "$server" =~ ^[A-Za-z0-9:][A-Za-z0-9.:-]{0,252}$ ]] || return 1
+    done
+}
+
+
+# Write the InfraGuard block of server lines into the chrony config.
+configure_time_servers() {
+
+    local servers=()
+    local server
+    local staged
+
+    [[ -n "$TIME_SYNC_SERVERS" ]] || return 0
+
+    if ! valid_time_servers "$TIME_SYNC_SERVERS"; then
+        echo "ERROR: INFRAGUARD_TIME_SERVERS must be host names or IP addresses separated by single spaces." >&2
+        return 1
+    fi
+
+    read -r -a servers <<< "$TIME_SYNC_SERVERS"
+
+    staged="$(mktemp)" || return 1
+
+    # Everything except a previous InfraGuard block, then the new block.
+    if ! {
+        awk -v begin="$TIME_SYNC_BLOCK_BEGIN" -v end="$TIME_SYNC_BLOCK_END" '
+            $0 == begin { skip = 1; next }
+            $0 == end   { skip = 0; next }
+            !skip
+        ' "$CHRONY_CONFIG" &&
+        printf '%s\n' "$TIME_SYNC_BLOCK_BEGIN" &&
+        printf 'server %s iburst\n' "${servers[@]}" &&
+        printf '%s\n' "$TIME_SYNC_BLOCK_END"
+    } > "$staged"; then
+        rm -f -- "$staged"
+        return 1
+    fi
+
+    # Rewrite in place so the file keeps its owner, mode and SELinux label.
+    if ! cat "$staged" > "$CHRONY_CONFIG"; then
+        rm -f -- "$staged"
+        return 1
+    fi
+
+    rm -f -- "$staged"
+
+    log_time_sync "Time servers configured: ${servers[*]}"
 }
 
 activate_chrony() {
@@ -136,6 +211,7 @@ verify_time_sync() {
     fi
 
     log_time_sync "Chrony did not report synchronized system time."
+    log_time_sync "If public NTP is blocked, set INFRAGUARD_TIME_SERVERS to an internal time server."
 
     chronyc tracking >&2 || true
     chronyc sources -v >&2 || true

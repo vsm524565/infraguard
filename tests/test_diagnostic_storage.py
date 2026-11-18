@@ -197,6 +197,16 @@ class DiagnosticStorageTests(unittest.TestCase):
 
         self.assertEqual(len(self.history_lines(self.agent_a)), 1)
 
+    def test_clock_component_is_stored(self):
+        """Agent 0.3.8 sends a clock result; the Master must accept it."""
+        self.storage.store(
+            self.agent_a,
+            self.make_message(self.agent_a, component="clock", status="WARNING"),
+        )
+
+        path = self.agent_dir(self.agent_a) / "latest" / "clock.json"
+        self.assertEqual(json.loads(path.read_text())["result"]["status"], "WARNING")
+
     def test_invalid_component(self):
         """Reject unsupported diagnostic component names."""
         message = self.make_message(

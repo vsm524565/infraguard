@@ -7,3 +7,6 @@ Wants=network-online.target
 Type=oneshot
 ExecStart=/usr/local/lib/infraguard-time-sync/time_sync.sh runtime
 RemainAfterExit=yes
+# chronyc waitsync gives up after about 100 s; this is a hard upper
+# bound so a stuck chronyc cannot hold back the services ordered after it.
+TimeoutStartSec=150
