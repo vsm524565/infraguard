@@ -23,7 +23,7 @@ fail() {
     failed=$((failed + 1))
 }
 
-eval "$(sed -n '/^remove_config_version() {/,/^}/p; /^create_default_config() {/,/^}/p' \
+eval "$(sed -n '/^remove_config_version() {/,/^}/p; /^save_time_sync_mode() {/,/^}/p; /^create_default_config() {/,/^}/p' \
     "$ROOT/master-installer/install.sh")"
 
 log_info() { printf '%s\n' "$1" >> "$WORK/install.log"; }

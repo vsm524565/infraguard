@@ -79,8 +79,8 @@ REQUEST_SUMMARY_INTERVAL = 600
 
 ENROLLMENT_TOKEN_FILE = Path(MASTER_STATE_DIR) / "enrollment" / "token"
 REGISTRY_DIR = Path(MASTER_STATE_DIR) / "registry"
-# Shared with master/fleet_liveness.sh, which takes the same lock with
-# flock(1) before it reads and rewrites a registry record.
+# Shared with master/fleet_liveness.py, which takes the same lock
+# before it reads and rewrites a registry record.
 REGISTRY_LOCK_FILE = Path(MASTER_STATE_DIR) / "registry.lock"
 REGISTRY_LOCK_TIMEOUT = 10
 # Persistent storage for authenticated Agent diagnostics.
@@ -93,9 +93,9 @@ DIAGNOSTIC_STORAGE = DiagnosticStorage(
 
 TOKEN_LIFETIME = 600
 
-# Bound the Agent status event log; same rule as rotate_event_log() in
-# master/events.sh: at 1 MB the file becomes .1, older files move up,
-# and .5 is deleted (at most ~6 MB in total).
+# Bound the Agent status event log (also written by fleet_liveness.py
+# through append_event): at 1 MB the file becomes .1, older files move
+# up, and .5 is deleted (at most ~6 MB in total).
 EVENT_LOG_MAX_BYTES = 1048576
 EVENT_LOG_KEEP = 5
 
@@ -103,7 +103,7 @@ EVENT_LOG_KEEP = 5
 def rotate_event_log(log_file):
     """Rotate the event log once it reaches EVENT_LOG_MAX_BYTES.
 
-    Called with the registry lock held, so fleet_liveness.sh never
+    Called with the registry lock held, so fleet_liveness.py never
     appends while a file is being renamed.
     """
     try:

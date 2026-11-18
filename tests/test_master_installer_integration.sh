@@ -23,6 +23,8 @@ for function in \
     rollback_fresh_master_installation \
     restore_master_service_state \
     rollback_master_transaction \
+    remove_config_version \
+    save_time_sync_mode \
     create_default_config \
     enable_master_service \
     run_step \
