@@ -8,6 +8,9 @@ Layout per Agent, under <state_dir>/diagnostics/<agent_id>/:
     changes/YYYY-MM-DD.jsonl     results whose status differs from the
                                  previous one, kept for `change_days`
                                  (default 7)
+    sequence                     highest message sequence stored, for
+                                 Agents that number their diagnostics
+                                 (protocol 2, Agent 0.3.11 and later)
 
 Files are bucketed and expired by the Master's clock, not the Agent's
 timestamp, so a wrong Agent clock cannot keep data forever or have it
@@ -40,6 +43,10 @@ HISTORY_FILE_FORMAT = "%Y-%m-%dT%H"
 CHANGE_FILE_FORMAT = "%Y-%m-%d"
 
 
+class SequenceRejected(ValueError):
+    """The message sequence is not newer than one already stored."""
+
+
 class DiagnosticStorage:
     """Manage per-Agent diagnostic snapshots, history and state changes."""
 
@@ -50,8 +57,17 @@ class DiagnosticStorage:
         self.change_days = change_days
         self.clock = clock
 
-    def store(self, agent_id, message):
-        """Persist an authenticated diagnostic result for one Agent."""
+    def store(self, agent_id, message, sequence=None, delayed=False):
+        """Persist an authenticated diagnostic result for one Agent.
+
+        `sequence` is the message's signed sequence number (protocol 2),
+        or None for older Agents. A sequence that is not newer than the
+        last one stored is a replay and raises SequenceRejected, unless
+        it is a retry of a message already stored. `delayed` marks a
+        result the Agent kept while the Master was unreachable.
+
+        Returns "stored" or "duplicate".
+        """
         try:
             if str(uuid.UUID(agent_id)) != agent_id.lower():
                 raise ValueError("Invalid Agent ID.")
@@ -86,20 +102,42 @@ class DiagnosticStorage:
             "result": result,
         }
 
-        latest_path = latest_dir / f"{component}.json"
+        if delayed:
+            snapshot["delivery"] = "delayed"
+            snapshot["stored_at"] = self._iso(now)
 
+        latest_path = latest_dir / f"{component}.json"
+        sequence_path = agent_dir / "sequence"
+
+        # A retry (the reply to the first attempt was lost) is answered
+        # as a duplicate whatever its sequence.
         if self._handle_duplicate(history_dir, latest_path, snapshot, now):
-            return
+            return "duplicate"
+
+        if sequence is not None and sequence <= self._read_sequence(sequence_path):
+            raise SequenceRejected("Replayed or out-of-order diagnostic.")
 
         previous = self._read_latest(latest_path)
 
         # Persist history before updating the latest snapshot.
         self._append_history(history_dir, snapshot, now)
 
-        if previous is not None:
-            self._record_state_change(agent_dir, previous, snapshot, now)
+        # A late result older than the current snapshot (not expected:
+        # the Agent sends kept results before new ones) goes to history
+        # only. Its predecessor is unknown, so no change is recorded,
+        # and it must not hide the newer result.
+        if previous is None or not self._is_older(snapshot, previous):
+            if previous is not None:
+                self._record_state_change(agent_dir, previous, snapshot, now)
 
-        self._write_latest(latest_path, snapshot)
+            self._write_latest(latest_path, snapshot)
+
+        # Written last: if this fails, a retry still has a newer sequence
+        # and is caught above as a duplicate, so nothing is stored twice.
+        if sequence is not None:
+            self._write_sequence(sequence_path, sequence)
+
+        return "stored"
 
     # ------------------------------------------------------------------
     # Duplicates
@@ -223,12 +261,13 @@ class DiagnosticStorage:
             "previous_status": previous_status,
             "new_status": new_status,
             "timestamp": snapshot["result"].get("timestamp"),
-            "recorded_at": time.strftime(
-                "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)
-            ),
+            "recorded_at": self._iso(now),
             "message_id": snapshot["message_id"],
             "metrics": snapshot["result"].get("metrics", {}),
         }
+
+        if snapshot.get("delivery") == "delayed":
+            change["delivery"] = "delayed"
 
         self._append_line(path, change)
 
@@ -278,6 +317,55 @@ class DiagnosticStorage:
 
             if period_end <= cutoff:
                 path.unlink(missing_ok=True)
+
+    @staticmethod
+    def _iso(epoch):
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
+
+    @staticmethod
+    def _epoch(value):
+        try:
+            return calendar.timegm(time.strptime(value, "%Y-%m-%dT%H:%M:%SZ"))
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _is_older(cls, snapshot, previous):
+        """True if `snapshot` was produced before `previous` (Agent time)."""
+        new_time = cls._epoch(snapshot.get("received_at"))
+        old_time = cls._epoch(previous.get("received_at"))
+
+        return new_time is not None and old_time is not None and new_time < old_time
+
+    @staticmethod
+    def _read_sequence(path):
+        """Highest stored sequence, or 0 when none has been stored yet."""
+        try:
+            text = path.read_text(encoding="ascii").strip()
+        except FileNotFoundError:
+            return 0
+
+        # A damaged file is a Master fault, not a bad message: fail as a
+        # storage error (HTTP 500), so the Agent keeps the result.
+        if not text.isdigit():
+            raise OSError(f"Damaged sequence file: {path}")
+
+        return int(text)
+
+    @staticmethod
+    def _write_sequence(path, sequence):
+        """Atomically record the highest stored sequence."""
+        fd, temp_path = tempfile.mkstemp(prefix=".sequence-", dir=path.parent)
+
+        try:
+            with os.fdopen(fd, "w", encoding="ascii") as file:
+                file.write(f"{sequence}\n")
+
+            os.chmod(temp_path, 0o640)
+            os.replace(temp_path, path)
+        finally:
+            if os.path.exists(temp_path):
+                os.unlink(temp_path)
 
     @staticmethod
     def _read_latest(path):

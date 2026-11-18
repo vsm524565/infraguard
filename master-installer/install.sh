@@ -14,7 +14,7 @@ export INFRAGUARD_STATE_DIR
 
 source "$SCRIPT_DIR/time_sync.sh"
 
-MASTER_VERSION="${MASTER_VERSION:-0.3.9}"
+MASTER_VERSION="${MASTER_VERSION:-0.3.10}"
 
 MASTER_USER="infraguard-master"
 MASTER_GROUP="infraguard-master"

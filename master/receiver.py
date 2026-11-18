@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from diagnostic_storage import DiagnosticStorage
+from diagnostic_storage import DiagnosticStorage, SequenceRejected
 from pathlib import Path
 import json
 import os
@@ -158,6 +158,16 @@ def registry_lock():
         os.close(fd)
 MAX_CLOCK_SKEW = 300
 
+# Protocol 2 adds a signed, per-Agent increasing `sequence` to diagnostic
+# results (Agent 0.3.11 and later). The sequence, not the message age,
+# is then the replay protection, so a result the Agent kept while the
+# Master was unreachable can be accepted up to MAX_DELAYED_AGE late.
+# Heartbeats stay on protocol 1: a late heartbeat says nothing about
+# whether the Agent is alive now.
+SEQUENCED_PROTOCOL_VERSION = "2"
+MAX_DELAYED_AGE = 86400
+MAX_SEQUENCE = 2**63 - 1
+
 # Largest request body accepted. A diagnostic message is a few KB; the
 # limit stops one request from making the Master allocate whatever
 # Content-Length claims.
@@ -188,20 +198,33 @@ def parse_message_timestamp(value):
         return None
 
 
-def message_time_is_current(value):
-    """Reject messages older or newer than MAX_CLOCK_SKEW seconds.
+def message_age(value):
+    """Seconds since a message timestamp (negative if in the future), or None.
 
-    This bounds replay: a captured message stops being accepted after
-    five minutes. Inside that window, duplicates are caught by message
-    ID (diagnostics) or by requiring each heartbeat to be newer than the
-    last one accepted (heartbeats).
+    The age bounds replay for protocol 1: a captured message stops being
+    accepted after MAX_CLOCK_SKEW seconds. Inside that window, duplicates
+    are caught by message ID (diagnostics) or by requiring each heartbeat
+    to be newer than the last one accepted (heartbeats).
     """
     message_time = parse_message_timestamp(value)
 
     if message_time is None:
-        return False
+        return None
 
-    return abs(time.time() - message_time) <= MAX_CLOCK_SKEW
+    return time.time() - message_time
+
+
+def parse_sequence(value):
+    """Sequence as an int, or None unless a decimal string 1..2^63-1."""
+    if not isinstance(value, str) or not value.isascii() or not value.isdigit():
+        return None
+
+    if len(value) > 19 or value.startswith("0"):
+        return None
+
+    sequence = int(value)
+
+    return sequence if sequence <= MAX_SEQUENCE else None
 
 
 def read_enrollment_state():
@@ -419,6 +442,13 @@ def verify_message_signature(message):
             f"{json.dumps(str(result['metrics'][name]), ensure_ascii=True)}"
             for name in sorted(result["metrics"])
         )
+        # Protocol 2 signs the sequence too, so it cannot be changed or
+        # removed in transit.
+        sequence_fields = (
+            [str(message.get("sequence"))]
+            if message.get("protocol_version") == SEQUENCED_PROTOCOL_VERSION
+            else []
+        )
         canonical_message = "|".join(
             [
                 str(message.get("protocol_version")),
@@ -426,6 +456,7 @@ def verify_message_signature(message):
                 str(message.get("message_id")),
                 str(message.get("agent_id")),
                 str(message.get("timestamp")),
+                *sequence_fields,
                 str(result["component"]),
                 str(result["timestamp"]),
                 str(result["status"]),
@@ -492,7 +523,7 @@ def verify_message_signature(message):
 
 
 
-def handle_diagnostic_result(message):
+def handle_diagnostic_result(message, sequence=None, delayed=False):
     """Validate and persist an authenticated Agent diagnostic result."""
     payload = message.get("payload")
 
@@ -521,7 +552,11 @@ def handle_diagnostic_result(message):
         DIAGNOSTIC_STORAGE.store(
             agent_id=message["agent_id"],
             message=message,
+            sequence=sequence,
+            delayed=delayed,
         )
+    except SequenceRejected as error:
+        return False, 409, str(error)
     except ValueError as error:
         return False, 400, str(error)
     except (OSError, KeyError, TypeError, json.JSONDecodeError):
@@ -909,12 +944,29 @@ class InfraGuardHandler(BaseHTTPRequestHandler):
             )
             return
 
-        if message["protocol_version"] != "1":
+        sequenced = (
+            message["protocol_version"] == SEQUENCED_PROTOCOL_VERSION
+            and message["message_type"] == "diagnostic_result"
+        )
+
+        if message["protocol_version"] != "1" and not sequenced:
             self.send_json(
                 400,
                 {
                     "status": "rejected",
                     "reason": "Unsupported protocol version.",
+                },
+            )
+            return
+
+        sequence = parse_sequence(message.get("sequence")) if sequenced else None
+
+        if sequenced and sequence is None:
+            self.send_json(
+                400,
+                {
+                    "status": "rejected",
+                    "reason": "Missing or invalid message sequence.",
                 },
             )
             return
@@ -932,19 +984,28 @@ class InfraGuardHandler(BaseHTTPRequestHandler):
             return
 
         # Checked after the signature, so the timestamp is the Agent's
-        # own signed value, not something added in transit.
-        if not message_time_is_current(message["timestamp"]):
+        # own signed value, not something added in transit. A sequenced
+        # diagnostic may be up to MAX_DELAYED_AGE old (kept by the Agent
+        # while the Master was unreachable); never more than
+        # MAX_CLOCK_SKEW in the future.
+        age = message_age(message["timestamp"])
+        max_age = MAX_DELAYED_AGE if sequenced else MAX_CLOCK_SKEW
+
+        if age is None or not -MAX_CLOCK_SKEW <= age <= max_age:
             self.send_json(
                 400,
                 {
                     "status": "rejected",
                     "reason": (
-                        "Message timestamp missing, malformed or more than "
-                        f"{MAX_CLOCK_SKEW} seconds from the Master clock."
+                        "Message timestamp missing, malformed or outside "
+                        "the accepted window of the Master clock "
+                        f"({MAX_CLOCK_SKEW} s ahead, {max_age} s behind)."
                     ),
                 },
             )
             return
+
+        delayed = age > MAX_CLOCK_SKEW
 
         message_type = message["message_type"]
 
@@ -963,13 +1024,17 @@ class InfraGuardHandler(BaseHTTPRequestHandler):
 
 
         elif message_type == "diagnostic_result":
-            accepted, status_code, reason = handle_diagnostic_result(message)
+            accepted, status_code, reason = handle_diagnostic_result(
+                message,
+                sequence=sequence,
+                delayed=delayed,
+            )
 
             if not accepted:
                 self.send_json(
                     status_code,
                     {
-                        "status": "rejected" if status_code == 400 else "error",
+                        "status": "rejected" if status_code in (400, 409) else "error",
                         "reason": reason,
                     },
                 )

@@ -158,7 +158,7 @@ Resolved in Master 0.3.9 (November 18, 2026):
 - [x] Master time-sync opt-out: `INFRAGUARD_TIME_SYNC=existing` for the Master installer, saved as `TIME_SYNC_MODE` in `master.conf`; the default chrony mode now says it replaces systemd-timesyncd.
 
 Open findings from this validation (full list in the lab test sheet):
-- Results sent while the Master is down are lost (finding 10); to be decided together with alerting.
+- Results sent while the Master is down are lost (finding 10). Decided November 18, 2026: keep results that change a component's status and send them after recovery, protected by a signed sequence number; heartbeats are not resent. Design: `docs/architecture/delayed-results.md`. Master side done in Master 0.3.10 (protocol 2 diagnostics with a sequence accepted up to 24 h late and stored as delayed; protocol 1 unchanged; verified on .105 with the current Agents). Next: Agent 0.3.11.
 
 ## Completed Milestones
 
