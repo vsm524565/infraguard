@@ -14,7 +14,7 @@ export INFRAGUARD_STATE_DIR
 
 source "$SCRIPT_DIR/time_sync.sh"
 
-MASTER_VERSION="${MASTER_VERSION:-0.3.7}"
+MASTER_VERSION="${MASTER_VERSION:-0.3.8}"
 
 MASTER_USER="infraguard-master"
 MASTER_GROUP="infraguard-master"
@@ -1141,6 +1141,38 @@ install_package() {
 }
 
 
+# Earlier installers wrote MASTER_VERSION into master.conf once and never
+# updated it, so after upgrades it still said 0.3.0 (finding 21). Nothing
+# reads it, and systemd hands the whole file to the services as
+# environment, so a stale value only misleads. The installed VERSION file
+# is the one record of the version. The line is removed in place (owner,
+# mode and SELinux label kept). A rollback does not put it back; no
+# Master version reads it.
+remove_config_version() {
+    local config_file="$1"
+    local staged
+    local rc
+
+    grep -q '^MASTER_VERSION=' "$config_file" || return 0
+
+    staged="$(mktemp)" || return 1
+
+    # grep -v exits 1 when no line is left, which is still a valid result.
+    grep -v '^MASTER_VERSION=' "$config_file" > "$staged"
+    rc=$?
+
+    if (( rc > 1 )) || ! cat "$staged" > "$config_file"; then
+        rm -f -- "$staged"
+        log_error "Failed to update Master configuration."
+        return 1
+    fi
+
+    rm -f -- "$staged"
+
+    log_info "Removed unused MASTER_VERSION from master.conf (version is in $MASTER_INSTALL_DIR/VERSION)."
+}
+
+
 create_default_config() {
     # Preserve an existing regular configuration file.
 
@@ -1153,6 +1185,7 @@ create_default_config() {
 
     if [[ -f "$config_file" ]]; then
         log_info "Master configuration already exists."
+        remove_config_version "$config_file" || return 1
         return 0
     fi
 
@@ -1163,7 +1196,6 @@ create_default_config() {
 
     # Create the default configuration on fresh installations.
     if ! cat > "$config_file" <<EOF
-MASTER_VERSION=$MASTER_VERSION
 MASTER_BIND_ADDRESS=0.0.0.0
 MASTER_PORT=8080
 MASTER_STATE_DIR=$MASTER_STATE_DIR
