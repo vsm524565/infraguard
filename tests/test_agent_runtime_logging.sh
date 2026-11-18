@@ -53,7 +53,11 @@ load_functions agent/runtime.sh \
     report_diagnostic_delivery \
     handle_shutdown \
     wait_for_next_cycle \
+    advance_schedule \
     run_runtime
+
+# A simulated monotonic clock: only a stubbed wait moves it forward.
+monotonic_seconds() { MONOTONIC_NOW="$FAKE_NOW"; }
 
 reset_state() {
     RUNNING=true
@@ -64,8 +68,9 @@ reset_state() {
     DELIVERY_FAILED_COUNT=0
     DELIVERY_LAST_REMINDER=0
     DELIVERY_REMINDER_INTERVAL=600
-    AGENT_RUNTIME_INTERVAL=0
-    AGENT_DIAGNOSTIC_INTERVAL=0
+    AGENT_RUNTIME_INTERVAL=1
+    AGENT_DIAGNOSTIC_INTERVAL=1
+    FAKE_NOW=1000
     TRANSPORT_LAST_ERROR=""
 }
 
@@ -198,6 +203,7 @@ run_scheduled_diagnostics() {
 
 cycles=0
 wait_for_next_cycle() {
+    FAKE_NOW=$((FAKE_NOW + $1))
     cycles=$((cycles + 1))
     (( cycles < 3 )) || RUNNING=false
 }

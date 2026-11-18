@@ -159,6 +159,15 @@ initialize_runtime() {
 
     initialize_agent_identity
 
+    # A hand-edited value such as "60s" would otherwise stop the Agent
+    # with an arithmetic error on its first cycle.
+    if ! [[ "$AGENT_RUNTIME_INTERVAL" =~ ^[1-9][0-9]*$ &&
+            "$AGENT_DIAGNOSTIC_INTERVAL" =~ ^[1-9][0-9]*$ ]]; then
+        log_runtime "ERROR" \
+            "RUNTIME_INTERVAL and DIAGNOSTIC_INTERVAL must be whole seconds of at least 1 (got '$AGENT_RUNTIME_INTERVAL' and '$AGENT_DIAGNOSTIC_INTERVAL')."
+        return 1
+    fi
+
     if [[ -z "$INFRAGUARD_MASTER_ENDPOINT" ]]; then
         log_runtime "ERROR" "Master endpoint is not configured."
         return 1
@@ -209,37 +218,93 @@ report_diagnostic_delivery() {
 }
 
 
+# Seconds since boot, from the kernel's monotonic clock. Unlike the wall
+# clock it never jumps: the Agent can start before time sync (finding 9),
+# and a later chrony step must not shift or burst the schedule. Read
+# with a builtin, so it starts no process.
+AGENT_UPTIME_FILE="${INFRAGUARD_PROC_UPTIME:-/proc/uptime}"
+
+monotonic_seconds() {
+    local uptime _
+
+    read -r uptime _ < "$AGENT_UPTIME_FILE" || return 1
+    MONOTONIC_NOW="${uptime%%.*}"
+}
+
+
+# Move a task's due time on by whole intervals until it is in the future.
+# Cycles are anchored to the schedule, not to when the work finished, so
+# the time a cycle takes no longer adds up (finding 13: 63 s instead of
+# 60 s). Slots that passed while work ran long are skipped, not run back
+# to back; SCHEDULE_SKIPPED says how many.
+#   $1 due time   $2 interval   $3 now
+advance_schedule() {
+    local due="$1"
+    local interval="$2"
+    local now="$3"
+
+    SCHEDULE_SKIPPED=0
+    SCHEDULE_NEXT=$(( due + interval ))
+
+    if (( interval <= 0 )); then
+        SCHEDULE_NEXT="$now"
+    elif (( SCHEDULE_NEXT <= now )); then
+        SCHEDULE_SKIPPED=$(( (now - SCHEDULE_NEXT) / interval + 1 ))
+        SCHEDULE_NEXT=$(( SCHEDULE_NEXT + SCHEDULE_SKIPPED * interval ))
+    fi
+}
+
+
 # Maintain monitoring schedules despite failed communication attempts.
+# Heartbeats and diagnostics each have their own due time on the
+# monotonic clock; between them the Agent sleeps until the earlier one.
 run_runtime() {
 
-    local last_diagnostic=0
-    local current_time
+    local next_heartbeat
+    local next_diagnostic
+    local wait_seconds
     local rc
+
+    monotonic_seconds || return 1
+    next_heartbeat="$MONOTONIC_NOW"
+    next_diagnostic="$MONOTONIC_NOW"
 
     while [[ "$RUNNING" == "true" ]]; do
 
-        if run_heartbeat; then
-            record_delivery_success
-            log_runtime "DEBUG" "Heartbeat delivered."
-        else
-            rc=$?
+        monotonic_seconds || return 1
 
-            if [[ "$RUNNING" != "true" ]]; then
-                # A stop signal also kills the child that was running
-                # (curl, a collector). That is a normal stop, not a fault.
-                break
-            elif (( rc == 75 )); then
-                record_delivery_failure 1 "heartbeat: ${TRANSPORT_LAST_ERROR:-unknown error}"
+        if (( MONOTONIC_NOW >= next_heartbeat )); then
+
+            if run_heartbeat; then
+                record_delivery_success
+                log_runtime "DEBUG" "Heartbeat delivered."
             else
-                log_runtime "ERROR" \
-                    "Heartbeat processing failed (exit=$rc)."
-                return "$rc"
+                rc=$?
+
+                if [[ "$RUNNING" != "true" ]]; then
+                    # A stop signal also kills the child that was running
+                    # (curl, a collector). That is a normal stop, not a fault.
+                    break
+                elif (( rc == 75 )); then
+                    record_delivery_failure 1 "heartbeat: ${TRANSPORT_LAST_ERROR:-unknown error}"
+                else
+                    log_runtime "ERROR" \
+                        "Heartbeat processing failed (exit=$rc)."
+                    return "$rc"
+                fi
+            fi
+
+            monotonic_seconds || return 1
+            advance_schedule "$next_heartbeat" "$AGENT_RUNTIME_INTERVAL" "$MONOTONIC_NOW"
+            next_heartbeat="$SCHEDULE_NEXT"
+
+            if (( SCHEDULE_SKIPPED > 0 )); then
+                log_runtime "WARN" \
+                    "Heartbeat running late; skipped $SCHEDULE_SKIPPED scheduled run(s) (interval ${AGENT_RUNTIME_INTERVAL}s)."
             fi
         fi
 
-        current_time="$(date +%s)"
-
-        if (( current_time - last_diagnostic >= AGENT_DIAGNOSTIC_INTERVAL )); then
+        if (( MONOTONIC_NOW >= next_diagnostic )); then
 
             if run_scheduled_diagnostics; then
                 record_delivery_success
@@ -259,15 +324,31 @@ run_runtime() {
                 fi
             fi
 
-            # Record the attempt time to preserve bounded scheduling.
-            last_diagnostic="$current_time"
+            monotonic_seconds || return 1
+            advance_schedule "$next_diagnostic" "$AGENT_DIAGNOSTIC_INTERVAL" "$MONOTONIC_NOW"
+            next_diagnostic="$SCHEDULE_NEXT"
+
+            if (( SCHEDULE_SKIPPED > 0 )); then
+                log_runtime "WARN" \
+                    "Diagnostics running late; skipped $SCHEDULE_SKIPPED scheduled cycle(s) (interval ${AGENT_DIAGNOSTIC_INTERVAL}s)."
+            fi
         fi
 
         if [[ "$RUNNING" != "true" ]]; then
             break
         fi
 
-        wait_for_next_cycle "$AGENT_RUNTIME_INTERVAL"
+        # Sleep until whichever task is due first.
+        if (( next_heartbeat < next_diagnostic )); then
+            wait_seconds=$(( next_heartbeat - MONOTONIC_NOW ))
+        else
+            wait_seconds=$(( next_diagnostic - MONOTONIC_NOW ))
+        fi
+
+        # Already due (the other task ran long): no sleep, go round again.
+        if (( wait_seconds > 0 )); then
+            wait_for_next_cycle "$wait_seconds"
+        fi
 
     done
 }
