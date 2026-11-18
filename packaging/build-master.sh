@@ -18,6 +18,13 @@ OUTPUT_FILE="$PROJECT_ROOT/packaging/$PACKAGE_NAME"
 DIST_DIR="$PROJECT_ROOT/packaging/dist-master"
 MANIFEST_FILE="$PROJECT_ROOT/packaging/manifests/master.files"
 
+SOURCE_DATE_EPOCH="${SOURCE_DATE_EPOCH:-1767225600}"
+
+if ! [[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]]; then
+    echo "ERROR: SOURCE_DATE_EPOCH must be a Unix time in seconds." >&2
+    exit 1
+fi
+
 rm -rf "$BUILD_DIR"
 mkdir -p "$PACKAGE_ROOT" "$DIST_DIR"
 
@@ -62,10 +69,24 @@ find "$PACKAGE_ROOT" -type f -name '*.py' -exec chmod 755 {} +
 
 rm -f "$OUTPUT_FILE"
 
+# Reproducible archive (finding 15): the same sources always give the
+# same bytes, so the published SHA-256 stays valid for that version.
+# Everything that used to vary between builds is fixed: file times
+# (SOURCE_DATE_EPOCH, default 2026-01-01T00:00:00Z), owner and group
+# (root), file order (sorted by name), and the gzip header (no name or
+# time stamp). Modes are already set explicitly above.
 tar \
-    -czf "$OUTPUT_FILE" \
+    --create \
+    --file - \
+    --format=gnu \
+    --sort=name \
+    --mtime="@$SOURCE_DATE_EPOCH" \
+    --owner=0 \
+    --group=0 \
+    --numeric-owner \
     -C "$BUILD_DIR" \
-    "infraguard-master-${MASTER_VERSION}"
+    "infraguard-master-${MASTER_VERSION}" |
+    gzip -n > "$OUTPUT_FILE"
 
 if ! tar -tzf "$OUTPUT_FILE" >/dev/null 2>&1; then
     echo "ERROR: Master package validation failed." >&2
@@ -99,6 +120,19 @@ while IFS= read -r manifest_line; do
 
 done < "$MANIFEST_FILE"
 
+# A published version is immutable: its checksum may already be in use.
+# Rebuilding it from the same sources gives the same bytes; different
+# bytes mean the sources changed, so the version must be bumped.
+# ALLOW_REPUBLISH=1 overrides this while a version is still unreleased.
+if [[ -f "$DIST_DIR/$PACKAGE_NAME" ]] &&
+   ! cmp -s "$OUTPUT_FILE" "$DIST_DIR/$PACKAGE_NAME" &&
+   [[ "${ALLOW_REPUBLISH:-0}" != "1" ]]; then
+    echo "ERROR: $PACKAGE_NAME is already published with different contents." >&2
+    echo "Bump MASTER_VERSION, or set ALLOW_REPUBLISH=1 if this version was never released." >&2
+    rm -rf "$BUILD_DIR"
+    exit 1
+fi
+
 cp "$OUTPUT_FILE" "$DIST_DIR/$PACKAGE_NAME"
 
 cp "$PROJECT_ROOT/packaging/install-master.sh" \
@@ -116,8 +150,8 @@ echo "Master package published:"
 echo "$DIST_DIR/$PACKAGE_NAME"
 
 # Print the checksum operators must pass as MASTER_PACKAGE_SHA256.
-# Builds are not byte-for-byte reproducible, so take it from this
-# build, not from an earlier one.
+# Builds are reproducible, so this matches every build of this version
+# from the same sources.
 echo
 echo "Master package SHA-256:"
 sha256sum "$DIST_DIR/$PACKAGE_NAME" | awk '{print $1}'

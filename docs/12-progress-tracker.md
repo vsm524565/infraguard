@@ -141,6 +141,9 @@ Resolved in Master 0.3.6 (November 17, 2026):
 Resolved in Agent 0.3.8 / Master 0.3.7 (November 18, 2026):
 - [x] Agent and Master start without a reachable time server (finding 9): time sync is `Wants=` instead of `Requires=` (still ordered first, bounded to 150 s); the Agent logs one warning instead of exiting. New `clock` diagnostic: synchronised state, offset and time source; WARNING when not synchronised, CRITICAL at 60 s offset. `INFRAGUARD_TIME_SERVERS` adds internal time servers to chrony. Verified on Debian .20 with NTP blocked.
 
+Resolved in the build scripts (November 18, 2026):
+- [x] Reproducible packages (finding 15): fixed file times (`SOURCE_DATE_EPOCH`, default 2026-01-01), root owner, sorted entries, gzip without a time stamp, so a rebuild gives the same SHA-256. A published version is never overwritten with different bytes (`ALLOW_REPUBLISH=1` only for unreleased versions). First applies to the next release.
+
 Open findings from this validation (full list in the lab test sheet):
 - `master.conf` keeps `MASTER_VERSION` from the first install (still 0.3.0 after the upgrade); nothing reads it.
 - `fleet_liveness.sh` starts 2–3 Python processes per Agent per run; needs a single pass before large fleets.
