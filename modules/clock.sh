@@ -19,6 +19,15 @@
 # Offset (whole seconds, either direction) that is reported CRITICAL.
 CLOCK_OFFSET_CRITICAL="${CLOCK_OFFSET_CRITICAL:-60}"
 
+# TIME_SYNC_MODE comes from agent.conf (finding 5). With "existing" the
+# host may run systemd-timesyncd or ntpd instead of chrony, so when
+# chrony does not answer, the state comes from timedatectl: synchronised
+# only if a time service is active (NTP=yes) and the kernel reports a
+# synchronised clock. That source has no offset or server name. In the
+# default chrony mode there is no such fallback: after chrony stops, the
+# kernel keeps saying "synchronised" for hours, which would hide it.
+CLOCK_TIME_SYNC_MODE="${TIME_SYNC_MODE:-chrony}"
+
 
 # Set CLOCK_SYNCHRONIZED (yes, no or unknown), CLOCK_OFFSET and
 # CLOCK_SOURCE from chrony. Never fails: an unreadable state is
@@ -32,7 +41,12 @@ read_clock_state() {
     CLOCK_OFFSET=""
     CLOCK_SOURCE=""
 
-    tracking="$(chronyc -c tracking 2>/dev/null)" || return 0
+    if ! tracking="$(chronyc -c tracking 2>/dev/null)"; then
+        if [[ "$CLOCK_TIME_SYNC_MODE" == "existing" ]]; then
+            read_timedatectl_state
+        fi
+        return 0
+    fi
 
     IFS=',' read -r -a fields <<< "$tracking"
 
@@ -54,6 +68,21 @@ read_clock_state() {
     # A host name or address; anything else is not reported.
     if [[ "${fields[1]}" =~ ^[A-Za-z0-9.:-]{1,253}$ ]]; then
         CLOCK_SOURCE="${fields[1]}"
+    fi
+}
+
+
+# Set CLOCK_SYNCHRONIZED from timedatectl (any time service).
+read_timedatectl_state() {
+
+    local state
+
+    state="$(timedatectl show -p NTP -p NTPSynchronized 2>/dev/null)" || return 0
+
+    if [[ "$state" == *"NTP=yes"* && "$state" == *"NTPSynchronized=yes"* ]]; then
+        CLOCK_SYNCHRONIZED="yes"
+    elif [[ "$state" == *"NTPSynchronized="* ]]; then
+        CLOCK_SYNCHRONIZED="no"
     fi
 }
 

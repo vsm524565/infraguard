@@ -103,10 +103,29 @@ curl -fsSL   http://<package-server>:8000/install-agent.sh   -o install-agent.sh
 
 chmod +x install-agent.sh
 
-sudo AGENT_PACKAGE_URL="http://<package-server>:8000"   ./install-agent.sh
+sudo AGENT_PACKAGE_URL="http://<package-server>:8000" \
+     AGENT_PACKAGE_SHA256="<sha256 printed by build-agent.sh>" \
+     ./install-agent.sh
 ```
 
-The bootstrap retrieves the versioned Agent package and invokes the packaged installer.
+The bootstrap verifies the package checksum, then invokes the packaged installer. Builds are reproducible, so the checksum of a version never changes.
+
+### Agent installer options
+
+Pass these as environment variables on the same `sudo` line. Options marked *saved* are written to `/etc/infraguard/agent.conf` and kept by later upgrades that do not set them again.
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `AGENT_PACKAGE_URL` | (required) | Where the package is served. |
+| `AGENT_PACKAGE_SHA256` | (required) | Expected package checksum; a mismatch stops the install. |
+| `INFRAGUARD_MASTER_ENDPOINT` | (required on first install) | Master address, e.g. `http://192.168.56.105:8080`. *Saved.* |
+| `INFRAGUARD_RUNTIME_INTERVAL` | 60 | Heartbeat interval in seconds. *Saved.* |
+| `INFRAGUARD_DIAGNOSTIC_INTERVAL` | 300 | Diagnostic interval in seconds. *Saved.* |
+| `INFRAGUARD_SERVICES` | `sshd\|ssh cron\|crond chronyd\|chrony` | Monitored services; `\|` separates names of the same service on different distributions. *Saved.* |
+| `INFRAGUARD_TIME_SYNC` | `chrony` | `chrony`: install and configure chrony. On Debian/Ubuntu this **removes systemd-timesyncd**, since the two cannot run together. `existing`: change nothing; the clock must already be synchronised by the host's own time service, or the install stops. *Saved.* |
+| `INFRAGUARD_TIME_SERVERS` | (none) | Internal time servers added to chrony, e.g. `"ntp1.corp 10.0.0.5"`, for networks without public NTP. Chrony mode only. |
+
+With `INFRAGUARD_TIME_SYNC=existing`, the clock diagnostic reads chrony if it is running, otherwise `timedatectl` (synchronised or not, without offset or server). Switching an existing Agent to `existing` removes InfraGuard's time-sync unit but leaves installed packages such as chrony in place.
 
 ## Master Deployment
 

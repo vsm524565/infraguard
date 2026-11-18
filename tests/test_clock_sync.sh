@@ -134,7 +134,7 @@ report_clock_at_start > "$WORK/start-synced.log"
 synced_rc=$?
 
 if (( unsynced_rc == 0 && synced_rc == 0 )) &&
-   grep -q '\[WARN\] System clock is not synchronised (chrony: no); starting anyway' "$WORK/start-unsynced.log" &&
+   grep -q '\[WARN\] System clock is not synchronised (state: no); starting anyway' "$WORK/start-unsynced.log" &&
    [[ ! -s "$WORK/start-synced.log" ]]; then
     pass "Agent start-up warns once and continues when the clock is not synchronised"
 else

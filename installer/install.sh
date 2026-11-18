@@ -10,7 +10,7 @@ set -o pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/time_sync.sh"
 
-AGENT_VERSION="${AGENT_VERSION:-0.3.9}"
+AGENT_VERSION="${AGENT_VERSION:-0.3.10}"
 
 AGENT_USER="infraguard"
 AGENT_GROUP="infraguard"
@@ -26,6 +26,11 @@ RUNTIME_INTERVAL="${INFRAGUARD_RUNTIME_INTERVAL:-${RUNTIME_INTERVAL:-}}"
 DIAGNOSTIC_INTERVAL="${INFRAGUARD_DIAGNOSTIC_INTERVAL:-${DIAGNOSTIC_INTERVAL:-}}"
 # Optional per-server service list, e.g. "sshd|ssh cron|crond nginx".
 AGENT_SERVICES="${INFRAGUARD_SERVICES:-}"
+# How the host keeps time (finding 5): "chrony" (default) installs and
+# configures chrony, which replaces systemd-timesyncd on Debian/Ubuntu;
+# "existing" keeps the host's own time service untouched. Saved in
+# agent.conf as TIME_SYNC_MODE so an upgrade keeps the same choice.
+AGENT_TIME_SYNC_MODE="${INFRAGUARD_TIME_SYNC:-}"
 
 INSTALL_LOG="$AGENT_LOG_DIR/install.log"
 
@@ -47,6 +52,8 @@ AGENT_SERVICE_SETTLE_SECONDS="${INFRAGUARD_SERVICE_SETTLE_SECONDS:-15}"
 # See apply_selinux_labels() for why it must be bin_t.
 AGENT_SELINUX_ENTRYPOINT_PATTERN='/usr/local/lib/infraguard-agent/agent/runtime\.sh'
 TIME_SYNC_INSTALL_DIR="/usr/local/lib/infraguard-time-sync"
+TIME_SYNC_SCRIPT_FILE="$TIME_SYNC_INSTALL_DIR/time_sync.sh"
+TIME_SYNC_UNIT_FILE="/etc/systemd/system/infraguard-time-sync.service"
 
 TEMP_DIR=""
 STAGING_DIR=""
@@ -469,8 +476,113 @@ begin_agent_transaction() {
 
     log_info "Agent installation transaction prepared."
 }
+# Decide the time-sync mode: the installer option, else the mode saved
+# in agent.conf by an earlier install, else chrony.
+resolve_time_sync_mode() {
+    local saved=""
+    local config_file="$AGENT_CONFIG_DIR/agent.conf"
+
+    if [[ -z "$AGENT_TIME_SYNC_MODE" && -f "$config_file" && ! -L "$config_file" ]]; then
+        saved="$(grep -m1 '^TIME_SYNC_MODE=' "$config_file" 2>/dev/null)" || true
+        saved="${saved#TIME_SYNC_MODE=}"
+        AGENT_TIME_SYNC_MODE="$saved"
+    fi
+
+    AGENT_TIME_SYNC_MODE="${AGENT_TIME_SYNC_MODE:-chrony}"
+
+    case "$AGENT_TIME_SYNC_MODE" in
+        chrony|existing)
+            ;;
+        *)
+            log_error "INFRAGUARD_TIME_SYNC must be chrony or existing (got '$AGENT_TIME_SYNC_MODE')."
+            return 1
+            ;;
+    esac
+}
+
+
+# INFRAGUARD_TIME_SYNC=existing: change nothing, but the clock must
+# already be synchronised; the Master rejects messages from a clock more
+# than 5 minutes off, so installing on an unsynchronised host would only
+# fail later and more quietly.
+verify_existing_time_sync() {
+    local state
+    local ntp_active
+    local synchronized
+    local service=""
+    local candidate
+
+    state="$(timedatectl show -p NTP -p NTPSynchronized 2>/dev/null)" || true
+    ntp_active="$(sed -n 's/^NTP=//p' <<< "$state")"
+    synchronized="$(sed -n 's/^NTPSynchronized=//p' <<< "$state")"
+
+    for candidate in chronyd chrony systemd-timesyncd ntpd ntpsec ntp; do
+        if systemctl is-active --quiet "$candidate" 2>/dev/null; then
+            service="$candidate"
+            break
+        fi
+    done
+
+    if [[ "$synchronized" != "yes" ]]; then
+        log_error "INFRAGUARD_TIME_SYNC=existing, but the system clock is not synchronised (NTPSynchronized=${synchronized:-unknown}, time service: ${service:-none found}). Fix the existing time service, or install without this option to let InfraGuard set up chrony."
+        return 1
+    fi
+
+    log_info "Keeping the existing time service (${service:-unknown}, NTP=${ntp_active:-unknown}); the clock is synchronised. Nothing was installed or changed."
+}
+
+
+# The "Bootstrapping host time synchronization" step, for either mode.
+bootstrap_time_sync() {
+    resolve_time_sync_mode || return 1
+
+    if [[ "$AGENT_TIME_SYNC_MODE" == "existing" ]]; then
+        verify_existing_time_sync
+        return $?
+    fi
+
+    log_info "Time sync: installing and configuring chrony. On Debian/Ubuntu this replaces systemd-timesyncd (they cannot run together). To keep the existing time service, install with INFRAGUARD_TIME_SYNC=existing."
+    initialize_time_sync
+}
+
+
+# INFRAGUARD_TIME_SYNC=existing: remove InfraGuard's own time-sync unit
+# and script if an earlier chrony-mode install left them, so nothing of
+# InfraGuard's steps the clock any more. Both are recovery files, so a
+# failed install restores them. chrony itself is not uninstalled.
+remove_time_sync_runtime() {
+    local file
+    local removed=false
+
+    for file in "$TIME_SYNC_UNIT_FILE" "$TIME_SYNC_SCRIPT_FILE"; do
+        if [[ -L "$file" ]]; then
+            log_error "Unexpected symlink: $file"
+            return 1
+        fi
+
+        if [[ -f "$file" ]]; then
+            rm -f -- "$file" || return 1
+            removed=true
+        fi
+    done
+
+    if [[ "$removed" == "true" ]]; then
+        rmdir -- "$TIME_SYNC_INSTALL_DIR" 2>/dev/null || true
+        systemctl daemon-reload || return 1
+        log_info "Removed InfraGuard's time-sync unit (time sync mode: existing). Installed packages such as chrony were left in place."
+    else
+        log_info "Time sync mode: existing; no InfraGuard time-sync unit installed."
+    fi
+}
+
+
 # Install the Agent's runtime time synchronization components.
 install_time_sync_runtime() {
+    if [[ "$AGENT_TIME_SYNC_MODE" == "existing" ]]; then
+        remove_time_sync_runtime
+        return $?
+    fi
+
     local runtime_source="$AGENT_INSTALL_DIR/infraguard-time-sync/time_sync.sh"
     local runtime_target_dir="/usr/local/lib/infraguard-time-sync"
     local runtime_target="$runtime_target_dir/time_sync.sh"
@@ -1332,6 +1444,12 @@ configure_runtime() {
         printf 'SERVICES="%s"\n' "$AGENT_SERVICES" >> "$config_file" || return 1
     fi
 
+    # Saved so later upgrades keep the same time-sync mode.
+    if [[ -n "${AGENT_TIME_SYNC_MODE:-}" ]]; then
+        sed -i '/^TIME_SYNC_MODE=/d' "$config_file" || return 1
+        printf 'TIME_SYNC_MODE=%s\n' "$AGENT_TIME_SYNC_MODE" >> "$config_file" || return 1
+    fi
+
     chown -- "$AGENT_USER:$AGENT_GROUP" "$config_file" || return 1
     chmod 600 -- "$config_file" || return 1
 
@@ -1619,7 +1737,7 @@ main() {
 
     run_step \
         "Bootstrapping host time synchronization" \
-        initialize_time_sync || return $?
+        bootstrap_time_sync || return $?
 
     run_step "Creating Agent account" create_agent_account || return $?
 
