@@ -68,12 +68,14 @@ Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
 - [x] Controlled logging — Agent 0.3.2/0.3.3: quiet success path, outage logged once at start and recovery, UTC timestamps, clean stop, service states sent as metrics instead of printed. Master 0.3.3: only failed requests logged plus a 10-minute summary per Agent; liveness logs only status changes.
 
 ## Planned
-- [ ] External HTTP/DNS/TLS monitoring
-- [ ] Correlation
-- [ ] Alerting
-- [ ] Production Master API
-- [ ] Web UI
-- [ ] Controlled remediation
+Version 1.0 scope, order and completion criteria: `docs/11-roadmap.md`.
+- [ ] Alerting (Master), including the Master's own outage
+- [ ] Operator view (read-only Master command)
+- [ ] Per-server thresholds (Agent)
+- [ ] Encrypted transport (TLS, pinned Master certificate)
+- [ ] Operations: uninstall, Master backup and restore, load test, Master on AlmaLinux
+- [ ] 1.0 release: support matrix, release notes, security review, full lab pass
+- After 1.0: web UI, more channels, external checks, correlation, multiple Masters, controlled remediation
 
 ## Current Milestone
 

@@ -1,59 +1,140 @@
 # Roadmap
 
-## Completed
+Updated November 20, 2026.
 
-- Foundation
-- Agent identity and key management
-- Authenticated Agent heartbeat
-- Time synchronization
-- Master enrollment and registry
-- Public-key authentication
-- Fleet liveness
-- Status transition events
-- Deterministic liveness testing
-- Agent/Master VM integration verification
-- Shared Node Diagnostic Pipeline
-- CPU, memory, disk, process diagnostics
-- Service, network, connectivity and port diagnostics
-- Multi-interface IPv4/IPv6 network discovery
-- Private/virtual network visibility
-- Terminal, JSON and logging result consumers
-- Agent diagnostic reporting to Master — integration verified.
-- Master receiver running under systemd — integration verified.
-- Agent systemd service — deployed and operational.
-- Master systemd service — deployed and operational.
-- Agent installer backup and rollback — local tests and successful upgrade verified.
-- Master receiver and systemd service integration — VM verified.
-- Master installer transactional recovery and rollback.
-- Master bootstrap and installer SHA-256 package verification.
-- Master installer regression — 72/72 assertions passed.
-- Controlled Master v0.3.0 upgrade — VM acceptance passed.
-- Post-upgrade Agent communication and diagnostic persistence verified.
+## Where InfraGuard stands
 
-## In Progress
+The 0.3.x releases are a **beta of the collection layer**. Agents on
+Ubuntu, Debian and AlmaLinux (SELinux enforcing) collect nine
+diagnostics, sign every message, and keep status changes while the
+Master is down. The Master enrolls Agents, verifies signatures and
+sequences, tracks online/stale/offline, and records every status change.
+All 24 findings of the November 15 lab test are resolved.
 
-- Runtime Reliability
-  - Process-failure recovery verification.
-  - Log rotation and retention.
-  - Bounded diagnostic and audit history.
+It is not yet a monitoring service: nothing tells a person that
+something is wrong, and the fleet's state can only be read as JSON files
+on the Master. Version 1.0 closes that gap.
 
-## Next
+## Completed (0.3.x)
 
-- Master localhost diagnostic integration.
-- Automatic reboot recovery verification.
-- Process-failure recovery verification.
-- Real installer rollback failure-injection on disposable VMs.
-- Log rotation and retention.
-- Bounded message/audit history.
-- Controlled heartbeat logging.
+- Agent identity, Ed25519 signing, enrollment and registry.
+- Heartbeats; fleet liveness (online, stale, offline) every 30 s in one
+  pass (benchmarked at 500 Agents).
+- Nine diagnostics: CPU, memory, disk, processes, services, network,
+  connectivity, ports, clock.
+- Status change log (7 days) and diagnostic history (24 h).
+- Delayed results: status changes during a Master outage are kept and
+  sent afterwards, protected by a signed sequence (Master 0.3.10,
+  Agent 0.3.11).
+- Time sync with chrony or the host's existing service; clock diagnostic.
+- Reproducible, checksum-verified packages; transactional installers
+  with rollback, SELinux labelling and a post-start stability check.
+- Quiet, UTC-stamped logs; outages logged once at start and recovery.
+- Recovery from process kill, reboot and Master outage verified on all
+  three distributions.
 
-## Future
+## Version 1.0
 
-- External HTTP/DNS/TLS monitoring
-- Correlation
-- Alerting
-- Production Master API
-- Web UI
-- Controlled remediation
+The smallest release someone could rely on to know when a server needs
+attention. Built in this order; each item has a design note in
+`docs/architecture/` before code, as finding 10 did.
 
-Remediation remains intentionally later than observation, detection and correlation.
+### 1. Alerting (Master)
+
+The reason the product exists, and it decides what the operator view
+must show.
+
+- Rules on what the Master already records: a component's status
+  change (WARNING, CRITICAL, back to OK) and an Agent going offline or
+  back online.
+- One alert per problem: a repeat of the same status is not a new alert;
+  recovery sends a "resolved" notice.
+- Delayed results are labelled ("disk CRITICAL 03:10–03:30, delayed,
+  Master was down").
+- One delivery channel first, email or a webhook (decision in the
+  design). A failed delivery is retried and logged, never silently lost.
+- The Master's own outage: a check from outside the Master (design
+  decides where it runs).
+- To decide in the design: whether a stopped monitored service changes
+  the services status (today it is only a metric), and maintenance
+  silencing.
+
+Done when: on the lab, a disk filled past its threshold, a stopped
+Agent and a stopped Master each produce one alert and one resolved
+notice, with no duplicates.
+
+### 2. Operator view (Master)
+
+- A read-only command on the Master, for example
+  `infraguard-master status`: every Agent with liveness, version, last
+  seen and current problems; `status <agent>` for one Agent's components
+  and recent changes.
+- Open problems and their alert state, so the admin can see and close
+  an incident (vision: the admin closes incidents).
+- A web UI is after 1.0.
+
+Done when: an admin answers "which servers have a problem now, and since
+when?" without reading files as root.
+
+### 3. Per-server thresholds (Agent)
+
+- CPU, memory and disk thresholds settable in `agent.conf` (today they
+  are fixed in the package; only `SERVICES` can be set per server), kept
+  across upgrades like `SERVICES`, validated by the installer.
+
+Done when: one Agent alerts at 95% disk while the others keep 90%.
+
+### 4. Encrypted transport (Agent and Master)
+
+- TLS between Agent and Master. Signatures already stop forged and
+  replayed messages, but today everything, including the **enrollment
+  token**, crosses the network in clear text; a captured token lets
+  anyone enroll a rogue Agent while it is valid.
+- The Agent pins the Master's certificate at install; no public CA
+  needed. Plain HTTP stays available only as an explicit lab option.
+
+Done when: a packet capture shows no readable message or token, and an
+Agent refuses a Master with a different certificate.
+
+### 5. Operations
+
+- Uninstall for the Agent and the Master (keep or remove data, chosen
+  explicitly).
+- Master backup and restore of the registry, keys and history, documented
+  and tested.
+- Load test: about 100 simulated Agents at default intervals against the
+  single-threaded receiver; record CPU, latency and rejected messages,
+  and decide whether the receiver needs to change before 1.0.
+- Master verified on AlmaLinux (SELinux enforcing) as well as Ubuntu.
+
+### 6. Release
+
+- Support matrix (distributions, versions, Master and Agent pairing).
+- Release notes for 1.0 and an upgrade path from 0.3.x.
+- Security review of the whole system.
+- A full lab pass of every 1.0 feature on all three Agent distributions
+  and both Master distributions before tagging `agent-v1.0.0` and
+  `master-v1.0.0`.
+
+## How each release is made
+
+- Design note first for anything that changes the protocol, storage or
+  what an admin sees.
+- Every testable statement in a design (limits, file modes, log wording)
+  has an automated test before the lab run.
+- Lab runbooks are checked against the code before they are handed out;
+  lab tests move to scripts that print PASS or FAIL with the evidence.
+- Release gate: build, lab pass on every target distribution, then
+  commit, PR and tag. A fix found before tagging is rebuilt under the
+  same version; after tagging it is a new version.
+
+## After 1.0
+
+- Web UI.
+- More delivery channels (chat, paging).
+- External HTTP, DNS and TLS-certificate checks.
+- Correlation of related alerts.
+- Multiple Masters.
+- Controlled remediation: explicit, allowlisted, authenticated and
+  audited operations only (see `docs/06-security-model.md`). Remediation
+  stays after observation, detection and alerting.
