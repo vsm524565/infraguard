@@ -240,6 +240,51 @@ send_pending "http://mock" && [[ ! -e "$WORK/sent.log" ]] &&
     pass "Nothing kept: nothing sent" ||
     fail "Nothing kept: nothing sent"
 
+# The log line's times are UTC whatever the server's time zone (lab:
+# Agent 0.3.11 and 0.3.12 on Debian and AlmaLinux set to IST printed
+# local times labelled UTC). Servers set their zone in /etc/localtime
+# and leave TZ unset; that case is run with IST mounted over
+# /etc/localtime in a private mount namespace. An exported TZ is checked
+# too.
+kept_at=$(( EPOCHSECONDS - 600 ))
+expected="$(date -u -d "@$kept_at" '+%Y-%m-%d %H:%M')"
+
+delivered_time_in() {
+    clear_pending
+    mkdir -m 0700 "$PENDING_DIR"
+    printf 'x' > "$PENDING_DIR/$(printf '%019d' 5)-$kept_at.json"
+    OUTCOMES=(ok)
+    send_pending "http://mock"
+    printf '%s' "$PENDING_FIRST_TIME"
+}
+
+got="$(TZ=Asia/Kolkata delivered_time_in)"
+[[ "$got" == "$expected" ]] &&
+    pass "Delivered-result times in UTC with TZ=Asia/Kolkata exported" ||
+    fail "Delivered-result times in UTC with TZ=Asia/Kolkata exported (got $got, expected $expected)"
+
+zone=/usr/share/zoneinfo/Asia/Kolkata
+if [[ -f "$zone" ]] && unshare -rm true 2>/dev/null; then
+    export ROOT WORK kept_at zone
+    got="$(unshare -rm env -u TZ bash -c '
+        mount --bind "$zone" /etc/localtime || exit 1
+        [[ "$(date +%Z)" == "IST" ]] || exit 1
+        source "$ROOT/transport/http.sh"
+        source "$ROOT/agent/pending.sh"
+        send_message_http() { TRANSPORT_LAST_RC=0; return 0; }
+        mkdir -p -m 0700 "$PENDING_DIR"
+        printf x > "$PENDING_DIR/$(printf %019d 6)-$kept_at.json"
+        send_pending http://mock
+        printf "%s" "$PENDING_FIRST_TIME"
+    ')"
+    [[ "$got" == "$expected" ]] &&
+        pass "Delivered-result times in UTC with /etc/localtime IST and TZ unset" ||
+        fail "Delivered-result times in UTC with /etc/localtime IST and TZ unset (got $got, expected $expected)"
+else
+    echo "SKIP: /etc/localtime case needs unshare and Asia/Kolkata zone data"
+fi
+clear_pending
+
 # 6 — A state directory that cannot be written does not stop the Agent.
 clear_pending
 chmod 0500 "$INFRAGUARD_STATE_DIR"
