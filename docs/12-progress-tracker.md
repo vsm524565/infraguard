@@ -69,9 +69,10 @@ Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
 
 ## Planned
 Version 1.0 scope, order and completion criteria: `docs/11-roadmap.md`.
-- [ ] Alerting (Master), including the Master's own outage
+- [ ] Alerting (Master), including the Master's own outage: Telegram first, email second. Design `docs/architecture/alerting.md` (D1–D7 decided November 20, 2026). Release order: Agent 0.3.13, Master 0.4.0 (Telegram), Master 0.4.1 (email), Agent 0.4.0 with Master 0.4.2 (application checks)
 - [ ] Operator view (read-only Master command)
 - [ ] Per-server thresholds (Agent)
+- [ ] Application checks: HTTP and TCP per server (Agent)
 - [ ] Encrypted transport (TLS, pinned Master certificate)
 - [ ] Operations: uninstall, Master backup and restore, load test, Master on AlmaLinux
 - [ ] 1.0 release: support matrix, release notes, security review, full lab pass
