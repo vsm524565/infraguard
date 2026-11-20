@@ -8,6 +8,12 @@ source "$MESSAGES_SCRIPT_DIR/json.sh"
 
 PROTOCOL_VERSION="1"
 
+# Diagnostic results use protocol 2 (Master 0.3.10 and later): a signed,
+# increasing per-Agent sequence is the replay protection, so a result
+# kept while the Master was unreachable can still be delivered later
+# (docs/architecture/delayed-results.md). Heartbeats stay on protocol 1.
+DIAGNOSTIC_PROTOCOL_VERSION="2"
+
 create_message() {
     local message_type="$1"
     local agent_id="$2"
@@ -22,7 +28,7 @@ create_message() {
     MESSAGE_TIMESTAMP="$timestamp"
     MESSAGE_PAYLOAD="$payload"
 
-    unset MESSAGE_SIGNATURE
+    unset MESSAGE_SIGNATURE MESSAGE_SEQUENCE
 }
 
 format_message_json() {
@@ -32,6 +38,11 @@ format_message_json() {
     printf '  "message_id": "%s",\n' "$MESSAGE_ID"
     printf '  "agent_id": "%s",\n' "$MESSAGE_AGENT_ID"
     printf '  "timestamp": "%s",\n' "$MESSAGE_TIMESTAMP"
+
+    if [[ -n "${MESSAGE_SEQUENCE:-}" ]]; then
+        printf '  "sequence": "%s",\n' "$MESSAGE_SEQUENCE"
+    fi
+
     printf '  "payload": %s' "$MESSAGE_PAYLOAD"
 
     if [[ -n "${MESSAGE_SIGNATURE:-}" ]]; then
@@ -147,6 +158,7 @@ create_diagnostic_result_message() {
 
     local agent_id="$1"
     local timestamp="$2"
+    local sequence="$3"
 
     local component_json
     local result_timestamp_json
@@ -174,6 +186,9 @@ create_diagnostic_result_message() {
         "$agent_id" \
         "$timestamp" \
         "$payload"
+
+    MESSAGE_PROTOCOL_VERSION="$DIAGNOSTIC_PROTOCOL_VERSION"
+    MESSAGE_SEQUENCE="$sequence"
 }
 
 canonicalize_heartbeat() {
@@ -199,17 +214,19 @@ canonicalize_diagnostic_result() {
     local message_id="$1"
     local agent_id="$2"
     local timestamp="$3"
-    local result_component="$4"
-    local result_timestamp="$5"
-    local result_status="$6"
-    local metrics_json="$7"
+    local sequence="$4"
+    local result_component="$5"
+    local result_timestamp="$6"
+    local result_status="$7"
+    local metrics_json="$8"
 
-    printf '%s|%s|%s|%s|%s|%s|%s|%s' \
-        "1" \
+    printf '%s|%s|%s|%s|%s|%s|%s|%s|%s' \
+        "$DIAGNOSTIC_PROTOCOL_VERSION" \
         "diagnostic_result" \
         "$message_id" \
         "$agent_id" \
         "$timestamp" \
+        "$sequence" \
         "$result_component" \
         "$result_timestamp" \
         "$result_status"
