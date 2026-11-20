@@ -51,17 +51,18 @@ must show.
   recovery sends a "resolved" notice.
 - Delayed results are labelled ("disk CRITICAL 03:10–03:30, delayed,
   Master was down").
-- One delivery channel first, email or a webhook (decision in the
-  design). A failed delivery is retried and logged, never silently lost.
-- The Master's own outage: a check from outside the Master (design
-  decides where it runs).
-- To decide in the design: whether a stopped monitored service changes
-  the services status (today it is only a metric), and maintenance
-  silencing.
+- Telegram first, email second (both before 1.0). A failed delivery is
+  retried and logged, never silently lost.
+- The Master's own outage: an optional outside heartbeat monitor, plus
+  a report of any gap after recovery.
+- A stopped monitored service makes the services status CRITICAL, and
+  each service or application is its own incident.
+- Design: `docs/architecture/alerting.md`.
 
 Done when: on the lab, a disk filled past its threshold, a stopped
-Agent and a stopped Master each produce one alert and one resolved
-notice, with no duplicates.
+service, a failing application check, a stopped Agent and a stopped
+Master each produce one alert and one resolved notice on Telegram, with
+no duplicates.
 
 ### 2. Operator view (Master)
 
@@ -83,6 +84,19 @@ when?" without reading files as root.
   across upgrades like `SERVICES`, validated by the installer.
 
 Done when: one Agent alerts at 95% disk while the others keep 90%.
+
+### 3b. Application checks (Agent)
+
+Server health does not show whether the application on it works.
+
+- HTTP(S) and TCP checks per server in `agent.conf` (`APP_CHECKS`), run
+  by the Agent each diagnostic cycle, reported as the `applications`
+  component; each failing application is its own incident.
+- At most 10 checks per server; response body and outside checks come
+  after 1.0.
+
+Done when: stopping a web application on one server gives one CRITICAL
+and, after it starts, one RESOLVED naming that application.
 
 ### 4. Encrypted transport (Agent and Master)
 
