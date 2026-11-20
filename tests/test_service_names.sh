@@ -39,6 +39,8 @@ systemctl() {
             echo "${UNITS[$2]:-inactive}"
             ;;
         --failed)
+            # One line per failed unit anywhere on the server.
+            [[ -n "${FAILED_UNITS:-}" ]] && printf '%s\n' "$FAILED_UNITS"
             return 0
             ;;
         *)
@@ -56,7 +58,7 @@ run_services() {
 echo "=== SERVICE NAMES ==="
 
 # 1 — The default list (from the real config file).
-unset SERVICES
+unset SERVICES TIME_SYNC_MODE
 source "$ROOT/config/infraguard.conf"
 
 if [[ "$SERVICES" == "sshd|ssh cron|crond chronyd|chrony" ]]; then
@@ -64,6 +66,27 @@ if [[ "$SERVICES" == "sshd|ssh cron|crond chronyd|chrony" ]]; then
 else
     fail "Default list is SSH, cron and time sync ($SERVICES)"
 fi
+
+# With TIME_SYNC_MODE=existing the host's own time service is unknown
+# (Debian lab Agent: systemd-timesyncd, no chrony), so it is left out
+# instead of reporting chronyd NOT_INSTALLED, which would keep the
+# services status at WARNING for good.
+unset SERVICES
+TIME_SYNC_MODE=existing source "$ROOT/config/infraguard.conf"
+
+[[ "$SERVICES" == "sshd|ssh cron|crond" ]] &&
+    pass "TIME_SYNC_MODE=existing: default list leaves the time service out" ||
+    fail "TIME_SYNC_MODE=existing: default list leaves the time service out ($SERVICES)"
+
+SERVICES="nginx"
+TIME_SYNC_MODE=existing source "$ROOT/config/infraguard.conf"
+
+[[ "$SERVICES" == "nginx" ]] &&
+    pass "TIME_SYNC_MODE=existing: a per-server list still wins" ||
+    fail "TIME_SYNC_MODE=existing: a per-server list still wins ($SERVICES)"
+
+unset SERVICES TIME_SYNC_MODE
+source "$ROOT/config/infraguard.conf"
 
 # 2 — Debian/Ubuntu names: ssh, cron, chrony.
 UNITS=([ssh]=active [cron]=active [chrony]=active)
@@ -148,7 +171,51 @@ else
     cat "$WORK/cli.txt"
 fi
 
-# 8 — Installer: INFRAGUARD_SERVICES is validated and written to agent.conf.
+# 8 — Services status (alerting design D3, Agent 0.3.13).
+SERVICES="sshd|ssh cron|crond app"
+
+for case in "active active active /OK" \
+            "active inactive active /CRITICAL" \
+            "active failed active /CRITICAL" \
+            "active active - /WARNING" \
+            "active activating active /WARNING" \
+            "active deactivating active /WARNING" \
+            "active weird active /WARNING" \
+            "active inactive - /CRITICAL" \
+            "active active active x.service /CRITICAL"; do
+    read -r ssh cron app failed_unit <<< "${case%/*}"
+    expected="${case##*/}"
+    UNITS=([ssh]="$ssh" [cron]="$cron")
+    [[ "$app" == "-" ]] || UNITS[app]="$app"
+    FAILED_UNITS="${failed_unit:-}"
+
+    run_services
+
+    if [[ "${RESULT_METADATA[status]}" == "$expected" ]]; then
+        pass "Status $expected: ssh=$ssh cron=$cron app=$app failed_unit=${failed_unit:-none}"
+    else
+        fail "Status $expected: ssh=$ssh cron=$cron app=$app failed_unit=${failed_unit:-none} (got ${RESULT_METADATA[status]})"
+    fi
+done
+FAILED_UNITS=""
+
+SERVICES='* cron'
+UNITS=([cron]=active)
+( cd "$WORK" && run_services && echo "${RESULT_METADATA[status]}" ) > "$WORK/invalid.txt"
+
+[[ "$(cat "$WORK/invalid.txt")" == "WARNING" ]] &&
+    pass "Status WARNING for an INVALID_NAME entry" ||
+    fail "Status WARNING for an INVALID_NAME entry ($(cat "$WORK/invalid.txt"))"
+
+SERVICES=""
+UNITS=()
+run_services
+
+[[ "${RESULT_METADATA[status]}" == "OK" ]] &&
+    pass "Status OK with an empty service list and no failed unit" ||
+    fail "Status OK with an empty service list and no failed unit"
+
+# 9 — Installer: INFRAGUARD_SERVICES is validated and written to agent.conf.
 eval "$(sed -n '/^configure_runtime() {/,/^}/p' "$ROOT/installer/install.sh")"
 log_info() { :; }
 log_error() { printf '%s\n' "$1" >> "$WORK/install.err"; }

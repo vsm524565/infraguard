@@ -288,7 +288,7 @@ The Master cannot report its own outage. Three cases:
 |---|---|---|
 | D1 | Channels: Telegram first; email second, optional; both before 1.0 | Decided |
 | D2 | CRITICAL notifies at once, WARNING after 10 minutes; configurable | Decided |
-| D3 | A monitored service (in `SERVICES`) STOPPED or FAILED makes services CRITICAL; NOT_INSTALLED makes it WARNING. Agent change | Decided |
+| D3 | A monitored service (in `SERVICES`) STOPPED or FAILED makes services CRITICAL; NOT_INSTALLED makes it WARNING. Agent change. Built in Agent 0.3.13, which also makes STARTING, STOPPING, INVALID_NAME and UNKNOWN a WARNING (a check that cannot answer is never silent) and leaves the time service out of the default list with `TIME_SYNC_MODE=existing` | Decided |
 | D4 | Outside heartbeat monitor, optional, off by default; local receiver check and gap report always on | Decided |
 | D5 | Alert when an Agent goes **offline** (about 6 minutes), not stale (2 minutes, which would fire on every restart) | Decided |
 | D6 | Release order, below | Decided |

@@ -93,6 +93,39 @@ check_services() {
 }
 
 
+# Services status (alerting design D3, Agent 0.3.13):
+#   CRITICAL  any unit has failed, or a monitored service is STOPPED or
+#             FAILED: the admin asked for it to run
+#   WARNING   a monitored service is NOT_INSTALLED (the list does not
+#             match this server), INVALID_NAME, STARTING, STOPPING or
+#             UNKNOWN, so a check that cannot answer is never silent
+#   OK        otherwise
+# Sets SERVICE_STATUS without a subshell (runs every diagnostic cycle).
+services_status() {
+
+    local failed_units="$1"
+    local state
+    local status="OK"
+
+    (( failed_units > 0 )) && status="CRITICAL"
+
+    for state in "${SERVICE_STATES[@]}"; do
+        case "$state" in
+            RUNNING)
+                ;;
+            STOPPED|FAILED)
+                status="CRITICAL"
+                ;;
+            *)
+                [[ "$status" == "OK" ]] && status="WARNING"
+                ;;
+        esac
+    done
+
+    SERVICE_STATUS="$status"
+}
+
+
 check_failed_services() {
 
     local failed_services
@@ -100,11 +133,7 @@ check_failed_services() {
 
     failed_services=$(systemctl --failed --no-legend | wc -l)
 
-    if (( failed_services == 0 )); then
-        SERVICE_STATUS="OK"
-    else
-        SERVICE_STATUS="CRITICAL"
-    fi
+    services_status "$failed_services"
 
     create_result \
         "services" \
@@ -115,8 +144,8 @@ check_failed_services() {
         "failed_services" \
         "$failed_services"
 
-    # Monitored service states. They do not change the status yet; that
-    # decision belongs to the alerting stage.
+    # Monitored service states, one metric per service, so alerting can
+    # tell which service changed.
     for service in "${!SERVICE_STATES[@]}"; do
         set_result_metric \
             "service_${service}" \

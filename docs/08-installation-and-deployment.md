@@ -121,9 +121,19 @@ Pass these as environment variables on the same `sudo` line. Options marked *sav
 | `INFRAGUARD_MASTER_ENDPOINT` | (required on first install) | Master address, e.g. `http://192.168.56.105:8080`. *Saved.* |
 | `INFRAGUARD_RUNTIME_INTERVAL` | 60 | Heartbeat interval in seconds. *Saved.* |
 | `INFRAGUARD_DIAGNOSTIC_INTERVAL` | 300 | Diagnostic interval in seconds. *Saved.* |
-| `INFRAGUARD_SERVICES` | `sshd\|ssh cron\|crond chronyd\|chrony` | Monitored services; `\|` separates names of the same service on different distributions. *Saved.* |
+| `INFRAGUARD_SERVICES` | `sshd\|ssh cron\|crond chronyd\|chrony` (`sshd\|ssh cron\|crond` with `INFRAGUARD_TIME_SYNC=existing`) | Monitored services; `\|` separates names of the same service on different distributions. List only services that must run on this server: from Agent 0.3.13 a stopped one makes the services status CRITICAL. *Saved.* |
 | `INFRAGUARD_TIME_SYNC` | `chrony` | `chrony`: install and configure chrony. On Debian/Ubuntu this **removes systemd-timesyncd**, since the two cannot run together. `existing`: change nothing; the clock must already be synchronised by the host's own time service, or the install stops. *Saved.* |
 | `INFRAGUARD_TIME_SERVERS` | (none) | Internal time servers added to chrony, e.g. `"ntp1.corp 10.0.0.5"`, for networks without public NTP. Chrony mode only. |
+
+**Services status (Agent 0.3.13 and later).** CRITICAL when any unit on the server has failed, or a monitored service is stopped or failed. WARNING when a monitored service is not installed (the list does not match the server), starting, stopping, or cannot be read. OK otherwise. Before 0.3.13 only failed units counted; a cleanly stopped service changed only its `service_<name>` metric. With `INFRAGUARD_TIME_SYNC=existing` the default list leaves out the time service, whose name InfraGuard does not know there; the clock diagnostic reports whether the clock is synchronised.
+
+**Before upgrading to 0.3.13**, check that every service in each server's list is installed: a server whose list names a missing service goes to WARNING as soon as it upgrades. On the Master:
+
+```bash
+sudo python3 -c 'import glob,json; [print(p.split("/")[4][:8], (d:=json.load(open(p))["result"])["status"], {k:v for k,v in d["metrics"].items() if k.startswith("service_")}) for p in sorted(glob.glob("/var/lib/infraguard-master/diagnostics/*/latest/services.json"))]'
+```
+
+Fix any `NOT_INSTALLED` first: reinstall with a corrected `INFRAGUARD_SERVICES`, or, to return to the default list, remove the `SERVICES=` line from `/etc/infraguard/agent.conf` and restart `infraguard-agent` (the installer cannot remove the line yet, finding 25).
 
 With `INFRAGUARD_TIME_SYNC=existing`, the clock diagnostic reads chrony if it is running, otherwise `timedatectl` (synchronised or not, without offset or server). Switching an existing Agent to `existing` removes InfraGuard's time-sync unit but leaves installed packages such as chrony in place.
 
