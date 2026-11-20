@@ -69,6 +69,7 @@ Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
 
 ## Planned
 Version 1.0 scope, order and completion criteria: `docs/11-roadmap.md`.
+- [ ] Agent 0.3.13 (alerting D3): a monitored service STOPPED or FAILED makes services CRITICAL; NOT_INSTALLED, starting, stopping or unreadable makes it WARNING; with `TIME_SYNC_MODE=existing` the default list leaves out the time service. Verified November 20 on all three Agents: stopping cron gave CRITICAL and starting it gave OK; Debian in existing mode reports only cron and sshd. Finding 25 (installer cannot return a server to the default service list): upgrade check documented, installer option later.
 - [ ] Alerting (Master), including the Master's own outage: Telegram first, email second. Design `docs/architecture/alerting.md` (D1–D7 decided November 20, 2026). Release order: Agent 0.3.13, Master 0.4.0 (Telegram), Master 0.4.1 (email), Agent 0.4.0 with Master 0.4.2 (application checks)
 - [ ] Operator view (read-only Master command)
 - [ ] Per-server thresholds (Agent)

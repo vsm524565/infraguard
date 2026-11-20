@@ -10,7 +10,7 @@ set -o pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/time_sync.sh"
 
-AGENT_VERSION="${AGENT_VERSION:-0.3.12}"
+AGENT_VERSION="${AGENT_VERSION:-0.3.13}"
 
 AGENT_USER="infraguard"
 AGENT_GROUP="infraguard"

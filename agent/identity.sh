@@ -3,7 +3,7 @@
 # InfraGuard
 # Agent Identity
 
-AGENT_VERSION="0.3.12"
+AGENT_VERSION="0.3.13"
 
 AGENT_CONFIG_DIR="${INFRAGUARD_CONFIG_DIR:-/etc/infraguard}"
 AGENT_CONFIG_FILE="$AGENT_CONFIG_DIR/agent.conf"
