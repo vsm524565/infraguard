@@ -40,6 +40,8 @@ reset_pending_counters() {
     PENDING_REJECTED=0
     PENDING_REJECT_REASON=""
     PENDING_DISCARDED=0
+    PENDING_FIRST_KEPT=""
+    PENDING_LAST_KEPT=""
     PENDING_FIRST_TIME=""
     PENDING_LAST_TIME=""
     PENDING_WAITING=0
@@ -202,14 +204,23 @@ keep_pending() {
 }
 
 
-# Remember the time range of delivered results, for the log line.
+# Remember when the delivered results were kept (epoch seconds).
 note_delivered_time() {
-    local kept_at="$1"
-    local formatted
+    [[ -n "$PENDING_FIRST_KEPT" ]] || PENDING_FIRST_KEPT="$1"
+    PENDING_LAST_KEPT="$1"
+}
 
-    printf -v formatted '%(%Y-%m-%d %H:%M)T' "$kept_at"
-    [[ -n "$PENDING_FIRST_TIME" ]] || PENDING_FIRST_TIME="$formatted"
-    PENDING_LAST_TIME="$formatted"
+
+# Format that range for the log line, in UTC like every other Agent log
+# time. date -u, not printf %()T: the builtin follows the server's time
+# zone (/etc/localtime), and setting TZ for it only works when TZ is
+# exported (seen on Debian and AlmaLinux set to IST). Two processes,
+# only when kept results were delivered.
+format_delivered_times() {
+    (( PENDING_DELIVERED > 0 )) || return 0
+
+    PENDING_FIRST_TIME="$(date -u -d "@$PENDING_FIRST_KEPT" '+%Y-%m-%d %H:%M')" || PENDING_FIRST_TIME="?"
+    PENDING_LAST_TIME="$(date -u -d "@$PENDING_LAST_KEPT" '+%Y-%m-%d %H:%M')" || PENDING_LAST_TIME="?"
 }
 
 
@@ -244,6 +255,7 @@ send_pending() {
         elif is_master_unreachable; then
             list_pending
             PENDING_WAITING=${#PENDING_FILES[@]}
+            format_delivered_times
             return 75
         else
             rm -f -- "$file"
@@ -253,5 +265,6 @@ send_pending() {
     done
 
     PENDING_WAITING=0
+    format_delivered_times
     return 0
 }
