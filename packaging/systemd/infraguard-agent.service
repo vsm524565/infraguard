@@ -20,6 +20,9 @@ RestartSec=5
 
 NoNewPrivileges=true
 PrivateTmp=true
+# Files the Agent creates (kept results, sequence, last statuses) are
+# readable by the infraguard user only.
+UMask=0077
 
 [Install]
 WantedBy=multi-user.target

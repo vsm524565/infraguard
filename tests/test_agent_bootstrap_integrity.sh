@@ -67,22 +67,22 @@ MOCK
 chmod +x "$WORK/bin/curl"
 
 # Construct a harmless installer fixture.
-mkdir -p "$WORK/payload/infraguard-agent-0.3.10/installer"
+mkdir -p "$WORK/payload/infraguard-agent-0.3.11/installer"
 
-cat > "$WORK/payload/infraguard-agent-0.3.10/installer/install.sh" <<'MOCK'
+cat > "$WORK/payload/infraguard-agent-0.3.11/installer/install.sh" <<'MOCK'
 #!/usr/bin/env bash
 printf 'EXECUTED\n' >> "$MOCK_EXECUTION_LOG"
 printf '%s\n' "$AGENT_PACKAGE_SHA256" > "$MOCK_RECEIVED_SHA"
 MOCK
 
-chmod +x "$WORK/payload/infraguard-agent-0.3.10/installer/install.sh"
+chmod +x "$WORK/payload/infraguard-agent-0.3.11/installer/install.sh"
 
 MOCK_ARCHIVE="$WORK/package.tar.gz"
 export MOCK_ARCHIVE
 
 tar -czf "$MOCK_ARCHIVE" \
     -C "$WORK/payload" \
-    infraguard-agent-0.3.10
+    infraguard-agent-0.3.11
 
 EXPECTED_SHA="$(sha256sum "$MOCK_ARCHIVE" | awk '{print $1}')"
 

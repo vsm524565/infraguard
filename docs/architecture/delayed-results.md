@@ -1,7 +1,7 @@
 # Delayed Diagnostic Results (finding 10)
 
 Status: agreed design (Option C), November 18, 2026. Master side in
-Master 0.3.10; Agent side planned for Agent 0.3.11.
+Master 0.3.10; Agent side in Agent 0.3.11 (`agent/pending.sh`).
 
 ## Problem
 
@@ -85,8 +85,9 @@ re-signed.
 - **Last status per component** is saved on every result, delivered or
   not, so "changed" is judged against what the Agent last saw.
 - **Where:** one signed message per file under
-  `/var/lib/infraguard/pending/`, mode 0600, owned by the infraguard
-  user. Files are written to a temporary name and renamed, so a crash
+  `/var/lib/infraguard/pending/` (directory 0700, files 0600 through
+  the service's `UMask=0077`), owned by the infraguard user. Files are
+  written to a temporary name and renamed, so a crash
   never leaves half a message.
 - **Limits:** at most 100 messages and 24 hours. When full, the oldest is
   dropped, and one WARN line says how many were dropped. Messages older
@@ -125,10 +126,23 @@ re-signed.
 2. **Agent second** (0.3.11): sequence numbers, the pending directory,
    sending kept results on recovery.
 
-An Agent 0.3.11 sending to an older Master would be rejected, so the
-Agent installer will refuse to proceed if the Master's version is older
-than 0.3.10, or this will be stated in the upgrade notes; decided when
-the Agent release is built.
+An Agent 0.3.11 sending to an older Master is refused with HTTP 400.
+The Master has no endpoint that reports its version, so the Agent
+installer cannot check it; the requirement is stated in the
+installation guide instead, and the refusal is visible in the Agent log
+(`Rejected by Master (HTTP 400)`). Heartbeats are unaffected.
+
+Agent details settled when building 0.3.11:
+
+- During an outage, once one result of a cycle is kept, the rest of the
+  cycle queues behind it without further send attempts, so a Master
+  that comes back mid-cycle never receives a newer sequence first. This
+  also saves up to eight connection timeouts per cycle while the Master
+  is down.
+- The sequence and last statuses are written with shell builtins, so
+  the normal path starts no extra process. A state directory that
+  cannot be written gives one warning; the sequence still increases
+  from the clock.
 
 ## Alerting
 

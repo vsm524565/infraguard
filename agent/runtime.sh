@@ -218,6 +218,31 @@ report_diagnostic_delivery() {
 }
 
 
+# Log what happened to results kept while the Master was unreachable
+# (agent/pending.sh). Silent when there was nothing to keep or send.
+report_pending_results() {
+    if (( ${PENDING_DELIVERED:-0} > 0 )); then
+        log_runtime "INFO" \
+            "Delivered $PENDING_DELIVERED delayed result(s) kept between $PENDING_FIRST_TIME and $PENDING_LAST_TIME UTC."
+    fi
+
+    if (( ${PENDING_KEPT:-0} > 0 )); then
+        log_runtime "INFO" \
+            "Kept $PENDING_KEPT changed result(s) to send when the Master is reachable ($PENDING_WAITING waiting)."
+    fi
+
+    if (( ${PENDING_REJECTED:-0} > 0 )); then
+        log_runtime "WARN" \
+            "Master refused $PENDING_REJECTED delayed result(s); discarded. Last reason: ${PENDING_REJECT_REASON:-unknown}."
+    fi
+
+    if (( ${PENDING_DISCARDED:-0} > 0 )); then
+        log_runtime "WARN" \
+            "Discarded $PENDING_DISCARDED kept result(s) over the limit of $PENDING_MAX_COUNT results or $PENDING_MAX_AGE s."
+    fi
+}
+
+
 # Seconds since boot, from the kernel's monotonic clock. Unlike the wall
 # clock it never jumps: the Agent can start before time sync (finding 9),
 # and a later chrony step must not shift or burst the schedule. Read
@@ -308,6 +333,7 @@ run_runtime() {
 
             if run_scheduled_diagnostics; then
                 record_delivery_success
+                report_pending_results
                 log_runtime "INFO" \
                     "Diagnostics delivered: ${AGENT_DIAGNOSTIC_ATTEMPTS:-0}/${AGENT_DIAGNOSTIC_ATTEMPTS:-0}."
             else
@@ -316,6 +342,7 @@ run_runtime() {
                 if [[ "$RUNNING" != "true" ]]; then
                     break
                 elif (( rc == 75 )); then
+                    report_pending_results
                     report_diagnostic_delivery
                 else
                     log_runtime "ERROR" \

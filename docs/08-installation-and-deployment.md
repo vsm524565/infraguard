@@ -127,6 +127,10 @@ Pass these as environment variables on the same `sudo` line. Options marked *sav
 
 With `INFRAGUARD_TIME_SYNC=existing`, the clock diagnostic reads chrony if it is running, otherwise `timedatectl` (synchronised or not, without offset or server). Switching an existing Agent to `existing` removes InfraGuard's time-sync unit but leaves installed packages such as chrony in place.
 
+**Agent 0.3.11 needs Master 0.3.10 or later.** From 0.3.11 the Agent sends diagnostic results with protocol 2 (a signed sequence number), so it can keep results that change a component's status while the Master is unreachable and send them afterwards. An older Master refuses protocol 2 with HTTP 400, and the Agent logs `Rejected by Master (HTTP 400)` every cycle. Upgrade the Master first. Heartbeats are unchanged, so the Agent still shows as online.
+
+Kept results are stored in `/var/lib/infraguard/pending/` (at most 100, each at most 23 h 50 min old), next to `diagnostic.sequence` and `last-status`. Deleting them loses only the kept results; the Agent recreates the files.
+
 ## Master Deployment
 
 Run on the target Master server:

@@ -116,16 +116,22 @@ test_heartbeat_signing_failure() {
 
 test_diagnostic_delivery_accounting() {
     load_function agent/diagnostic.sh consume_diagnostic_result || return 1
+    load_function agent/diagnostic.sh note_diagnostic_failure || return 1
 
     AGENT_DIAGNOSTIC_DELIVERY_FAILURES=0
     AGENT_DIAGNOSTIC_ENDPOINT="http://mock"
+    PENDING_WAITING=0
 
     declare -A RESULT_METADATA=(
         [component]="cpu"
+        [status]="OK"
     )
 
     create_agent_diagnostic_message() { return 0; }
     send_agent_diagnostic() { return 75; }
+    # Unchanged status: nothing kept, only the failure counted.
+    note_status() { return 1; }
+    keep_pending() { return 1; }
 
     consume_diagnostic_result || return 1
 

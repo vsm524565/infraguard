@@ -8,6 +8,7 @@ agent/keys.sh
 agent/enrollment.sh
 agent/signing.sh
 agent/runtime.sh
+agent/pending.sh
 
 core/results.sh
 core/diagnostics.sh

@@ -73,7 +73,7 @@ check_result() {
     local parsed
 
     create_diagnostic_result_message "11111111-2222-4333-8444-555555555555" \
-        "2026-11-17T10:00:00Z" || { fail "$description (build failed)"; return; }
+        "2026-11-17T10:00:00Z" "1800000000000" || { fail "$description (build failed)"; return; }
 
     expected="$(metrics_as_nul_pairs | master_metrics_json)"
 

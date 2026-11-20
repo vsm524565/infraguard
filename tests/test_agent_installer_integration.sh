@@ -9,7 +9,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALLER="$ROOT/installer/install.sh"
-PACKAGE="$ROOT/packaging/dist/infraguard-agent-0.3.10.tar.gz"
+PACKAGE="$ROOT/packaging/dist/infraguard-agent-0.3.11.tar.gz"
 
 if [[ ! -f "$PACKAGE" ]]; then
     echo "ERROR: Build the Agent package before integration testing." >&2
@@ -145,8 +145,8 @@ setup_fixture() {
 
     mkdir -p "$TEST_DIR/download" "$TEST_DIR/state"
 
-    AGENT_VERSION="0.3.10"
-    PACKAGE_NAME="infraguard-agent-0.3.10.tar.gz"
+    AGENT_VERSION="0.3.11"
+    PACKAGE_NAME="infraguard-agent-0.3.11.tar.gz"
 
     AGENT_INSTALL_DIR="$TEST_DIR/software"
     AGENT_CONFIG_DIR="$TEST_DIR/config"
