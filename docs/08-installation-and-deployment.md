@@ -159,6 +159,8 @@ sudo MASTER_PACKAGE_URL="http://<package-server>:8001" \
 
 The bootstrap verifies the package checksum, then invokes the packaged installer.
 
+**AlmaLinux / RHEL Masters (0.4.2 and later).** The installer installs `openssl` and `tar` when a minimal image lacks them, and opens the Master's port (`MASTER_PORT`, 8080) for Agents when firewalld, or an active ufw, is running. It adds the rule to the running firewall and to the saved configuration without a reload, and lists what it opened in `/etc/infraguard-master/firewall-ports`. With `INFRAGUARD_FIREWALL=no` it leaves the firewall alone and reminds you to allow the port yourself; with another firewall (plain nftables or iptables) allow TCP 8080 from the Agents by hand. Admin commands are in `/usr/sbin` (`sudo infraguard-alerts ...` works on AlmaLinux, whose sudo does not search `/usr/local/sbin`).
+
 The Master installer takes the same time options as the Agent: `INFRAGUARD_TIME_SYNC` (`chrony` by default, or `existing` to keep the host's own synchronised time service; saved in `master.conf` as `TIME_SYNC_MODE`) and `INFRAGUARD_TIME_SERVERS` (chrony mode only). The Master's clock matters more than an Agent's: it rejects every Agent message more than 5 minutes away from its own time.
 
 ### Alerts (Master 0.4.0 and later)

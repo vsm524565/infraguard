@@ -14,7 +14,7 @@ export INFRAGUARD_STATE_DIR
 
 source "$SCRIPT_DIR/time_sync.sh"
 
-MASTER_VERSION="${MASTER_VERSION:-0.4.1}"
+MASTER_VERSION="${MASTER_VERSION:-0.4.2}"
 
 MASTER_USER="infraguard-master"
 MASTER_GROUP="infraguard-master"
@@ -60,7 +60,15 @@ MASTER_LIVENESS_TIMER_UNIT="${INFRAGUARD_LIVENESS_TIMER_UNIT_PATH:-/etc/systemd/
 # Alerting (Master 0.4.0): a timer-driven run and the admin command.
 MASTER_ALERTS_SERVICE_UNIT="${INFRAGUARD_ALERTS_SERVICE_UNIT_PATH:-/etc/systemd/system/infraguard-alerts.service}"
 MASTER_ALERTS_TIMER_UNIT="${INFRAGUARD_ALERTS_TIMER_UNIT_PATH:-/etc/systemd/system/infraguard-alerts.timer}"
-MASTER_ALERTS_COMMAND="${INFRAGUARD_ALERTS_COMMAND_PATH:-/usr/local/sbin/infraguard-alerts}"
+# /usr/sbin (Master 0.4.2): on RHEL/AlmaLinux, sudo's secure_path does
+# not include /usr/local/sbin, so "sudo infraguard-alerts" was not found.
+MASTER_ALERTS_COMMAND="${INFRAGUARD_ALERTS_COMMAND_PATH:-/usr/sbin/infraguard-alerts}"
+OLD_ALERTS_COMMAND="/usr/local/sbin/infraguard-alerts"
+# Host firewall (Master 0.4.2): "auto" opens the Master's port when
+# firewalld or an active ufw is running; "no" leaves the firewall alone.
+MASTER_FIREWALL="${INFRAGUARD_FIREWALL:-auto}"
+FIREWALL_RECORD="$MASTER_CONFIG_DIR/firewall-ports"
+FIREWALL_OPENED=()
 ALERTING_CONFIG_WAS_PRESENT="unknown"
 
 # Original state of the fleet liveness and alerting timers, restored on
@@ -608,7 +616,7 @@ detect_package_manager() {
 
 check_prerequisites() {
 
-    detect_package_manager
+    detect_package_manager || return 1
 
     local required_commands=(
         id
@@ -631,13 +639,42 @@ check_prerequisites() {
     )
 
     local command
+    local missing=()
+
+    # Tools a minimal image may lack (AlmaLinux minimal has no openssl
+    # command) are installed from the distribution, as the Agent
+    # installer does; anything else missing stops the installation.
+    local -A packages=([openssl]=openssl [curl]=curl [tar]=tar [flock]=util-linux)
 
     for command in "${required_commands[@]}"; do
-        if ! command -v "$command" >/dev/null 2>&1; then
+        command -v "$command" >/dev/null 2>&1 || missing+=("$command")
+    done
+
+    for command in "${missing[@]}"; do
+        if [[ -z "${packages[$command]:-}" ]]; then
             echo "ERROR: Required command not found: $command" >&2
             return 1
         fi
+
+        echo "Installing missing package: ${packages[$command]}"
+        log_info "Installing missing package: ${packages[$command]}"
+
+        if [[ "$PACKAGE_MANAGER" == "apt-get" ]]; then
+            DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "${packages[$command]}" >/dev/null || return 1
+        else
+            "$PACKAGE_MANAGER" install -y -q "${packages[$command]}" >/dev/null || return 1
+        fi
+
+        if ! command -v "$command" >/dev/null 2>&1; then
+            echo "ERROR: $command still not found after installing ${packages[$command]}." >&2
+            return 1
+        fi
     done
+
+    if [[ "$MASTER_FIREWALL" != "auto" && "$MASTER_FIREWALL" != "no" ]]; then
+        echo "ERROR: INFRAGUARD_FIREWALL must be auto or no." >&2
+        return 1
+    fi
 
     echo "Prerequisites: OK"
 }
@@ -1210,9 +1247,12 @@ rollback_master_transaction() {
         result=1
     fi
 
-    # Undo enablement introduced by a failed fresh installation.
+    # Undo enablement introduced by a failed fresh installation. When the
+    # installation failed before the unit was installed, there is nothing
+    # to disable: systemctl's error then is not a failed rollback.
     if [[ "$MASTER_SERVICE_WAS_INSTALLED" == "false" ]]; then
-        systemctl disable infraguard-master.service || result=1
+        systemctl disable infraguard-master.service 2>/dev/null ||
+            [[ ! -e "$MASTER_SYSTEMD_UNIT" ]] || result=1
     fi
 
     # Restore the original external runtime.
@@ -1884,6 +1924,125 @@ offer_alert_setup() {
 }
 
 
+# Ports Agents connect to: MASTER_PORT from master.conf (8080 by
+# default). A list, so the HTTPS port joins it later.
+master_firewall_ports() {
+    local port
+
+    port="$(sed -n 's/^MASTER_PORT=//p' "$MASTER_CONFIG_DIR/master.conf" 2>/dev/null | tail -n 1)"
+    port="${port:-8080}"
+
+    if [[ ! "$port" =~ ^[0-9]{1,5}$ ]] || (( port < 1 || port > 65535 )); then
+        log_error "MASTER_PORT in master.conf is not a port number: $port"
+        return 1
+    fi
+
+    printf '%s/tcp\n' "$port"
+}
+
+
+# Close what this run opened (a failure part-way through the step).
+close_opened_firewall_ports() {
+    local entry tool port
+
+    for entry in "${FIREWALL_OPENED[@]}"; do
+        read -r tool port <<< "$entry"
+
+        case "$tool" in
+            firewalld-runtime)
+                firewall-cmd --remove-port="$port" >/dev/null 2>&1
+                ;;
+            firewalld-permanent)
+                firewall-cmd --permanent --remove-port="$port" >/dev/null 2>&1
+                ;;
+            ufw)
+                ufw delete allow "$port" >/dev/null 2>&1
+                ;;
+        esac
+    done
+
+    FIREWALL_OPENED=()
+}
+
+
+# Open the Master's port for Agents when a host firewall is running:
+# firewalld (RHEL/AlmaLinux), or ufw when it is active. On AlmaLinux the
+# default firewalld zone blocks it, so Agents could not connect. Each
+# rule goes into the running firewall and the saved configuration
+# separately; there is no reload, which would also drop temporary rules
+# an admin added by hand. What was opened is listed in firewall-ports,
+# so an uninstall can close exactly that. Runs as the last step: if it
+# fails, what it opened is closed again and the installation rolls back.
+open_firewall_ports() {
+    local ports=() port
+
+    if [[ "$MASTER_FIREWALL" == "no" ]]; then
+        echo "Firewall left alone (INFRAGUARD_FIREWALL=no): allow TCP $(master_firewall_ports | tr '\n' ' ')from the Agents yourself."
+        return 0
+    fi
+
+    mapfile -t ports < <(master_firewall_ports) || return 1
+    (( ${#ports[@]} )) || return 1
+
+    if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
+        # Only the missing half is added (the running firewall, the saved
+        # configuration, or both) and recorded, so closing it again never
+        # removes a rule that was already there.
+        for port in "${ports[@]}"; do
+            if ! firewall-cmd --query-port="$port" >/dev/null 2>&1; then
+                if ! firewall-cmd --add-port="$port" >/dev/null; then
+                    log_error "firewalld refused to open $port."
+                    close_opened_firewall_ports
+                    return 1
+                fi
+                FIREWALL_OPENED+=("firewalld-runtime $port")
+            fi
+
+            if ! firewall-cmd --permanent --query-port="$port" >/dev/null 2>&1; then
+                if ! firewall-cmd --permanent --add-port="$port" >/dev/null; then
+                    log_error "firewalld refused to save $port."
+                    close_opened_firewall_ports
+                    return 1
+                fi
+                FIREWALL_OPENED+=("firewalld-permanent $port")
+            fi
+        done
+    elif command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q '^Status: active'; then
+        for port in "${ports[@]}"; do
+            if ! ufw status 2>/dev/null | grep -Eq "^${port}[[:space:]]+ALLOW"; then
+                if ! ufw allow "$port" >/dev/null; then
+                    log_error "ufw refused to open $port."
+                    close_opened_firewall_ports
+                    return 1
+                fi
+                FIREWALL_OPENED+=("ufw $port")
+            fi
+        done
+    else
+        log_info "No running firewalld or active ufw; nothing opened."
+        echo "No host firewall (firewalld, ufw) is running; if another firewall is in use, allow TCP ${ports[*]} from the Agents."
+        return 0
+    fi
+
+    if (( ${#FIREWALL_OPENED[@]} == 0 )); then
+        log_info "Firewall already allows ${ports[*]}."
+        echo "Firewall already allows ${ports[*]} for Agents."
+        return 0
+    fi
+
+    if ! printf '%s\n' "${FIREWALL_OPENED[@]}" >> "$FIREWALL_RECORD" ||
+       ! chown "root:$MASTER_GROUP" "$FIREWALL_RECORD" ||
+       ! chmod 0640 "$FIREWALL_RECORD"; then
+        log_error "Could not record the opened firewall ports in $FIREWALL_RECORD."
+        close_opened_firewall_ports
+        return 1
+    fi
+
+    log_info "Firewall opened for Agents: ${FIREWALL_OPENED[*]} (recorded in $FIREWALL_RECORD)."
+    echo "Firewall opened for Agents: ${FIREWALL_OPENED[*]}"
+}
+
+
 # Read one systemd property of a unit, e.g. MainPID or NRestarts.
 service_property() {
     local unit="$1"
@@ -2131,10 +2290,23 @@ main() {
     run_step "Enabling alerting timer" \
         enable_alerts_timer || return $?
 
+    run_step "Opening the firewall for Agents" \
+        open_firewall_ports || return $?
+
     INSTALL_RESULT="SUCCESS"
     CURRENT_STEP=""
 
     log_info "InfraGuard Master installation completed successfully."
+
+    # 0.4.0 and 0.4.1 installed the command in /usr/local/sbin. That copy
+    # (only if it is ours) is removed once the installation has
+    # succeeded, so a rollback never leaves the old version without it.
+    if [[ -f "$OLD_ALERTS_COMMAND" && ! -L "$OLD_ALERTS_COMMAND" ]] &&
+       [[ "$OLD_ALERTS_COMMAND" != "$MASTER_ALERTS_COMMAND" ]] &&
+       grep -q '/usr/local/lib/infraguard-master/master/infraguard_alerts.py' "$OLD_ALERTS_COMMAND"; then
+        rm -f -- "$OLD_ALERTS_COMMAND" &&
+            log_info "Removed the old $OLD_ALERTS_COMMAND (now $MASTER_ALERTS_COMMAND)."
+    fi
 
     echo
     echo "InfraGuard Master installation completed."

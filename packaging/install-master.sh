@@ -7,7 +7,7 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
-MASTER_VERSION="0.4.1"
+MASTER_VERSION="0.4.2"
 MASTER_PACKAGE_URL="${MASTER_PACKAGE_URL:-}"
 
 if [[ "$EUID" -ne 0 ]]; then
@@ -52,6 +52,26 @@ if ! printf '%s  %s\n' \
 fi
 
 echo "Bootstrap package SHA-256 verified."
+
+# A minimal AlmaLinux/RHEL image may have no tar; the installer cannot be
+# unpacked without it (Master 0.4.2).
+if ! command -v tar >/dev/null 2>&1; then
+    echo "Installing missing package: tar"
+
+    if command -v dnf >/dev/null 2>&1; then
+        dnf install -y -q tar >/dev/null
+    elif command -v yum >/dev/null 2>&1; then
+        yum install -y -q tar >/dev/null
+    elif command -v apt-get >/dev/null 2>&1; then
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq tar >/dev/null
+    fi
+
+    if ! command -v tar >/dev/null 2>&1; then
+        echo "ERROR: tar is required to unpack the Master installer." >&2
+        exit 1
+    fi
+fi
+
 tar \
     -xzf "$INSTALLER_ARCHIVE" \
     -C "$TEMP_DIR"

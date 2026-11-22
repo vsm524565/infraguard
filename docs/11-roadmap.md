@@ -1,6 +1,6 @@
 # Roadmap
 
-Updated November 20, 2026.
+Updated November 22, 2026.
 
 ## Where InfraGuard stands
 
@@ -11,9 +11,9 @@ Master is down. The Master enrolls Agents, verifies signatures and
 sequences, tracks online/stale/offline, and records every status change.
 All 24 findings of the November 15 lab test are resolved.
 
-It is not yet a monitoring service: nothing tells a person that
-something is wrong, and the fleet's state can only be read as JSON files
-on the Master. Version 1.0 closes that gap.
+Since Master 0.4.0 the Master alerts on Telegram. It is still a pilot:
+traffic between Agent and Master is not encrypted, and the fleet can only
+be managed from the Master's command line. Version 1.0 closes those gaps.
 
 ## Completed (0.3.x)
 
@@ -36,95 +36,122 @@ on the Master. Version 1.0 closes that gap.
 ## Version 1.0
 
 The smallest release someone could rely on to know when a server needs
-attention. Built in this order; each item has a design note in
-`docs/architecture/` before code, as finding 10 did.
+attention and to manage the fleet. Until it is reached, InfraGuard is a
+**pilot**, not production-ready: Agent and Master talk plain HTTP.
 
-### 1. Alerting (Master)
+Order decided November 22, 2026, "security first" (the reference build
+in `infraguard-complete` is brought in one reviewed step at a time).
+Each step has a design note in `docs/architecture/` before code, and
+passes the release gate below.
 
-The reason the product exists, and it decides what the operator view
-must show.
+| # | Step | Versions | Status |
+|---|---|---|---|
+| 0 | Alerting with Telegram | Agent 0.3.13, Master 0.4.0–0.4.1 | Done |
+| 1 | AlmaLinux Master | Master 0.4.2 | Done |
+| 2 | Operator view, as a Master API and a command line | | |
+| 3 | Security: TLS, enrollment, remove-agent, signed releases | Agent and Master | |
+| 4 | Thresholds and application checks | Agent | |
+| 5 | Web UI stage a: view | Master | |
+| 6 | Web UI stage b: manage | Master | |
+| 7 | Operations | Agent and Master | |
+| 8 | Web UI stage c: Agent updates | Agent and Master | |
+| 9 | Release 1.0 | | |
 
-- Rules on what the Master already records: a component's status
-  change (WARNING, CRITICAL, back to OK) and an Agent going offline or
-  back online.
-- One alert per problem: a repeat of the same status is not a new alert;
-  recovery sends a "resolved" notice.
-- Delayed results are labelled ("disk CRITICAL 03:10–03:30, delayed,
-  Master was down").
-- Telegram first, email second (both before 1.0). A failed delivery is
-  retried and logged, never silently lost.
-- The Master's own outage: an optional outside heartbeat monitor, plus
-  a report of any gap after recovery.
-- A stopped monitored service makes the services status CRITICAL, and
-  each service or application is its own incident.
-- Design: `docs/architecture/alerting.md`.
+Not in 1.0 unless needed sooner: email and Slack (Telegram is the only
+channel), Ansible playbooks (after the owner's Ansible course).
 
-Done when: on the lab, a disk filled past its threshold, a stopped
-service, a failing application check, a stopped Agent and a stopped
-Master each produce one alert and one resolved notice on Telegram, with
-no duplicates.
+### 0. Alerting (done)
+
+One alert and one resolved notice per problem on Telegram: a component
+CRITICAL at once or WARNING after 10 minutes, each monitored service on
+its own, an Agent offline, the receiver not answering, results reported
+late after a Master outage, gaps in alerting itself. Setup is offered by
+the installer. Design: `docs/architecture/alerting.md`.
+
+### 1. AlmaLinux Master
+
+- The installer installs missing tools (`openssl`, `tar`), opens the
+  Master's port when firewalld or ufw is running (recorded, so an
+  uninstall can close it), rolls back cleanly after an early failure,
+  and puts its commands in `/usr/sbin` (sudo on RHEL does not search
+  `/usr/local/sbin`).
+
+Done when: a fresh Master on AlmaLinux 10 (SELinux enforcing, firewalld
+on) receives an Agent and sends its alerts, with no manual step.
 
 ### 2. Operator view (Master)
 
-- A read-only command on the Master, for example
-  `infraguard-master status`: every Agent with liveness, version, last
-  seen and current problems; `status <agent>` for one Agent's components
-  and recent changes.
-- Open problems and their alert state, so the admin can see and close
-  an incident (vision: the admin closes incidents).
-- A web UI is after 1.0.
+- A Master API with a command-line client: every Agent with liveness,
+  version, last seen and current problems; one Agent's components and
+  recent changes; incidents with acknowledge, close and silence (vision:
+  the admin closes incidents). The web UI reuses the same API.
+- Agent versions, so an admin sees which Agents are behind.
 
 Done when: an admin answers "which servers have a problem now, and since
-when?" without reading files as root.
+when?" and closes an incident without reading files as root.
 
-### 3. Per-server thresholds (Agent)
-
-- CPU, memory and disk thresholds settable in `agent.conf` (today they
-  are fixed in the package; only `SERVICES` can be set per server), kept
-  across upgrades like `SERVICES`, validated by the installer.
-
-Done when: one Agent alerts at 95% disk while the others keep 90%.
-
-### 3b. Application checks (Agent)
-
-Server health does not show whether the application on it works.
-
-- HTTP(S) and TCP checks per server in `agent.conf` (`APP_CHECKS`), run
-  by the Agent each diagnostic cycle, reported as the `applications`
-  component; each failing application is its own incident.
-- At most 10 checks per server; response body and outside checks come
-  after 1.0.
-
-Done when: stopping a web application on one server gives one CRITICAL
-and, after it starts, one RESOLVED naming that application.
-
-### 4. Encrypted transport (Agent and Master)
+### 3. Security (Agent and Master)
 
 - TLS between Agent and Master. Signatures already stop forged and
   replayed messages, but today everything, including the **enrollment
-  token**, crosses the network in clear text; a captured token lets
-  anyone enroll a rogue Agent while it is valid.
+  token**, crosses the network in clear text.
 - The Agent pins the Master's certificate at install; no public CA
-  needed. Plain HTTP stays available only as an explicit lab option.
+  needed. Plain HTTP stays only as an explicit lab option, and for
+  moving existing Agents over.
+- Single-use enrollment tokens; removing an Agent.
+- Signed releases: an Ed25519 release key kept off the Master and the
+  package server; installers check the signature instead of a SHA-256
+  pasted by hand, over HTTPS.
 
-Done when: a packet capture shows no readable message or token, and an
-Agent refuses a Master with a different certificate.
+Done when: a packet capture shows no readable message or token, an Agent
+refuses a Master with a different certificate, and an unsigned package
+is refused.
 
-### 5. Operations
+### 4. Thresholds and application checks (Agent)
+
+- CPU, memory and disk thresholds per server in `agent.conf`, kept
+  across upgrades, validated by the installer.
+- HTTP(S) and TCP checks per server (`APP_CHECKS`), reported as the
+  `applications` component; each failing application is its own
+  incident. At most 10 checks per server.
+
+Done when: one Agent alerts at 95% disk while the others keep 90%, and
+stopping a web application gives one CRITICAL and one RESOLVED naming
+it.
+
+### 5–6. Web UI, stages a and b (Master)
+
+Started only after step 3. A web process separate from the receiver,
+with admin login and an audit log, built on the step 2 API. Technology
+(Flask, a REST backend, PHP, ...) chosen when it starts.
+
+- Stage a (view): fleet status, incidents, charts. Needs a longer
+  history in a queryable store (for example SQLite).
+- Stage b (manage): acknowledge, close, silence, enroll and remove
+  Agents, alert settings (tokens write-only, using the 0.4.0 setup
+  module).
+
+### 7. Operations
 
 - Uninstall for the Agent and the Master (keep or remove data, chosen
-  explicitly).
-- Master backup and restore of the registry, keys and history, documented
-  and tested.
-- Load test: about 100 simulated Agents at default intervals against the
-  single-threaded receiver; record CPU, latency and rejected messages,
-  and decide whether the receiver needs to change before 1.0.
-- Master verified on AlmaLinux (SELinux enforcing) as well as Ubuntu.
+  explicitly; closes the firewall ports it opened).
+- Master backup and restore of the registry, keys (including TLS) and
+  history, documented and tested.
+- Load test: about 100 simulated Agents against the single-threaded
+  receiver; decide whether it needs to change.
+- Master upgrades: back up first; Master N accepts Agents N-1 and N-2;
+  alerts silenced during the upgrade.
 
-### 6. Release
+### 8. Web UI stage c: Agent updates
 
-- Support matrix (distributions, versions, Master and Agent pairing).
-- Release notes for 1.0 and an upgrade path from 0.3.x.
+- From the web UI, through the Master, a small root updater on each
+  Agent installs a signed InfraGuard release newer than the current
+  one, and nothing else. Off on each server until the admin enables it.
+  The first item of the actions stage; needs steps 3 and 7.
+
+### 9. Release
+
+- Support matrix, release notes and an upgrade path from 0.3.x.
 - Security review of the whole system.
 - A full lab pass of every 1.0 feature on all three Agent distributions
   and both Master distributions before tagging `agent-v1.0.0` and
@@ -144,10 +171,11 @@ Agent refuses a Master with a different certificate.
 
 ## After 1.0
 
-- Web UI, including a settings page for alert channels (after TLS and
-  admin login; it reuses the setup module of Master 0.4.0, with tokens
-  write-only).
-- More delivery channels (chat, paging).
+- Email and Slack channels, when needed (the reference build has an
+  email channel ready to bring in).
+- Ansible playbooks for Master installs and upgrades and first Agent
+  installs.
+- More delivery channels (paging).
 - External HTTP, DNS and TLS-certificate checks.
 - Correlation of related alerts.
 - Multiple Masters.

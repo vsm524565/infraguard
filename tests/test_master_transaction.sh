@@ -100,6 +100,8 @@ systemctl() {
             MOCK_ENABLED="true"
             ;;
         disable)
+            # A unit that was never installed cannot be disabled.
+            [[ "${MOCK_DISABLE_FAILS:-false}" == "true" ]] && return 1
             MOCK_ENABLED="false"
             ;;
         daemon-reload)
@@ -300,6 +302,38 @@ assert_true \
 assert_true \
     "Fresh service remains inactive and disabled" \
     test "$MOCK_ACTIVE:$MOCK_ENABLED" = false:false
+
+# 6b. A fresh installation that fails before the unit step (Master
+#     0.4.2, reference build D-M6-2): systemctl cannot disable a unit
+#     that does not exist, which is not a failed rollback.
+setup_fixture fresh-early-failure
+MOCK_LOAD_STATE="not-found"
+MOCK_ACTIVE="false"
+MOCK_ENABLED="false"
+begin_master_transaction
+mkdir -p "$MASTER_INSTALL_DIR"
+MOCK_DISABLE_FAILS="true"
+
+if rollback_master_transaction && [[ "$ROLLBACK_SUCCEEDED" == "true" ]]; then
+    pass "Early fresh failure: rollback complete although the unit never existed"
+else
+    fail "Early fresh failure: rollback complete although the unit never existed"
+fi
+
+setup_fixture fresh-early-failure-unit
+MOCK_LOAD_STATE="not-found"
+MOCK_ACTIVE="false"
+MOCK_ENABLED="false"
+begin_master_transaction
+mkdir -p "$(dirname "$MASTER_SYSTEMD_UNIT")"
+printf 'unit\n' > "$MASTER_SYSTEMD_UNIT"
+
+if ! rollback_master_transaction 2>/dev/null; then
+    pass "A unit that exists but cannot be disabled is still a failed rollback"
+else
+    fail "A unit that exists but cannot be disabled is still a failed rollback"
+fi
+MOCK_DISABLE_FAILS="false"
 
 # 7. A failed installation step triggers rollback once.
 setup_fixture automatic
