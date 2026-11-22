@@ -6,12 +6,19 @@ master/diagnostic_storage.py
 master/verification.sh
 master/fleet_liveness.sh
 master/fleet_liveness.py
+master/alert_config.py
+master/alert_telegram.py
+master/alert_engine.py
+master/infraguard_alerts.py
 
 master-installer/install.sh -> installer/install.sh
 installer/time_sync.sh
 packaging/systemd/infraguard-master.service -> systemd/infraguard-master.service
 packaging/systemd/infraguard-fleet-liveness.service -> systemd/infraguard-fleet-liveness.service
 packaging/systemd/infraguard-fleet-liveness.timer -> systemd/infraguard-fleet-liveness.timer
+packaging/systemd/infraguard-alerts.service -> systemd/infraguard-alerts.service
+packaging/systemd/infraguard-alerts.timer -> systemd/infraguard-alerts.timer
+packaging/infraguard-alerts -> bin/infraguard-alerts
 
 installer/time_sync.sh -> infraguard-time-sync/time_sync.sh
 packaging/systemd/infraguard-time-sync.service -> systemd/infraguard-time-sync.service

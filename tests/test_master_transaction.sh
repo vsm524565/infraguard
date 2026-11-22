@@ -47,6 +47,10 @@ report_installation_failure() { :; }
 # only, so the timer steps are replaced with no-ops here.
 stop_liveness_timer() { :; }
 restore_liveness_timer_state() { :; }
+# The alerting timer (Master 0.4.0) follows the same pattern; its
+# functions are exercised in test_master_alerting_install.sh.
+stop_alerts_timer() { :; }
+restore_alerts_timer_state() { :; }
 
 # Mock recovery functions already covered by dedicated suites.
 backup_external_runtime() {

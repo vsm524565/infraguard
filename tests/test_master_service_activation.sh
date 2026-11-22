@@ -38,6 +38,9 @@ MASTER_INSTALL_DIR="$WORK_DIR/infraguard-master"
 MASTER_LIVENESS_SERVICE_UNIT="$WORK_DIR/infraguard-fleet-liveness.service"
 MASTER_LIVENESS_TIMER_UNIT="$WORK_DIR/infraguard-fleet-liveness.timer"
 LIVENESS_SELINUX_ENTRYPOINT_PATTERN='/usr/local/lib/infraguard-master/master/fleet_liveness\.sh'
+MASTER_ALERTS_SERVICE_UNIT="$WORK_DIR/infraguard-alerts.service"
+MASTER_ALERTS_TIMER_UNIT="$WORK_DIR/infraguard-alerts.timer"
+MASTER_ALERTS_COMMAND="$WORK_DIR/infraguard-alerts"
 PACKAGE_MANAGER="dnf"
 TIME_SYNC_INSTALL_DIR="$WORK_DIR/infraguard-time-sync"
 
@@ -241,7 +244,8 @@ reset_selinux_mock
 if apply_selinux_labels &&
    grep -Fq "semanage fcontext --add --type bin_t $LIVENESS_SELINUX_ENTRYPOINT_PATTERN" "$SEL_LOG" &&
    grep -Fq "restorecon -R -F -- $MASTER_INSTALL_DIR $TIME_SYNC_INSTALL_DIR" "$SEL_LOG" &&
-   grep -Fq "$MASTER_LIVENESS_TIMER_UNIT" "$SEL_LOG"; then
+   grep -Fq "$MASTER_LIVENESS_TIMER_UNIT" "$SEL_LOG" &&
+   grep -Fq "$MASTER_ALERTS_TIMER_UNIT $MASTER_ALERTS_COMMAND" "$SEL_LOG"; then
     pass "Liveness rule added and installed files relabeled"
 else
     fail "Liveness rule added and installed files relabeled"

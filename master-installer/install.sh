@@ -14,7 +14,7 @@ export INFRAGUARD_STATE_DIR
 
 source "$SCRIPT_DIR/time_sync.sh"
 
-MASTER_VERSION="${MASTER_VERSION:-0.3.10}"
+MASTER_VERSION="${MASTER_VERSION:-0.4.0}"
 
 MASTER_USER="infraguard-master"
 MASTER_GROUP="infraguard-master"
@@ -57,10 +57,18 @@ MASTER_TIME_SYNC_UNIT="${INFRAGUARD_TIME_SYNC_UNIT_PATH:-/etc/systemd/system/inf
 MASTER_SYSTEMD_UNIT="${INFRAGUARD_MASTER_UNIT_PATH:-/etc/systemd/system/infraguard-master.service}"
 MASTER_LIVENESS_SERVICE_UNIT="${INFRAGUARD_LIVENESS_SERVICE_UNIT_PATH:-/etc/systemd/system/infraguard-fleet-liveness.service}"
 MASTER_LIVENESS_TIMER_UNIT="${INFRAGUARD_LIVENESS_TIMER_UNIT_PATH:-/etc/systemd/system/infraguard-fleet-liveness.timer}"
+# Alerting (Master 0.4.0): a timer-driven run and the admin command.
+MASTER_ALERTS_SERVICE_UNIT="${INFRAGUARD_ALERTS_SERVICE_UNIT_PATH:-/etc/systemd/system/infraguard-alerts.service}"
+MASTER_ALERTS_TIMER_UNIT="${INFRAGUARD_ALERTS_TIMER_UNIT_PATH:-/etc/systemd/system/infraguard-alerts.timer}"
+MASTER_ALERTS_COMMAND="${INFRAGUARD_ALERTS_COMMAND_PATH:-/usr/local/sbin/infraguard-alerts}"
+ALERTING_CONFIG_WAS_PRESENT="unknown"
 
-# Original state of the fleet liveness timer, restored on rollback.
+# Original state of the fleet liveness and alerting timers, restored on
+# rollback.
 LIVENESS_TIMER_WAS_ENABLED="unknown"
 LIVENESS_TIMER_WAS_ACTIVE="unknown"
+ALERTS_TIMER_WAS_ENABLED="unknown"
+ALERTS_TIMER_WAS_ACTIVE="unknown"
 
 # SELinux file-context rule for the liveness script that systemd starts
 # directly. See apply_selinux_labels() for why it must be bin_t.
@@ -177,6 +185,9 @@ backup_external_runtime() {
         "$MASTER_SYSTEMD_UNIT"
         "$MASTER_LIVENESS_SERVICE_UNIT"
         "$MASTER_LIVENESS_TIMER_UNIT"
+        "$MASTER_ALERTS_SERVICE_UNIT"
+        "$MASTER_ALERTS_TIMER_UNIT"
+        "$MASTER_ALERTS_COMMAND"
     )
 
     local file
@@ -235,6 +246,9 @@ restore_external_runtime() {
         "$MASTER_SYSTEMD_UNIT"
         "$MASTER_LIVENESS_SERVICE_UNIT"
         "$MASTER_LIVENESS_TIMER_UNIT"
+        "$MASTER_ALERTS_SERVICE_UNIT"
+        "$MASTER_ALERTS_TIMER_UNIT"
+        "$MASTER_ALERTS_COMMAND"
     )
 
     local file
@@ -956,6 +970,33 @@ begin_master_transaction() {
         LIVENESS_TIMER_WAS_ACTIVE="false"
     fi
 
+    # The alerting timer, the same way (absent before Master 0.4.0).
+    if systemctl is-enabled --quiet infraguard-alerts.timer 2>/dev/null; then
+        ALERTS_TIMER_WAS_ENABLED="true"
+    else
+        ALERTS_TIMER_WAS_ENABLED="false"
+    fi
+
+    if systemctl is-active --quiet infraguard-alerts.timer; then
+        ALERTS_TIMER_WAS_ACTIVE="true"
+    else
+        ALERTS_TIMER_WAS_ACTIVE="false"
+    fi
+
+    # alerting.conf holds the bot token: a failed fresh installation
+    # removes the file it created, never one that was already there.
+    if [[ -L "$MASTER_CONFIG_DIR/alerting.conf" ]]; then
+        log_error "Alerting configuration is a symlink."
+        return 1
+    elif [[ -f "$MASTER_CONFIG_DIR/alerting.conf" ]]; then
+        ALERTING_CONFIG_WAS_PRESENT="true"
+    elif [[ ! -e "$MASTER_CONFIG_DIR/alerting.conf" ]]; then
+        ALERTING_CONFIG_WAS_PRESENT="false"
+    else
+        log_error "Unsupported alerting configuration file type."
+        return 1
+    fi
+
     # Preserve the original configuration lifecycle.
     if [[ -L "$config_file" ]]; then
         log_error "Master configuration is a symlink."
@@ -1135,8 +1176,9 @@ rollback_master_transaction() {
 
     log_info "Beginning Master installation transaction rollback."
 
-    # Stop the timer first so no liveness run starts during recovery.
+    # Stop the timers first so no run starts during recovery.
     stop_liveness_timer || result=1
+    stop_alerts_timer || result=1
 
     # Stop the potentially activated new Master service.
     if [[ "$MASTER_SERVICE_WAS_INSTALLED" == "true" ]]; then
@@ -1194,10 +1236,21 @@ rollback_master_transaction() {
         fi
     fi
 
+    # Remove alerting configuration introduced by this installation.
+    if [[ "$ALERTING_CONFIG_WAS_PRESENT" == "false" ]]; then
+        if [[ -L "$MASTER_CONFIG_DIR/alerting.conf" ]]; then
+            log_error "Refusing to remove symlinked alerting configuration."
+            result=1
+        elif [[ -f "$MASTER_CONFIG_DIR/alerting.conf" ]]; then
+            rm -f -- "$MASTER_CONFIG_DIR/alerting.conf" || result=1
+        fi
+    fi
+
     # Reactivate the original service only after complete recovery.
     if (( result == 0 )); then
         restore_master_service_state || result=1
         restore_liveness_timer_state || result=1
+        restore_alerts_timer_state || result=1
     else
         log_error "Service restoration skipped: rollback incomplete."
     fi
@@ -1311,6 +1364,72 @@ save_time_sync_mode() {
 }
 
 
+# alerting.conf (Master 0.4.0) holds the alert channel settings,
+# including the Telegram bot token. A fresh file has no channel, so
+# nothing is sent until `infraguard-alerts setup` has run; an existing
+# file is kept as it is. root:infraguard-master 0640: the alerting
+# service reads it but cannot change it.
+create_default_alerting_config() {
+    local config_file="$MASTER_CONFIG_DIR/alerting.conf"
+    local staged
+
+    if [[ -L "$config_file" ]]; then
+        log_error "Alerting configuration path is a symlink."
+        return 1
+    fi
+
+    if [[ -f "$config_file" ]]; then
+        log_info "Alerting configuration already exists; kept."
+        return 0
+    fi
+
+    if [[ -e "$config_file" ]]; then
+        log_error "Unsupported alerting configuration file type."
+        return 1
+    fi
+
+    staged="$(mktemp "$MASTER_CONFIG_DIR/.alerting.conf.XXXXXXXX")" || return 1
+
+    if ! cat > "$staged" <<'ALERTING'
+# InfraGuard Master alerting (Master 0.4.0).
+# Change with: sudo infraguard-alerts setup
+# Holds a secret: keep owner root, group infraguard-master, mode 0640.
+
+# telegram, or empty for no notifications
+ALERT_CHANNELS=
+# first word of every notification
+ALERT_MASTER_NAME=
+# secret, from @BotFather; set by infraguard-alerts setup
+ALERT_TELEGRAM_TOKEN=
+# chat or group that receives the alerts
+ALERT_TELEGRAM_CHAT_ID=
+# seconds a WARNING must last before it is sent
+ALERT_WARNING_HOLD=600
+# seconds a CRITICAL must last before it is sent
+ALERT_CRITICAL_HOLD=0
+# seconds between reminders of an open problem; 0 = none
+ALERT_REMINDER_INTERVAL=86400
+# outside monitor pinged every run (https); empty = off
+ALERT_HEARTBEAT_URL=
+ALERTING
+    then
+        rm -f -- "$staged"
+        log_error "Failed to create alerting configuration."
+        return 1
+    fi
+
+    if ! chown "root:$MASTER_GROUP" "$staged" ||
+       ! chmod 0640 "$staged" ||
+       ! mv -- "$staged" "$config_file"; then
+        rm -f -- "$staged"
+        log_error "Failed to install alerting configuration."
+        return 1
+    fi
+
+    log_info "Default alerting configuration created (no channel yet)."
+}
+
+
 create_default_config() {
     # Preserve an existing regular configuration file.
 
@@ -1371,6 +1490,7 @@ install_systemd_unit() {
         "$unit_target" || return 1
 
     install_liveness_units || return 1
+    install_alerting_units || return 1
 
     systemctl daemon-reload || return 1
 
@@ -1405,6 +1525,40 @@ install_liveness_units() {
         "$MASTER_LIVENESS_TIMER_UNIT" || return 1
 
     log_info "Fleet liveness units installed."
+}
+
+
+# Install the alerting service, its timer and the infraguard-alerts
+# command for admins (Master 0.4.0).
+install_alerting_units() {
+    local unit_dir="$MASTER_INSTALL_DIR/systemd"
+    local command_source="$MASTER_INSTALL_DIR/bin/infraguard-alerts"
+    local source
+
+    for source in \
+        "$unit_dir/infraguard-alerts.service" \
+        "$unit_dir/infraguard-alerts.timer" \
+        "$command_source"
+    do
+        if [[ ! -f "$source" || -L "$source" ]]; then
+            log_error "Alerting file not found: $source"
+            return 1
+        fi
+    done
+
+    install -o root -g root -m 0644 \
+        "$unit_dir/infraguard-alerts.service" \
+        "$MASTER_ALERTS_SERVICE_UNIT" || return 1
+
+    install -o root -g root -m 0644 \
+        "$unit_dir/infraguard-alerts.timer" \
+        "$MASTER_ALERTS_TIMER_UNIT" || return 1
+
+    install -o root -g root -m 0755 \
+        "$command_source" \
+        "$MASTER_ALERTS_COMMAND" || return 1
+
+    log_info "Alerting units and command installed."
 }
 
 
@@ -1483,7 +1637,10 @@ apply_selinux_labels() {
         /etc/systemd/system/infraguard-master.service \
         /etc/systemd/system/infraguard-time-sync.service \
         "$MASTER_LIVENESS_SERVICE_UNIT" \
-        "$MASTER_LIVENESS_TIMER_UNIT" || return 1
+        "$MASTER_LIVENESS_TIMER_UNIT" \
+        "$MASTER_ALERTS_SERVICE_UNIT" \
+        "$MASTER_ALERTS_TIMER_UNIT" \
+        "$MASTER_ALERTS_COMMAND" || return 1
 
     receiver_label="$(stat -c '%C' -- "$receiver_file")" || return 1
 
@@ -1612,6 +1769,118 @@ restore_liveness_timer_state() {
     fi
 
     log_info "Original fleet liveness timer state restored."
+}
+
+
+# Enable the alerting timer and run it once straight away: the first run
+# proves the service works under its unit (user, state directory) and
+# records the problems that are open now. With no channel configured it
+# sends nothing.
+enable_alerts_timer() {
+    local timer="infraguard-alerts.timer"
+    local service="infraguard-alerts.service"
+
+    systemctl enable "$timer" || return 1
+    systemctl restart "$timer" || return 1
+
+    if ! systemctl is-active --quiet "$timer"; then
+        log_error "Alerting timer is not active."
+        return 1
+    fi
+
+    if ! systemctl start "$service"; then
+        log_error "First alerting run failed."
+        log_service_journal "$service"
+        return 1
+    fi
+
+    echo "Alerting timer enabled (every 30 s)."
+    log_info "Alerting timer enabled and first run succeeded."
+}
+
+
+stop_alerts_timer() {
+    local result=0
+
+    if systemctl is-active --quiet infraguard-alerts.timer; then
+        systemctl stop infraguard-alerts.timer || result=1
+    fi
+
+    if systemctl is-enabled --quiet infraguard-alerts.timer 2>/dev/null; then
+        systemctl disable infraguard-alerts.timer || result=1
+    fi
+
+    return "$result"
+}
+
+
+restore_alerts_timer_state() {
+    local result=0
+
+    case "$ALERTS_TIMER_WAS_ENABLED" in
+        true)  systemctl enable infraguard-alerts.timer || result=1 ;;
+        false) ;;
+        *)
+            log_error "Original alerting timer enable state is unknown."
+            return 1
+            ;;
+    esac
+
+    case "$ALERTS_TIMER_WAS_ACTIVE" in
+        true)  systemctl start infraguard-alerts.timer || result=1 ;;
+        false) ;;
+        *)
+            log_error "Original alerting timer active state is unknown."
+            return 1
+            ;;
+    esac
+
+    if (( result != 0 )); then
+        log_error "Alerting timer state restoration failed."
+        return 1
+    fi
+
+    log_info "Original alerting timer state restored."
+}
+
+
+# After a successful installation, offer to set up Telegram alerts. Only
+# on an interactive terminal, only when no channel is configured yet, and
+# never on upgrades that already have one; INFRAGUARD_ALERT_SETUP=no
+# skips it. The token is read by `infraguard-alerts setup` itself
+# (hidden, never on a command line, never in install.log). A setup that
+# does not finish never fails the installation.
+offer_alert_setup() {
+    local config_file="$MASTER_CONFIG_DIR/alerting.conf"
+    local answer=""
+
+    if grep -Eq '^ALERT_CHANNELS="?[a-z]' "$config_file" 2>/dev/null; then
+        return 0
+    fi
+
+    if [[ "${INFRAGUARD_ALERT_SETUP:-}" == "no" ]] || [[ ! -t 0 || ! -t 1 ]]; then
+        echo "Alerts are not set up yet. To get Telegram alerts, run: sudo infraguard-alerts setup"
+        return 0
+    fi
+
+    echo
+    read -r -p "Set up Telegram alerts now? [y/N] " answer || answer=""
+
+    case "$answer" in
+        y|Y|yes|YES)
+            if "$MASTER_ALERTS_COMMAND" setup; then
+                log_info "Telegram alert setup completed."
+            else
+                log_info "Telegram alert setup did not finish; alerting runs without a channel."
+                echo "Alerts are not set up. Run later: sudo infraguard-alerts setup"
+            fi
+            ;;
+        *)
+            echo "Skipped. Run later: sudo infraguard-alerts setup"
+            ;;
+    esac
+
+    return 0
 }
 
 
@@ -1844,6 +2113,9 @@ main() {
     run_step "Creating default configuration" \
         create_default_config || return $?
 
+    run_step "Creating alerting configuration" \
+        create_default_alerting_config || return $?
+
     run_step "Installing Master systemd unit" \
         install_systemd_unit || return $?
 
@@ -1855,6 +2127,9 @@ main() {
 
     run_step "Enabling fleet liveness timer" \
         enable_liveness_timer || return $?
+
+    run_step "Enabling alerting timer" \
+        enable_alerts_timer || return $?
 
     INSTALL_RESULT="SUCCESS"
     CURRENT_STEP=""
@@ -1869,6 +2144,8 @@ main() {
     echo "Configuration: $MASTER_CONFIG_DIR"
     echo "State: $MASTER_STATE_DIR"
     echo "Logs: $MASTER_LOG_DIR"
+
+    offer_alert_setup
 }
 
 main "$@"

@@ -161,6 +161,25 @@ The bootstrap verifies the package checksum, then invokes the packaged installer
 
 The Master installer takes the same time options as the Agent: `INFRAGUARD_TIME_SYNC` (`chrony` by default, or `existing` to keep the host's own synchronised time service; saved in `master.conf` as `TIME_SYNC_MODE`) and `INFRAGUARD_TIME_SERVERS` (chrony mode only). The Master's clock matters more than an Agent's: it rejects every Agent message more than 5 minutes away from its own time.
 
+### Alerts (Master 0.4.0 and later)
+
+The Master sends alerts to Telegram: a component that goes CRITICAL (at once) or stays WARNING for 10 minutes, a stopped monitored service, an Agent with no heartbeat for 5 minutes (alert after about 6), the receiver not answering, and each problem's return to OK. Design: `docs/architecture/alerting.md`.
+
+Before installing, in Telegram: create a bot with **@BotFather** (it gives a token; keep it private) and add the bot to the group that should receive the alerts. The Master needs outbound HTTPS to `api.telegram.org`.
+
+At the end of a first install on a terminal, the installer asks `Set up Telegram alerts now? [y/N]`. Setup reads the token without showing it, checks it with Telegram, lists the chats the bot can see after you send `/start@<bot>` in the group, sends a test message, and saves the settings only after you confirm it arrived. Upgrades and unattended installs never ask (`INFRAGUARD_ALERT_SETUP=no` skips the question), and a setup that does not finish never fails the installation: the Master then runs without notifications.
+
+| Command | Use |
+|---|---|
+| `sudo infraguard-alerts setup` | Set up or change the Telegram bot and group |
+| `sudo infraguard-alerts test` | Send one test message with the saved settings |
+| `sudo infraguard-alerts status` | List open problems and whether they were sent |
+| `journalctl -u infraguard-alerts` | What was sent, delivery failures, configuration errors |
+
+Settings are in `/etc/infraguard-master/alerting.conf` (root:infraguard-master, 0640; the bot token is never logged). Hold times, reminders and the optional outside heartbeat monitor (`ALERT_HEARTBEAT_URL`, an https URL pinged every 30 s, for example a Healthchecks check) are set there. The alerting state is in `/var/lib/infraguard-master/alerts/`.
+
+On the first run after installing, alerting opens incidents for whatever is wrong at that moment and sends them once; it does not replay older history. If a Telegram group is converted to a supergroup, its chat ID changes; the journal then names the new ID, and `infraguard-alerts setup` fixes it.
+
 ## Deployment Principles
 
 Do not manually extract production packages, copy production files, locate installers inside extracted archives, or restart the package HTTP servers.

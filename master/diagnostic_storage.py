@@ -6,8 +6,12 @@ Layout per Agent, under <state_dir>/diagnostics/<agent_id>/:
     history/YYYY-MM-DDTHH.jsonl  every result, one file per UTC hour,
                                  kept for `history_hours` (default 24)
     changes/YYYY-MM-DD.jsonl     results whose status differs from the
-                                 previous one, kept for `change_days`
-                                 (default 7)
+                                 previous one, or whose item states
+                                 differ (services: one state per
+                                 monitored service), kept for
+                                 `change_days` (default 7). The first
+                                 result of a component is recorded when
+                                 it is not OK.
     sequence                     highest message sequence stored, for
                                  Agents that number their diagnostics
                                  (protocol 2, Agent 0.3.11 and later)
@@ -37,6 +41,15 @@ ALLOWED_COMPONENTS = {
     "connectivity",
     "ports",
     "clock",
+}
+
+# Components that report several items, each in a metric with this
+# prefix (services: service_cron = RUNNING). Alerting keeps one incident
+# per item, so a change of any item is recorded even when the
+# component's overall status stays the same (Master 0.4.0).
+ITEM_PREFIXES = {
+    "services": "service_",
+    "applications": "app_",
 }
 
 HISTORY_FILE_FORMAT = "%Y-%m-%dT%H"
@@ -127,8 +140,7 @@ class DiagnosticStorage:
         # only. Its predecessor is unknown, so no change is recorded,
         # and it must not hide the newer result.
         if previous is None or not self._is_older(snapshot, previous):
-            if previous is not None:
-                self._record_state_change(agent_dir, previous, snapshot, now)
+            self._record_state_change(agent_dir, previous, snapshot, now)
 
             self._write_latest(latest_path, snapshot)
 
@@ -240,12 +252,42 @@ class DiagnosticStorage:
     # State changes (7 days)
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _items(result):
+        """Item states of a component that has items, else None."""
+        prefix = ITEM_PREFIXES.get(result.get("component"))
+
+        if prefix is None:
+            return None
+
+        metrics = result.get("metrics")
+
+        if not isinstance(metrics, dict):
+            return {}
+
+        return {
+            name[len(prefix):]: value
+            for name, value in metrics.items()
+            if name.startswith(prefix) and isinstance(value, str)
+        }
+
     def _record_state_change(self, agent_dir, previous, snapshot, now):
-        """Append a record when a component's status changes."""
-        previous_status = previous.get("result", {}).get("status")
+        """Append a record when a component's status or item states change.
+
+        `previous` is None for the first result of a component, which is
+        recorded only when it is not OK (a new Agent with a problem).
+        """
+        previous_result = previous.get("result", {}) if previous else {}
+        previous_status = previous_result.get("status")
         new_status = snapshot["result"].get("status")
 
-        if previous_status == new_status:
+        previous_items = self._items(previous_result) if previous else None
+        new_items = self._items(snapshot["result"])
+
+        if previous is None:
+            if new_status == "OK":
+                return
+        elif previous_status == new_status and previous_items == new_items:
             return
 
         changes_dir = agent_dir / "changes"
@@ -265,6 +307,10 @@ class DiagnosticStorage:
             "message_id": snapshot["message_id"],
             "metrics": snapshot["result"].get("metrics", {}),
         }
+
+        if new_items is not None:
+            change["previous_items"] = previous_items or {}
+            change["new_items"] = new_items
 
         if snapshot.get("delivery") == "delayed":
             change["delivery"] = "delayed"

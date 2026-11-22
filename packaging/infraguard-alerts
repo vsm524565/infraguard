@@ -1,0 +1,4 @@
+#!/bin/sh
+# InfraGuard Master alerting command (Master 0.4.0).
+# Installed as /usr/local/sbin/infraguard-alerts.
+exec /usr/bin/python3 /usr/local/lib/infraguard-master/master/infraguard_alerts.py "$@"
