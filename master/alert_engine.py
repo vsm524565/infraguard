@@ -49,6 +49,7 @@ GAP_THRESHOLD = 300         # report a gap longer than 5 minutes between runs
 BURST_LIMIT = 20            # more notifications in one run become a summary
 HISTORY_MONTHS = 3          # resolved incidents kept about 90 days
 RECEIVER_FAILURES = 2       # health checks in a row before alerting
+OFFLINE_AFTER = 300         # fleet liveness: offline 300 s after the last heartbeat
 
 SEND_BUDGET = 20            # seconds per run spent sending
 SEND_TIMEOUT = 10           # seconds per attempt
@@ -544,9 +545,36 @@ class AlertEngine:
         new_status = record.get("new_status")
 
         if new_status == "offline":
-            self._update(agent_id, "liveness", CRITICAL, "no heartbeat", when, False)
+            # The offline decision comes 300 s (plus up to one 30 s
+            # liveness run) after the last heartbeat. The incident starts
+            # at the last heartbeat, so "no heartbeat since" and the
+            # offline duration are right (lab, Master 0.4.0: both were
+            # about 5 minutes late).
+            self._update(agent_id, "liveness", CRITICAL, "no heartbeat",
+                         self._last_heartbeat(agent_id, when), False)
         elif new_status == "online":
             self._update(agent_id, "liveness", OK, "heartbeat", when, False)
+
+    def _last_heartbeat(self, agent_id, offline_at):
+        """Time of the heartbeat before an offline decision: last_seen
+        from the registry when it is not later than the decision (a later
+        one means the Agent has already come back), else the decision
+        minus 300 s. No lower bound: if fleet liveness itself was
+        stopped, the decision can come long after the last heartbeat."""
+        try:
+            record = json.loads((self.state_dir / "registry" / agent_id).read_text(encoding="utf-8"))
+            last_seen = epoch(record.get("last_seen"))
+        except (OSError, ValueError, AttributeError):
+            last_seen = None
+
+        if last_seen is not None and last_seen <= offline_at:
+            return last_seen
+
+        return offline_at - OFFLINE_AFTER
+
+    def _offline(self, agent_id):
+        return any(incident["agent_id"] == agent_id and incident["kind"] == "liveness"
+                   and incident["state"] == "open" for incident in self.incidents.values())
 
     def _apply_change(self, record):
         component = record.get("component")
@@ -801,9 +829,17 @@ class AlertEngine:
 
     def _notify(self, incident, event, text):
         """Queue a notification for an incident. False when it is not
-        sent (no channel, or the Agent is silenced): the incident then
-        stays un-notified and is sent once that changes."""
+        sent (no channel, the Agent is silenced, or it is offline): the
+        incident then stays un-notified and is sent once that changes.
+
+        While a server is offline, its OFFLINE alert says what matters;
+        new problems, escalations and reminders for its components wait
+        until it is back, and are sent then if still open."""
         if not self.settings.channels or self._silenced(incident["agent_id"]):
+            return False
+
+        if (event in ("open", "escalated", "reminder") and incident["kind"] != "liveness"
+                and self._offline(incident["agent_id"])):
             return False
 
         incident["seq"] += 1
