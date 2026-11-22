@@ -33,22 +33,13 @@ InfraGuard/
     ├── 11-roadmap.md
     └── 12-progress-tracker.md
 ```
-## Current Milestone
+## Current Status (November 22, 2026)
 
-InfraGuard v0.3.0 — Runtime Reliability.
+**Pilot, not production-ready.** Agent 0.3.13 and Master 0.4.2 are lab-verified, but Agent and Master still talk plain HTTP: the enrollment token and metrics can be read on the network. Run it only on a trusted network until the security step of the 1.0 plan is done.
 
-Completed:
-- Authenticated Agent-to-Master communication.
-- Eight-category diagnostic reporting and persistence.
-- Agent and Master systemd service integration.
-- Agent and Master installer transaction recovery.
-- SHA-256 verified Master bootstrap and deployment.
-- Controlled Agent and Master same-version upgrade acceptance.
+What works today:
+- Agents on Ubuntu, Debian and AlmaLinux (SELinux enforcing) collect nine diagnostics, sign every message, and keep status changes while the Master is unreachable.
+- Masters on Ubuntu and AlmaLinux (firewall opened by the installer) store results, track online/stale/offline, and send **Telegram alerts**: one alert and one resolved notice per problem, including results reported late after a Master outage. Setup is offered by the installer (`sudo infraguard-alerts setup | test | status`).
+- Transactional installers with rollback, reproducible SHA-256-verified packages.
 
-Current focus:
-- Automatic reboot recovery.
-- Process-failure recovery.
-- Log rotation and retention.
-- Bounded diagnostic history.
-
-Controlled remediation remains a future milestone.
+Next: the operator view (a Master API and command line), then security (TLS, enrollment, signed releases). The 1.0 plan, its order and what is deliberately left for later are in [`docs/11-roadmap.md`](docs/11-roadmap.md); progress is in [`docs/12-progress-tracker.md`](docs/12-progress-tracker.md).

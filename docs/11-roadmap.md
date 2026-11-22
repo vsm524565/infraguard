@@ -11,9 +11,11 @@ Master is down. The Master enrolls Agents, verifies signatures and
 sequences, tracks online/stale/offline, and records every status change.
 All 24 findings of the November 15 lab test are resolved.
 
-Since Master 0.4.0 the Master alerts on Telegram. It is still a pilot:
-traffic between Agent and Master is not encrypted, and the fleet can only
-be managed from the Master's command line. Version 1.0 closes those gaps.
+Since Master 0.4.0 the Master alerts on Telegram, and since 0.4.2 it
+also runs on AlmaLinux (firewall opened by the installer). It is still a
+pilot: traffic between Agent and Master is not encrypted, and the fleet
+can only be managed from the Master's command line. Version 1.0 closes
+those gaps.
 
 ## Completed (0.3.x)
 
@@ -59,6 +61,27 @@ passes the release gate below.
 
 Not in 1.0 unless needed sooner: email and Slack (Telegram is the only
 channel), Ansible playbooks (after the owner's Ansible course).
+
+### How software reaches servers
+
+- **Today:** each server runs the bootstrap (`install-agent.sh`,
+  `install-master.sh`) with the package URL and its SHA-256; installs
+  and upgrades are the same transactional installer. Fine for the lab
+  and a pilot, not for a fleet.
+- **Step 3:** signed releases (Ed25519 release key kept off the Master
+  and the package server) served over HTTPS; the bootstrap checks the
+  signature, so no SHA-256 is pasted by hand.
+- **Step 2:** the operator view shows each Agent's version, so outdated
+  Agents are visible.
+- **Step 7:** Master upgrades follow fixed rules: back up first; Master N
+  accepts Agents N-1 and N-2, so the Master is upgraded first and Agents
+  follow; alerts silenced during the upgrade.
+- **Step 8:** Agents are updated from the web UI through the Master, by a
+  small root updater that only installs a signed InfraGuard release
+  newer than the current one, off on each server until enabled.
+- **Later:** Ansible playbooks for Master installs and upgrades and first
+  Agent installs; native `.deb`/`.rpm` packages if an organisation needs
+  them.
 
 ### 0. Alerting (done)
 
