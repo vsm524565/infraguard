@@ -119,7 +119,12 @@ the return to OK. It is what the admin sees and closes.
   and end.
 - **While an Agent is offline**, its other incidents are left as they
   are (their state is unknown, not resolved); its notifications say
-  "server offline" rather than listing every component.
+  "server offline" rather than listing every component: new problems,
+  escalations and reminders for its components wait, and are sent when
+  it is back if still open (Master 0.4.1).
+- **An offline incident starts at the last heartbeat** (registry
+  `last_seen`), not at the offline decision 5 minutes later, so "no
+  heartbeat since" and the offline duration are right (Master 0.4.1).
 
 Storage under `/var/lib/infraguard-master/alerts/`:
 

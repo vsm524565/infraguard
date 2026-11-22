@@ -290,10 +290,43 @@ class IncidentTests(AlertingTestCase):
         self.event(T0 + 1000, "offline", "online")
         self.run_engine(T0 + 1010)
 
+        # No last_seen in the registry here: the last heartbeat is taken
+        # as 300 s before the offline decision.
         self.assertEqual(self.sent(), [
-            "lab-master [OFFLINE] infraguard-agent-ubuntu: no heartbeat since 00:06 UTC",
-            "lab-master [ONLINE] infraguard-agent-ubuntu: heartbeat back at 00:16 UTC (offline 10 min)",
+            "lab-master [OFFLINE] infraguard-agent-ubuntu: no heartbeat since 00:01 UTC",
+            "lab-master [ONLINE] infraguard-agent-ubuntu: heartbeat back at 00:16 UTC (offline 15 min)",
         ])
+
+    def test_offline_times_count_from_the_last_heartbeat(self):
+        registry = self.state / "registry" / AGENT
+        record = json.loads(registry.read_text())
+        record["last_seen"] = iso(T0 + 85)
+        registry.write_text(json.dumps(record))
+
+        self.event(T0 + 400, "stale", "offline")
+        self.run_engine(T0 + 410)
+        self.event(T0 + 1000, "offline", "online")
+        self.run_engine(T0 + 1010)
+
+        self.assertEqual(self.sent(), [
+            "lab-master [OFFLINE] infraguard-agent-ubuntu: no heartbeat since 00:01 UTC",
+            "lab-master [ONLINE] infraguard-agent-ubuntu: heartbeat back at 00:16 UTC (offline 15 min)",
+        ])
+
+    def test_component_alerts_wait_while_the_server_is_offline(self):
+        self.change(T0 + 60, "memory", "OK", "WARNING", {"usage_percent": "75"})
+        self.run_engine(T0 + 70)
+        self.event(T0 + 400, "stale", "offline")
+        self.run_engine(T0 + 700)  # WARNING hold over, but the server is offline
+
+        self.assertEqual([t.split(": ")[0] for t in self.sent()],
+                         ["lab-master [OFFLINE] infraguard-agent-ubuntu"])
+
+        self.event(T0 + 1000, "offline", "online")
+        self.run_engine(T0 + 1010)
+
+        self.assertEqual([t.split(" ")[1] for t in self.sent()],
+                         ["[OFFLINE]", "[ONLINE]", "[WARNING]"])
 
     def test_stale_alone_does_not_alert(self):
         self.event(T0 + 150, "online", "stale")
