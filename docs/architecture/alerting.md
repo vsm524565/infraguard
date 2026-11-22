@@ -310,7 +310,11 @@ The Master cannot report its own outage. Three cases:
 | D6 | Release order, below | Decided |
 | D7 | Application checks (HTTP and TCP) in version 1.0 | Decided |
 
-D6, release order:
+D6, release order (as decided November 20; steps 1–2 were built as
+planned, the rest is superseded by the 1.0 plan of November 22 in
+`docs/11-roadmap.md`: Master 0.4.1 and 0.4.2 became offline fixes and
+the AlmaLinux Master, email is outside 1.0, application checks are step
+4):
 
 1. **Agent 0.3.13:** monitored service STOPPED/FAILED makes services
    CRITICAL (D3).

@@ -68,27 +68,60 @@ Legend: `[x]` complete, `[-]` in progress, `[ ]` planned.
 - [x] Controlled logging — Agent 0.3.2/0.3.3: quiet success path, outage logged once at start and recovery, UTC timestamps, clean stop, service states sent as metrics instead of printed. Master 0.3.3: only failed requests logged plus a 10-minute summary per Agent; liveness logs only status changes.
 
 ## Planned
-Version 1.0 scope, order and completion criteria: `docs/11-roadmap.md`.
+Version 1.0 plan, decided November 22, 2026 ("security first"); scope,
+order and completion criteria in `docs/11-roadmap.md`. Each step brings
+in the reference build's tested work as reviewed PRs (option A).
+
+- [x] 0. Alerting with Telegram: Agent 0.3.13, Master 0.4.0, 0.4.1
+- [x] 1. AlmaLinux Master: Master 0.4.2
+- [ ] 2. Operator view, as a Master API and a command line (incidents, acknowledge, close, silence, Agent versions)
+- [ ] 3. Security: TLS with a pinned certificate, single-use enrollment tokens, remove-agent, signed releases over HTTPS
+- [ ] 4. Per-server thresholds and application checks (HTTP, TCP)
+- [ ] 5. Web UI stage a: view (fleet status, incidents, charts; admin login, audit log)
+- [ ] 6. Web UI stage b: manage (acknowledge, close, silence, enroll, remove, alert settings)
+- [ ] 7. Operations: uninstall, backup and restore, load test, Master upgrade rules
+- [ ] 8. Web UI stage c: Agent updates through a signed-release updater, off per server until enabled
+- [ ] 9. Release 1.0: support matrix, release notes, security review, full lab pass
+
+Not in 1.0 unless needed sooner: email and Slack (Telegram is the only
+channel; the reference build's email channel is ready to bring in),
+Ansible playbooks (after the owner's Ansible course).
+
+Releases so far in this plan:
 - [x] Master 0.4.2 (AlmaLinux Master, step 1 of the 1.0 plan): installs missing openssl/tar (installer and bootstrap); opens MASTER_PORT in firewalld or an active ufw (runtime and saved rules added separately, no reload; recorded in firewall-ports; closed again if the step fails; INFRAGUARD_FIREWALL=no skips it); a fresh install that fails before the unit step no longer reports its rollback as incomplete; commands in /usr/sbin. Adapted from the reference build (D-M5-2, D-M5-5, D-M6-1, D-M6-2). Verified November 22 on a fresh AlmaLinux 10.2 Master (.118, SELinux enforcing, firewalld on): port opened and recorded, no AVC denials, an Agent connected with no manual firewall step, Telegram alerts sent through `sudo infraguard-alerts setup`.
 - [x] Master 0.4.1: offline alerts give the time of the last heartbeat and the full offline duration (0.4.0 counted from the offline decision, about 5 minutes late); while a server is offline its component alerts wait and are sent when it is back if still open (design: "server offline rather than every component"). Both found by comparing with the reference build. Verified November 22: the OFFLINE alert for an Agent moved off .105 gave its last heartbeat time.
-- [ ] Agent 0.3.13 (alerting D3): a monitored service STOPPED or FAILED makes services CRITICAL; NOT_INSTALLED, starting, stopping or unreadable makes it WARNING; with `TIME_SYNC_MODE=existing` the default list leaves out the time service. Verified November 20 on all three Agents: stopping cron gave CRITICAL and starting it gave OK; Debian in existing mode reports only cron and sshd. Finding 25 (installer cannot return a server to the default service list): upgrade check documented, installer option later.
+- [x] Agent 0.3.13 (alerting D3): a monitored service STOPPED or FAILED makes services CRITICAL; NOT_INSTALLED, starting, stopping or unreadable makes it WARNING; with `TIME_SYNC_MODE=existing` the default list leaves out the time service. Verified November 20 on all three Agents: stopping cron gave CRITICAL and starting it gave OK; Debian in existing mode reports only cron and sshd. Finding 25 (installer cannot return a server to the default service list): upgrade check documented, installer option later.
 - [x] Master 0.4.0 (alerting with Telegram): change records per monitored service and for a first result that is not OK; `GET /api/v1/health`; `infraguard-alerts` timer every 30 s (incidents, hold times, flapping, reminders, silences, bursts as one summary, results reported late, gap report, receiver check, outside heartbeat, outbox with retries); Telegram setup offered by the installer and `infraguard-alerts setup|test|status`. 33 shell suites and 109 Python tests pass. Verified November 21–22 on Master .105 with all three Agents: one alert and one resolved notice each for a stopped service, a disk past 90%, an Agent offline, the receiver down; gap reports; a problem reported late after a 7-minute Master outage; token never logged. The lab found a CRITICAL dropped when it began and ended during a short Master outage (results under 5 minutes old, so not marked delayed); fixed before release: a problem that lasted its hold time is sent once with both times.
-- [ ] Alerting (Master), including the Master's own outage: Telegram first, email second. Design `docs/architecture/alerting.md` (D1–D7 decided November 20, 2026). Release order: Agent 0.3.13, Master 0.4.0 (Telegram), Master 0.4.1 (email), Agent 0.4.0 with Master 0.4.2 (application checks)
-- [ ] Operator view (read-only Master command)
-- [ ] Per-server thresholds (Agent)
-- [ ] Application checks: HTTP and TCP per server (Agent)
-- [ ] Encrypted transport (TLS, pinned Master certificate)
-- [ ] Operations: uninstall, Master backup and restore, load test, Master on AlmaLinux
-- [ ] 1.0 release: support matrix, release notes, security review, full lab pass
-- After 1.0: web UI, more channels, external checks, correlation, multiple Masters, controlled remediation
+- [x] Delayed results (finding 10): Master 0.3.10, Agent 0.3.11 and 0.3.12; see Lab Validation below.
 
 ## Current Milestone
 
-Runtime Reliability — complete (November 16, 2026). Next: Agent CPU cost (Agent 0.3.6) and receiver hardening (Master 0.3.5) done; service names (Agent 0.3.7) done; Agent version in the registry (Master 0.3.6) done; time-sync dependency (Agent 0.3.8 / Master 0.3.7) done. Fleet liveness single pass and Master time-sync opt-out (Master 0.3.9) done.
+Step 2 of the 1.0 plan: the operator view (November 22, 2026).
 
-Closing notes:
-- [x] Agent CPU cost measured at default intervals: 2.1% of one core (Ubuntu 26.04, Agent 0.3.5).
-- [x] Recovery backups (finding 14): only leftovers from the pre-November 12 installer; current installers remove their backups after success. Cleaned up by hand.
+Status: pilot, not production-ready (plain HTTP between Agent and
+Master). Released and tagged: Agent 0.3.13 (`agent-v0.3.13`), Master
+0.4.2 (`master-v0.4.2`). Findings 1–24 of the November 15 lab test are
+resolved or closed (14 without a code change, 17 lab-only); finding 25
+(installer cannot return a server to the default service list) is open
+with a documented workaround.
+
+Lab: Masters .105 (Ubuntu 24.04, main) and .118 (AlmaLinux 10.2,
+`infraguard-master-alma`, second Master for tests); Agents .103 (Ubuntu
+26.04), .20 (Debian 13), .104 (AlmaLinux 10.2). Every lab VM has the
+offline snapshot `pre-infraguard-complete`. Telegram: bot
+`@infragaurd_bot`, group "nfraGuard Lab".
+
+Open items outside the plan:
+- Replace the Telegram bot token (`/revoke` in @BotFather, then
+  `sudo infraguard-alerts setup` on .105 and .118): it was once sent over
+  plain HTTP to a lab stand-in by the reference build session.
+- Finding 25: an `INFRAGUARD_SERVICES=default` installer option.
+
+Earlier milestones: Runtime Reliability (complete November 16, 2026),
+then Agent CPU cost (0.3.6), receiver hardening (Master 0.3.5), service
+names (Agent 0.3.7), Agent version in the registry (Master 0.3.6),
+time-sync dependency (Agent 0.3.8 / Master 0.3.7), fleet liveness in one
+pass and Master time-sync opt-out (Master 0.3.9).
 
 ### Lab Validation — November 15, 2026
 
