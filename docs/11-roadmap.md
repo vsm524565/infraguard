@@ -144,7 +144,9 @@ Agent refuses a Master with a different certificate.
 
 ## After 1.0
 
-- Web UI.
+- Web UI, including a settings page for alert channels (after TLS and
+  admin login; it reuses the setup module of Master 0.4.0, with tokens
+  write-only).
 - More delivery channels (chat, paging).
 - External HTTP, DNS and TLS-certificate checks.
 - Correlation of related alerts.

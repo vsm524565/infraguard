@@ -892,6 +892,19 @@ class InfraGuardHandler(BaseHTTPRequestHandler):
         except json.JSONDecodeError:
             return None
 
+    def do_GET(self):
+        # Liveness check for the alerting service (Master 0.4.0): proves
+        # the receiver accepts and answers requests. It returns no data,
+        # so it needs no authentication.
+        if self.path == "/api/v1/health":
+            self.send_json(200, {"status": "ok"})
+            return
+
+        self.send_json(
+            404,
+            {"status": "error", "message": "Not found"},
+        )
+
     def do_POST(self):
 
         if self.path == "/api/v1/messages":

@@ -1,7 +1,10 @@
 # Alerting (version 1.0, item 1)
 
 Status: **agreed design**, November 20, 2026 (D1–D7 decided by the
-project owner). Implementation follows the release order in D6.
+project owner). Implementation follows the release order in D6: D3 in
+Agent 0.3.13; alerting with Telegram built in Master 0.4.0
+(`master/alert_engine.py`, `alert_telegram.py`, `alert_config.py`,
+`infraguard_alerts.py`), verified in the lab November 21–22, 2026.
 
 Roadmap: `docs/11-roadmap.md`.
 
@@ -139,7 +142,12 @@ timing out).
   once, but a notification is sent only if it is still open after the
   hold time for its severity: CRITICAL 0 s (at once), WARNING 10
   minutes, both configurable. A WARNING that resolves earlier sends
-  nothing and is kept in the history as "short".
+  nothing and is kept in the history as "short". A problem that lasted
+  at least its hold time but ended before a run could send it (for
+  example a CRITICAL during a Master outage under 5 minutes, whose
+  results are not marked delayed) is sent once with both times
+  ("... 04:52 to 04:54 UTC (2 min), already back to OK"); found in the
+  Master 0.4.0 lab test, where it was first dropped.
 - **Flapping.** An incident that reopens within 30 minutes of resolving
   reopens the same incident. After 3 reopenings in an hour, it is
   marked flapping: one "flapping" notification, then nothing until it
@@ -165,8 +173,8 @@ timing out).
 ### Telegram (first channel, D1)
 
 - The admin creates a bot with Telegram's @BotFather (gives a **bot
-  token**) and adds it to a chat or group (gives a **chat ID**).
-  `infraguard-alerts --test` sends one message to confirm both.
+  token**) and adds it to a chat or group (gives a **chat ID**). The
+  setup steps below turn those into a working channel.
 - Each notification is one HTTPS POST to
   `https://api.telegram.org/bot<token>/sendMessage` with `chat_id` and
   plain `text` (no Markdown or HTML, so a hostname or metric can never
@@ -175,6 +183,9 @@ timing out).
   `retry_after`, which the retry honours. HTTP 400 or 403 (wrong chat,
   bot removed from the group) is a configuration error: logged once as
   ERROR with Telegram's description, not retried every 30 s.
+- A basic group that Telegram upgrades to a supergroup gets a new chat
+  ID (`-100…`); Telegram then answers 400 with `migrate_to_chat_id`. The
+  error line names the new ID and says to run `infraguard-alerts setup`.
 - Messages are cut to Telegram's 4096-character limit.
 - The Master needs outbound HTTPS to `api.telegram.org`. Some networks
   block Telegram; the test command shows that at setup, not during an
@@ -333,9 +344,41 @@ ALERT_REMINDER_INTERVAL=86400    # 0 = no reminders
 ALERT_HEARTBEAT_URL=             # D4, empty = off
 ```
 
-The installer creates the file with no channel and keeps it on upgrades;
-`infraguard-alerts --test` sends one test notification on every
-configured channel.
+The installer creates the file with no channel and keeps it on upgrades.
+It is owned by root, group infraguard-master, mode 0640: the alerting
+service can read it but not change it.
+
+### Setup (decided November 20, 2026)
+
+The Telegram settings are entered when the Master is installed, not by
+editing the file:
+
+1. Before installing, the admin creates the bot with @BotFather and adds
+   it to the alert group (only possible by hand).
+2. After a successful install, on an interactive terminal and only when
+   no channel is configured yet, the installer asks
+   "Set up Telegram alerts now? [y/N]".
+3. `infraguard-alerts setup` then:
+   - reads the bot token without showing it (never on a command line,
+     never in `install.log`) and checks it with Telegram (`getMe`);
+   - asks the admin to send `/start@<bot>` in the group, then lists the
+     chats the bot can see, so the admin picks one instead of looking
+     up an ID;
+   - sends a test message and asks whether it arrived;
+   - only then saves `alerting.conf` atomically.
+4. Setup never makes the install fail: if Telegram cannot be reached or
+   the token is wrong, the Master runs with alerting off and the
+   installer prints how to run `infraguard-alerts setup` later.
+   Upgrades and unattended installs never ask.
+
+`infraguard-alerts setup` can be run again at any time to change the
+token or group; `infraguard-alerts test` sends one test message with the
+saved settings.
+
+A settings page in a web dashboard comes later, after encrypted
+transport and admin login (roadmap). The setup logic is one Python
+module that both the command and a future dashboard use; a dashboard
+will treat tokens as write-only (showing only their last characters).
 
 ## Tests
 

@@ -1,0 +1,30 @@
+[Unit]
+Description=InfraGuard Alerting Run
+Documentation=file:///usr/local/lib/infraguard-master/master/infraguard_alerts.py
+After=infraguard-master.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+User=infraguard-master
+Group=infraguard-master
+
+# Started through python3 (bin_t), like the receiver, so no SELinux
+# file-context rule is needed. Reads master.conf and alerting.conf
+# itself; the bot token is never put in the environment.
+ExecStart=/usr/bin/python3 /usr/local/lib/infraguard-master/master/infraguard_alerts.py run
+Environment=PYTHONUNBUFFERED=1
+
+# A run sends for at most 20 s (10 s per attempt) and checks the
+# receiver and the outside monitor with 5 s timeouts.
+TimeoutStartSec=120
+
+# Output lines (problems found, notifications sent, failures) at
+# "notice"; LogLevelMax=notice drops systemd's info-level
+# "Starting/Finished" lines written for every 30 s run.
+SyslogLevel=notice
+LogLevelMax=notice
+
+UMask=0027
+NoNewPrivileges=true
+PrivateTmp=true

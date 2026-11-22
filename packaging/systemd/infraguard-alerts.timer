@@ -1,0 +1,12 @@
+[Unit]
+Description=Run InfraGuard alerting every 30 seconds
+
+[Timer]
+# After fleet liveness (60 s after boot), then 30 s after each run
+# starts. A run still in progress is never started twice.
+OnBootSec=90s
+OnUnitActiveSec=30s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

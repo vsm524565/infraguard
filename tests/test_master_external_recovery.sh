@@ -17,6 +17,10 @@ MASTER_SYSTEMD_UNIT="$TEST_ROOT/systemd/master.service"
 # Absent before the first install of the fleet liveness timer (0.3.2).
 MASTER_LIVENESS_SERVICE_UNIT="$TEST_ROOT/systemd/fleet-liveness.service"
 MASTER_LIVENESS_TIMER_UNIT="$TEST_ROOT/systemd/fleet-liveness.timer"
+# Absent before the first install of alerting (Master 0.4.0).
+MASTER_ALERTS_SERVICE_UNIT="$TEST_ROOT/systemd/alerts.service"
+MASTER_ALERTS_TIMER_UNIT="$TEST_ROOT/systemd/alerts.timer"
+MASTER_ALERTS_COMMAND="$TEST_ROOT/sbin/infraguard-alerts"
 
 EXTERNAL_BACKUP_DIR=""
 EXTERNAL_BACKUP_READY="false"
@@ -119,6 +123,10 @@ grep -Fxq "ABSENT $MASTER_LIVENESS_SERVICE_UNIT" \
 grep -Fxq "ABSENT $MASTER_LIVENESS_TIMER_UNIT" \
     "$EXTERNAL_BACKUP_DIR/files.manifest"
 
+for alerting_file in "$MASTER_ALERTS_SERVICE_UNIT" "$MASTER_ALERTS_TIMER_UNIT" "$MASTER_ALERTS_COMMAND"; do
+    grep -Fxq "ABSENT $alerting_file" "$EXTERNAL_BACKUP_DIR/files.manifest"
+done
+
 cmp "$MASTER_TIME_SYNC_SCRIPT" \
     "$EXTERNAL_BACKUP_DIR$MASTER_TIME_SYNC_SCRIPT"
 
@@ -140,6 +148,12 @@ printf 'updated master unit\n' > "$MASTER_SYSTEMD_UNIT"
 # The upgrade also adds the fleet liveness units.
 printf 'new liveness service\n' > "$MASTER_LIVENESS_SERVICE_UNIT"
 printf 'new liveness timer\n' > "$MASTER_LIVENESS_TIMER_UNIT"
+
+# And the alerting units and command (Master 0.4.0).
+mkdir -p "$(dirname "$MASTER_ALERTS_COMMAND")"
+printf 'new alerts service\n' > "$MASTER_ALERTS_SERVICE_UNIT"
+printf 'new alerts timer\n' > "$MASTER_ALERTS_TIMER_UNIT"
+printf 'new alerts command\n' > "$MASTER_ALERTS_COMMAND"
 
 # Confirm the files actually changed.
 if cmp -s "$MASTER_TIME_SYNC_SCRIPT" \
@@ -176,6 +190,9 @@ cmp "$MASTER_SYSTEMD_UNIT" \
 # Units added by the failed upgrade must be removed again.
 [[ ! -e "$MASTER_LIVENESS_SERVICE_UNIT" ]]
 [[ ! -e "$MASTER_LIVENESS_TIMER_UNIT" ]]
+[[ ! -e "$MASTER_ALERTS_SERVICE_UNIT" ]]
+[[ ! -e "$MASTER_ALERTS_TIMER_UNIT" ]]
+[[ ! -e "$MASTER_ALERTS_COMMAND" ]]
 
 echo "PASS: All modified runtime files restored correctly."
 echo
