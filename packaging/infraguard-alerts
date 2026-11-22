@@ -1,4 +1,5 @@
 #!/bin/sh
 # InfraGuard Master alerting command (Master 0.4.0).
-# Installed as /usr/local/sbin/infraguard-alerts.
+# Installed as /usr/sbin/infraguard-alerts (Master 0.4.2; /usr/local/sbin
+# before, which sudo does not search on RHEL/AlmaLinux).
 exec /usr/bin/python3 /usr/local/lib/infraguard-master/master/infraguard_alerts.py "$@"
