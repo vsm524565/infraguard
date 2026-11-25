@@ -147,20 +147,20 @@ class Submission(unittest.TestCase):
         # Same probe ID, a different key: refused, nothing stored.
         other = Probe(self, self.master, register=False)
         result = other.submit(document(current_slot()))
-        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.returncode, 78)
         self.assertIn("(403): Probe authentication failed.", result.stderr)
         self.assertEqual(self.domains(), [])
 
     def test_unknown_probe_gets_the_same_answer(self):
         stranger = Probe(self, self.master, probe_id="stranger", register=False)
         result = stranger.submit(document(current_slot()))
-        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.returncode, 78)
         self.assertIn("(403): Probe authentication failed.", result.stderr)
 
     def test_probe_only_submits_its_domains(self):
         other = Probe(self, self.master, probe_id="other", domains=("example.com",))
         result = other.submit(document(current_slot()))
-        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.returncode, 78)
         self.assertIn("not assigned to vivekshyamm.com", result.stderr)
 
     def test_tampered_document_is_refused(self):
@@ -208,7 +208,7 @@ class Submission(unittest.TestCase):
     def test_removed_probe_is_refused(self):
         self.assertEqual(self.master.probes("remove", "local-1").returncode, 0)
         result = self.probe.submit(document(current_slot()))
-        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.returncode, 78)
 
     def test_backend_failure_means_retry(self):
         (self.master.state / "domain" / "domains").mkdir(parents=True)
@@ -326,7 +326,9 @@ class Chain(unittest.TestCase):
                                  "--now", now], capture_output=True, text=True, env=env,
                                 timeout=120, check=False)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("1 document(s) delivered", result.stderr)
+        # One document, or two when an hourly slot falls in the grace window.
+        self.assertRegex(result.stderr, r"INFO domain-dispatch: [12] document\(s\) delivered")
+        self.assertNotIn("ERROR", result.stderr)
         self.assertEqual(list((probe.dir / "state" / "domain" / "spool").glob("*.json")), [])
         status, body = domain_bridge.list_domains(master.state)
         [row] = body["domains"]

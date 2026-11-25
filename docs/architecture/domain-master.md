@@ -1,6 +1,6 @@
 # Domain monitoring on the Master
 
-Step 2 of the [domain-monitoring handover](domain-monitoring-handover.md). The probe host's spool delivers each [observation document](domain-observation-contract.md) to the Master. The Master authenticates it, validates it, stores it, and keeps current state and availability incidents. Notification work is queued for the existing Telegram path but not sent yet. That handover, the crontab entry and incident actions belong to the integration stage.
+Step 2 of the [domain-monitoring handover](domain-monitoring-handover.md). The probe host's spool delivers each [observation document](domain-observation-contract.md) to the Master. The Master authenticates it, validates it, stores it, and keeps current state and availability incidents. Notification work is queued, and the alert engine sends it through the existing Telegram path on its next run (every 30 s). The probe host is set up with [`install-probe.sh`](../../domain-monitor/install-probe.sh). The [lab test plan](domain-lab-test.md) verifies all of this on real machines.
 
 ```mermaid
 flowchart LR
@@ -15,7 +15,7 @@ flowchart LR
         backend --> pending[("notifications/pending/")]
         reads["domain_bridge list_domains / get_domain"] -->|"list, show"| backend
     end
-    pending -.->|"integration stage"| outbox["alerts/outbox/telegram"]
+    pending -->|"infraguard-alerts run"| outbox["alerts/outbox/telegram"]
 ```
 
 | Layer | File | Responsibility |
@@ -47,7 +47,7 @@ Copy `domain-probe.pub` to the Master and register it for its domains:
 sudo -u infraguard-master /usr/local/lib/infraguard-master/master/domain-probes.sh add local-1 --public-key domain-probe.pub --domain vivekshyamm.com
 ```
 
-The dispatcher uses the submitter once `INFRAGUARD_DOMAIN_SUBMITTER` points at `domain-submit.py`. Setting that in the crontab entry is part of the integration stage.
+`install-probe.sh` does all of the probe side in one step. It creates the `infraguard-probe` user, the programs in `/usr/local/lib/infraguard-domain-probe`, and the configuration and key in `/etc/infraguard-domain-probe`. It also writes the cron entry `/etc/cron.d/infraguard-domain-probe`, which runs the dispatcher every minute with the submitter set and logs through `logger -t infraguard-domain-probe`. The directories are separate from an Agent's `/etc/infraguard` and `/var/lib/infraguard`, so both can run on one machine. The manual steps above are what it automates.
 
 ## Submission and authentication
 
@@ -67,9 +67,9 @@ The dispatcher uses the submitter once `INFRAGUARD_DOMAIN_SUBMITTER` points at `
 | Reply | Submitter exit | Spool action |
 |---|---|---|
 | 200 `accepted`, `duplicate` or `ignored` (slot older than 48 h) | 0 | Delete |
-| 400, 403, 413 | 1 | Delete, log the reason |
+| 400, 413 (the document itself) | 1 | Delete, log the reason |
 | 408, 429, 5xx, no connection | 75 | Keep, retry next run |
-| Local problem: no key, bad URL | 78 | Keep, log an ERROR every run |
+| 403 (probe not registered, wrong key, domain not assigned, clock off), or a local problem: no key, bad URL | 78 | Keep, log an ERROR every run, until fixed or 24 h old |
 
 ## State and rules
 
@@ -92,6 +92,13 @@ Everything is under `/var/lib/infraguard-master/domain/`, written while holding 
 
 Writes go in this order: history, then incident and notification, then `current.json`. After a crash, a replay finds the incident already open or already recovered and does not repeat it. Only the history line can be duplicated.
 
+## Notifications
+
+Each alerting run (`infraguard-alerts run`, every 30 s) reads `domain/notifications/pending/` oldest first. It queues the entries with the Agent alerts, so they share the outbox, the Master name prefix, burst summaries, retries and the 24-hour delivery limit. A file is removed only after it is written to the outbox. A run that crashes in between finds it there by ID and does not queue it twice.
+
+- With no channel configured, or while every server is silenced (`*`), entries wait in the pending queue, which keeps at most 200. Silences for one Agent do not apply to domains.
+- An entry older than 24 hours when the engine first sees it is dropped with a WARN. An unreadable one is removed with an ERROR.
+
 ## Read routes
 
 `domain_bridge.list_domains(state_dir)` and `get_domain(state_dir, domain)` return the operator API's response shape (`api_version`, `error.code`). Each list row carries the four list columns: domain, primary HTTPS, endpoint issues, and the last observation with its probe label, plus freshness and the open incident. The detail adds every check with its evidence, freshness and next due time, certificate and registration expiry with the last lookup time, and open and recent incidents. They will be mounted as `GET /api/v1/operator/domains` and `GET /api/v1/operator/domains/{domain}` on the operator socket once that API is merged.
@@ -113,7 +120,6 @@ python3 -m unittest tests.test_domain_backend tests.test_domain_bridge -v
 
 ## Deferred
 
-- Sending the pending notifications through the Telegram outbox, and the crontab entry: integration stage.
 - Mounting the read routes on the operator socket: after `feature/operator-reads` is merged.
 - Incidents for other checks, such as certificate expiry at 30 and 7 days, the www certificate or DNS: later policy.
 - Acknowledge, silence and close actions.
