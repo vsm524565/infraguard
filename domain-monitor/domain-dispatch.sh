@@ -288,8 +288,9 @@ acquire_lock() {
 
 # dispatch_domain DOMAIN NOW_MINUTE: claim due slots and run the probe.
 dispatch_domain() {
-    local domain="$1" now_min="$2" i check first last count slot gap missed through
-    local -A due=()
+    local domain="$1" now_min="$2" i check first last count slot gap missed through next_time
+    local -a slot_checks=()
+    local -A due=() NEXT=()
     load_claims "$domain"
     # Each minute is evaluated once. A minute at or before the last one
     # evaluated (a second run, or the clock moving back) runs nothing.
@@ -329,6 +330,12 @@ dispatch_domain() {
             log WARN "$domain $check: $missed scheduled slot(s) since $(utc "$last") were not run (limit $GRACE_MINUTES min late); running $(utc "$slot")"
         due[$slot]+="${due[$slot]:+,}$check"
         CLAIM[$check]="$slot"
+        # The next three slots after this one, for the Master's staleness rule.
+        cron_scan "$TIMEZONE" $((slot + 60)) $((slot + PREVIEW_DAYS * 86400)) 3
+        NEXT[$slot|$check]=""
+        for next_time in "${CRON_MATCHES[@]}"; do
+            NEXT[$slot|$check]+="${NEXT[$slot|$check]:+,}$(utc "$next_time")"
+        done
     done
     # Claimed before running: a crash mid-run never repeats a slot.
     if ! save_claims "$domain"; then
@@ -340,6 +347,11 @@ dispatch_domain() {
     local out="$STATE_ROOT/.probe.out" err="$STATE_ROOT/.probe.err" rc
     for slot in $(printf '%s\n' "${!due[@]}" | sort -n); do
         probe_arguments "$domain" "$slot" "${due[$slot]}"
+        IFS=',' read -r -a slot_checks <<<"${due[$slot]}"
+        for check in "${slot_checks[@]}"; do
+            [[ -n "${NEXT[$slot|$check]}" ]] &&
+                PROBE_ARGS+=(--next-slots "$check=${NEXT[$slot|$check]}")
+        done
         timeout "$PROBE_TIMEOUT" "$PROBE" "${PROBE_ARGS[@]}" >"$out" 2>"$err"
         rc=$?
         if [[ $rc -eq 0 && -s "$out" ]]; then
@@ -372,6 +384,9 @@ flush_spool() {
         if ((rc == 75)); then
             spool_list
             log INFO "delivery unavailable; ${#SPOOL_FILES[@]} document(s) kept for the next run"
+        elif ((rc == 78)); then
+            spool_list
+            log ERROR "submitter configuration: ${SPOOL_LAST_ERROR:-exit 78}; ${#SPOOL_FILES[@]} document(s) kept"
         fi
     fi
     ((SPOOL_DROPPED > 0)) && log WARN "$SPOOL_DROPPED document(s) dropped by spool limits"

@@ -82,9 +82,12 @@ Files are written under a temporary name and renamed. The oldest are dropped fir
 |---|---|---|
 | `0` | Accepted | Delete, continue. |
 | `75`, or the timeout expires | Master unavailable | Stop. Keep this and the rest for the next run. |
+| `78` | The submitter's own configuration is broken | Stop. Keep everything and log an ERROR every run. |
 | Anything else | Refused | Delete, log the first 300 characters of standard error, continue. |
 
-Until the step 2 bridge exists, no submitter is configured and documents stay in the spool within these limits.
+The submitter is [`domain-submit.py`](../../domain-monitor/domain-submit.py) ([Master side](domain-master.md)). Without one, documents stay in the spool within these limits.
+
+Each probe run also gets `--next-slots` for every check it runs: the next three slots from the same schedule rules. The Master uses them to mark a check stale.
 
 ## Tests
 

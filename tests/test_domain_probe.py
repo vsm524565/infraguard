@@ -24,8 +24,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "domain-monitor"))
+sys.path.insert(0, str(ROOT / "master"))
 
-import observation_contract  # noqa: E402
+import domain_contract as observation_contract  # noqa: E402
 import parity  # noqa: E402
 
 PROBE = ROOT / "domain-monitor" / "domain-probe.sh"
@@ -326,6 +327,10 @@ class FixtureScenarios(unittest.TestCase):
                          ("2026-11-25T10:00:00Z", ["dns", "https", "tls"], 7, [DOMAIN]))
         self.assertEqual(rows(doc)["https", DOMAIN, LOCAL]["evidence"]["marker_found"], True)
         self.assertEqual(parity.primary_status(doc), "UP")
+        minutes = [f"2026-11-25T10:0{m}:00Z" for m in (1, 2, 3)]
+        self.assertEqual(doc["next_slots"], {
+            "dns": minutes, "https": minutes,
+            "tls": [f"2026-11-25T{h}:00:00Z" for h in (11, 12, 13)]})
 
     def test_every_scenario_is_tested(self):
         tested = {name[len("test_"):] for name in dir(self) if name.startswith("test_")}
@@ -353,6 +358,12 @@ class UsageErrors(unittest.TestCase):
             ["--probe-label", "has space"],
             ["--unknown"],
             ["--domain"],
+            ["--next-slots", "dns=2026-11-25T10:01:00Z"],
+            ["--slot", "2026-11-25T10:00:00Z", "--next-slots", "dns=2026-11-25T09:59:00Z"],
+            ["--slot", "2026-11-25T10:00:00Z", "--checks", "dns",
+             "--next-slots", "tls=2026-11-25T11:00:00Z"],
+            ["--slot", "2026-11-25T10:00:00Z", "--next-slots",
+             "dns=2026-11-25T10:01:00Z,2026-11-25T10:02:00Z,2026-11-25T10:03:00Z,2026-11-25T10:04:00Z"],
         ]
         for args in cases:
             with self.subTest(args=args):
@@ -371,7 +382,7 @@ class ContractValidator(unittest.TestCase):
         return {
             "schema": "infraguard.domain-observations", "schema_version": 1,
             "producer": {"name": "infraguard-domain-probe", "version": "0.1.0"},
-            "probe_label": "local", "config_revision": 3,
+            "probe_label": "local", "config_revision": 3, "next_slots": None,
             "domain": DOMAIN, "primary_endpoint": DOMAIN,
             "endpoints": [DOMAIN, WWW], "slot": "2026-11-25T10:00:00Z",
             "started_at": "2026-11-25T10:00:00Z", "finished_at": "2026-11-25T10:00:02Z",
@@ -396,6 +407,12 @@ class ContractValidator(unittest.TestCase):
         cases = {
             "unknown version": change(lambda d: d.update(schema_version=2)),
             "revision not an integer": change(lambda d: d.update(config_revision="3")),
+            "next slot not after slot": change(lambda d: d.update(
+                next_slots={"https": ["2026-11-25T09:59:00Z"]})),
+            "next slots for unrequested check": change(lambda d: d.update(
+                next_slots={"tls": ["2026-11-25T11:00:00Z"]})),
+            "next slots out of order": change(lambda d: d.update(
+                next_slots={"https": ["2026-11-25T10:02:00Z", "2026-11-25T10:01:00Z"]})),
             "extra field": change(lambda d: d.update(extra=1)),
             "slot not a minute": change(lambda d: d.update(slot="2026-11-25T10:00:05Z")),
             "finished before started": change(lambda d: d.update(finished_at="2026-11-25T09:59:59Z")),

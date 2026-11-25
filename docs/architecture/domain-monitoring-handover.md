@@ -24,11 +24,12 @@ Open Claude Code in the existing InfraGuard checkout and give it this prompt.
 | [Architecture](domain-monitoring.md) | Current watcher, target integration, operating policy, and local capacity testing. |
 | [Operator design flow](domain-monitoring-ui.md) | Screens, navigation, proposed API operations, and operator journeys. |
 | [Combined Domains prototype](../../work/domain-setup-flow.html) | Searchable monitoring list, domain setup, per-check cron overrides, optional bot, and detail view. Uses sample data and session-only state. |
-| [Observation contract, version 1](domain-observation-contract.md) and [validator](../../domain-monitor/observation_contract.py) | Defined (25 November). Shared by the probe and the future bridge. |
+| [Observation contract, version 1](domain-observation-contract.md) and [validator](../../master/domain_contract.py) | Defined (25 November). The Master bridge validates every submission with it. |
 | [Run-once Bash probe](../../domain-monitor/domain-probe.sh) | Implemented (25 November). Matches `watch.py` on 11 fixture scenarios and a live run. |
 | [Dispatcher, schedules and spool](domain-dispatch.md) | Implemented (25 November). Per-check cron schedules in the configured timezone, one probe run per domain and slot, a bounded spool, and a submitter interface for step 2. Step 1 is complete apart from installing the crontab entry, which belongs to the integration stage. |
 | [Fixture test](../../tests/test_domain_probe.py), [dispatcher test](../../tests/test_domain_dispatch.py) and [parity tool](../../domain-monitor/parity.py) | `python3 -m unittest tests.test_domain_probe tests.test_domain_dispatch` runs offline. The probe fixtures run in a private network namespace. `./domain-monitor/parity.py --live` compares the two programs against the real site. |
-| Master domain routes, storage, and Web UI | Proposed. Build and verify them in the sequence below. |
+| [Master ingestion, storage and incidents](domain-master.md) | Implemented (25 November). Signed probe submissions to `POST /api/v1/domain-results`, the Bash backend with deduplication, late data, availability incidents and freshness, and read functions in the operator API's shape. Notifications are queued, not sent. |
+| Operator socket routes, CLI, and Web UI | Proposed. The read routes are mounted once the operator API is merged. |
 
 From the repository root, run the baseline with Python 3, `dig`, `curl`, and outbound network access.
 

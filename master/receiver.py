@@ -2,6 +2,7 @@
 
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from diagnostic_storage import DiagnosticStorage, SequenceRejected
+import domain_bridge
 from pathlib import Path
 import json
 import os
@@ -836,14 +837,14 @@ class InfraGuardHandler(BaseHTTPRequestHandler):
 
         self.wfile.write(body)
 
-    def read_json_body(self):
+    def read_json_body(self, max_bytes=MAX_BODY_BYTES):
         """Return the parsed JSON body (None if it is not valid JSON).
 
         Returns BODY_REJECTED after replying 400/413 itself when the
         declared size is missing, invalid or too large.
 
         The body is only read once its declared size is known to be
-        within MAX_BODY_BYTES.
+        within max_bytes (MAX_BODY_BYTES unless a route allows more).
         """
         try:
             content_length = int(
@@ -852,14 +853,14 @@ class InfraGuardHandler(BaseHTTPRequestHandler):
         except ValueError:
             content_length = -1
 
-        if content_length > MAX_BODY_BYTES:
+        if content_length > max_bytes:
             # Do not read the body; close the connection after replying.
             self.close_connection = True
             self.send_json(
                 413,
                 {
                     "status": "rejected",
-                    "reason": f"Request body larger than {MAX_BODY_BYTES} bytes.",
+                    "reason": f"Request body larger than {max_bytes} bytes.",
                 },
             )
             return BODY_REJECTED
@@ -913,6 +914,10 @@ class InfraGuardHandler(BaseHTTPRequestHandler):
 
         if self.path == "/api/v1/enroll":
             self.handle_enrollment()
+            return
+
+        if self.path == "/api/v1/domain-results":
+            self.handle_domain_results()
             return
 
         self.send_json(
@@ -1062,6 +1067,24 @@ class InfraGuardHandler(BaseHTTPRequestHandler):
                 "message_type": message_type,
             },
         )
+
+    def handle_domain_results(self):
+        """Domain probe observations (docs/architecture/domain-master.md).
+
+        Authentication, validation and the backend call are in
+        domain_bridge; this method only reads the body and replies.
+        """
+        body = self.read_json_body(max_bytes=domain_bridge.MAX_BODY_BYTES)
+
+        if body is BODY_REJECTED:
+            return
+
+        if body is None:
+            self.send_json(400, {"status": "rejected", "reason": "Invalid JSON"})
+            return
+
+        status, response = domain_bridge.ingest(body, MASTER_STATE_DIR)
+        self.send_json(status, response)
 
     def handle_enrollment(self):
 

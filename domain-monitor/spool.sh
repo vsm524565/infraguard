@@ -13,8 +13,10 @@
 #   SPOOL_MAX_AGE seconds since a file was kept; the oldest go first;
 # - the submitter gets one document on standard input. Exit 0 means
 #   accepted (file deleted), 75 means try later (stop, keep the rest),
-#   anything else means refused (file deleted, reason logged). A
-#   submitter that runs longer than SPOOL_SUBMIT_TIMEOUT counts as 75.
+#   78 means the submitter's own configuration is broken (stop, keep
+#   everything, reason logged as an error), anything else means refused
+#   (file deleted, reason logged). A submitter that runs longer than
+#   SPOOL_SUBMIT_TIMEOUT counts as 75.
 #
 # File names are <kept epoch, 10 digits>-<microseconds, 16 digits>-<domain>.json,
 # so name order is the order in which they were kept.
@@ -30,6 +32,7 @@ SPOOL_DROPPED=0
 SPOOL_DELIVERED=0
 SPOOL_REFUSED=0
 SPOOL_LAST_REFUSAL=""
+SPOOL_LAST_ERROR=""
 
 spool_limits_valid() {
     [[ "$SPOOL_MAX_COUNT" =~ ^[1-9][0-9]{0,6}$ &&
@@ -97,7 +100,8 @@ spool_trim() {
 }
 
 # spool_flush SUBMITTER NOW: send kept files oldest first. Returns 0 when
-# the spool is empty afterwards, 75 when delivery should be retried later.
+# the spool is empty afterwards, 75 when delivery should be retried later,
+# 78 when the submitter is misconfigured (SPOOL_LAST_ERROR says why).
 spool_flush() {
     local submitter="$1" now="$2" file rc
     spool_trim "$now"
@@ -112,6 +116,10 @@ spool_flush() {
                 ;;
             75 | 124)
                 return 75
+                ;;
+            78)
+                SPOOL_LAST_ERROR="$(head -c 300 "$SPOOL_DIR/.submit.err" | tr '\n' ' ')"
+                return 78
                 ;;
             *)
                 SPOOL_LAST_REFUSAL="$(head -c 300 "$SPOOL_DIR/.submit.err" | tr '\n' ' ')"
