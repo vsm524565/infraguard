@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Fixture stand-in for dig. Answers from the JSON file named by IG_FAKE_DNS.
+
+Output imitates `dig +noall +comments +answer` (BIND 9.18+). The file maps
+name -> type -> {"status": ..., "answers": [...]} or {"no_reply": true}.
+Names and types not listed answer NOERROR with no records.
+"""
+
+import json
+import os
+import random
+import sys
+
+
+def main(argv):
+    name = record = None
+    args = iter(argv)
+    for arg in args:
+        if arg == "-q":
+            name = next(args)
+        elif arg == "-t":
+            record = next(args)
+    if not name or not record:
+        print("fake dig: needs -q NAME -t TYPE", file=sys.stderr)
+        return 1
+    with open(os.environ["IG_FAKE_DNS"], encoding="utf-8") as handle:
+        zone = json.load(handle)
+    name = name.lower().rstrip(".")
+    entry = zone.get(name, {}).get(record, {})
+    if entry.get("no_reply"):
+        print(";; communications error to 127.0.0.53#53: timed out")
+        print(";; no servers could be reached")
+        return 9
+    status = entry.get("status", "NOERROR")
+    answers = entry.get("answers", [])
+    print(";; Got answer:")
+    print(f";; ->>HEADER<<- opcode: QUERY, status: {status}, id: {random.randint(1, 65535)}")
+    print(f";; flags: qr rd ra; QUERY: 1, ANSWER: {len(answers)}, AUTHORITY: 0, ADDITIONAL: 1")
+    print()
+    print(";; OPT PSEUDOSECTION:")
+    print("; EDNS: version: 0, flags:; udp: 65494")
+    if answers:
+        print(";; ANSWER SECTION:")
+        for value in answers:
+            print(f"{name}.\t600\tIN\t{record}\t{value}")
+        print()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

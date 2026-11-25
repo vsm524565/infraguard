@@ -1,0 +1,25 @@
+{
+  "schema": "infraguard.domain-config",
+  "schema_version": 1,
+  "revision": 1,
+  "timezone": "UTC",
+  "probe_label": "local",
+  "domains": [
+    {
+      "domain": "vivekshyamm.com",
+      "include_www": true,
+      "marker": "Vivek Shyam",
+      "require_http_redirect": false,
+      "require_www_redirect": false,
+      "dkim_selectors": [],
+      "checks": {
+        "dns": {"enabled": true, "schedule": "* * * * *"},
+        "https": {"enabled": true, "schedule": "* * * * *"},
+        "tls": {"enabled": true, "schedule": "0 * * * *"},
+        "http": {"enabled": true, "schedule": "15 * * * *"},
+        "mail_dns": {"enabled": true, "schedule": "30 * * * *"},
+        "registration": {"enabled": true, "schedule": "0 9 * * *"}
+      }
+    }
+  ]
+}

@@ -1,0 +1,298 @@
+<style>
+#ig-setup{color-scheme:light dark;--bg:light-dark(#f2f6fa,#121b28);--paper:light-dark(#fff,#1d293b);--text:light-dark(#182941,#eaf0fa);--muted:light-dark(#52647e,#b6c4d9);--stroke:light-dark(#d8e1ed,#40506a);--accent:light-dark(#194e91,#bdd8ff);--selected:light-dark(#e4effe,#304965);--warn:light-dark(#8b4a0c,#ffcd98);background:var(--bg);color:var(--text);font:14px/1.5 system-ui,sans-serif;overflow-wrap:anywhere}
+#ig-setup *{box-sizing:border-box}
+#ig-setup header,#ig-setup main{padding:16px clamp(14px,4vw,32px)}
+#ig-setup header{background:var(--paper);border-bottom:1px solid var(--stroke)}
+#ig-setup h1,#ig-setup h2,#ig-setup p{margin:0}
+#ig-setup h1{font-size:clamp(22px,4vw,32px);letter-spacing:-.03em}
+#ig-setup h2{font-size:17px}
+#ig-setup .muted,#ig-setup small{color:var(--muted)}
+#ig-setup .warn{color:var(--warn)}
+#ig-setup [hidden]{display:none}
+#ig-setup ol{display:flex;gap:7px 20px;flex-wrap:wrap;padding:0;margin:14px 0;list-style:none;color:var(--muted)}
+#ig-setup li[aria-current=step]{color:var(--accent);font-weight:650}
+#ig-setup .panel{background:var(--paper);border:1px solid var(--stroke);border-radius:10px;padding:16px;margin:12px 0}
+#ig-setup label{display:block}
+#ig-setup button,#ig-setup input,#ig-setup select{font:inherit;color:inherit}
+#ig-setup button,#ig-setup input:not([type=checkbox]),#ig-setup select{border:1px solid var(--stroke);background:var(--paper);border-radius:6px;padding:7px 10px;max-width:100%}
+#ig-setup button.primary{background:var(--selected);color:var(--text)}
+#ig-setup input[name=domain],#ig-setup input[name=destination]{display:block;width:min(100%,360px);margin-top:4px}
+#ig-setup .row{display:grid;grid-template-columns:minmax(145px,1.4fr) minmax(135px,1fr) minmax(120px,1fr);gap:6px 12px;align-items:center;border-top:1px solid var(--stroke);padding:10px 0}
+#ig-setup .row:first-child{border:0}
+#ig-setup .row input[type=text]{width:100%}
+#ig-setup .actions{display:flex;gap:8px;margin-top:14px}
+#ig-setup .stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px}
+@media(max-width:550px){#ig-setup .row{grid-template-columns:1fr 1fr}#ig-setup .row>:first-child{grid-column:1/-1}}
+#ig-setup .fleet-tools{display:flex;justify-content:space-between;gap:12px;align-items:end;flex-wrap:wrap;margin-top:14px}
+#ig-setup .fleet-tools input{display:block;margin-top:4px;width:min(100%,280px)}
+#ig-setup .table-wrap{overflow-x:auto}
+#ig-setup table{border-collapse:collapse;width:100%;text-align:left;min-width:580px}
+#ig-setup th,#ig-setup td{padding:7px 6px}
+#ig-setup tbody tr+tr{border-top:1px solid var(--stroke)}
+#ig-setup .healthy{color:light-dark(#07603e,#9eefd1)}
+</style>
+<section id="ig-setup" aria-label="InfraGuard domain setup and dashboard">
+  <header><strong>InfraGuard</strong> <button type="button" data-fleet-link>Domains</button> <span class="muted">Sample data</span></header>
+  <main>
+    <p class="muted">Local probe · Interactive prototype</p>
+    <section data-fleet>
+      <h1>Domains</h1>
+      <p class="muted">Availability, endpoint issues, and expiry from the local probe</p>
+      <div class="fleet-tools">
+        <label>Search domains <input type="search" data-search placeholder="Search by domain name"></label>
+        <button type="button" class="primary" data-add>Add domain</button>
+      </div>
+      <div class="panel table-wrap">
+        <table aria-label="Monitored domains">
+          <thead><tr><th scope="col">Domain</th><th scope="col">Primary HTTPS</th><th scope="col">Endpoint issues</th><th scope="col">Last observation</th></tr></thead>
+          <tbody data-fleet-rows></tbody>
+        </table>
+      </div>
+      <p data-empty hidden role="status">No domains match your search.</p>
+    </section>
+    <ol aria-label="Setup progress" hidden>
+      <li aria-current="step">1. Domain</li><li>2. Check schedules</li><li>3. Notifications</li><li>4. Review</li><li>5. Monitoring</li>
+    </ol>
+    <form hidden>
+      <section data-step="0">
+        <h1>Add a domain</h1>
+        <div class="panel">
+          <label>Domain name <input name="domain" placeholder="example.com" required autocomplete="off" aria-describedby="ig-domain-hint"></label>
+          <small id="ig-domain-hint">Enter a public hostname without https:// or a path.</small>
+          <label><input name="www" type="checkbox" checked> Also check the www hostname</label>
+        </div>
+      </section>
+      <section data-step="1" hidden>
+        <h1>Choose check schedules</h1>
+        <p class="muted">Use InfraGuard’s defaults or set a different schedule for each component. Cron uses the local scheduler timezone.</p>
+        <div class="panel" data-rows></div>
+        <p class="muted">Apex HTTPS determines availability. Redirect behavior is observed by default.</p>
+      </section>
+      <section data-step="2" hidden>
+        <h1>Notifications</h1>
+        <div class="panel">
+          <label>Bot integration <select name="bot"><option value="">No bot</option><option value="telegram">Telegram</option></select></label>
+          <div data-bot hidden>
+            <p class="muted">Choose a configured bot connection in InfraGuard and enter the chat destination.</p>
+            <label>Chat destination <input name="destination" placeholder="Chat ID or approved destination"></label>
+            <label><input name="recovery" type="checkbox" checked> Notify on recovery</label>
+          </div>
+          <p>Monitoring works with or without bot notifications.</p>
+        </div>
+      </section>
+      <section data-step="3" hidden>
+        <h1>Review before saving</h1>
+        <div class="panel" data-review></div>
+        <p class="muted">Preview only. Saving here simulates activation.</p>
+      </section>
+      <section data-step="4" hidden>
+        <h1 data-domain></h1>
+        <div class="panel stats" data-status></div>
+        <div class="panel"><h2>Checks</h2><div data-results></div></div>
+        <button type="button" data-sample hidden>Show recorded pilot observation</button>
+        <button type="button" data-edit>Edit schedules</button>
+      </section>
+      <p data-error role="alert" class="warn"></p>
+      <div class="actions"><button type="button" data-back hidden>Back</button><button type="submit" class="primary" data-next>Continue</button></div>
+    </form>
+  </main>
+</section>
+<script>
+{
+  const root = document.getElementById('ig-setup');
+  const form = root.querySelector('form');
+  const fields = form.elements;
+  const find = (selector) => root.querySelector(selector);
+  const defaults = [
+    ['DNS resolution', '* * * * *', true],
+    ['Primary HTTPS and content', '* * * * *', true],
+    ['TLS certificate expiry', '0 * * * *', true],
+    ['HTTP redirects', '15 * * * *', true],
+    ['Mail and delegation DNS', '30 * * * *', true],
+    ['Registration expiry (RDAP)', '0 9 * * *', true]
+  ];
+  const evidence = [
+    'Apex and www resolved to 194.163.139.103',
+    '200 OK · 560 ms · content marker verified',
+    'Apex valid until 12 Feb 2027 · www hostname mismatch',
+    'Both hosts returned HTTP 200 over plain HTTP',
+    'SPF and DMARC present · review the repeated domain in an MX target',
+    'Registry expiry 26 Oct 2027'
+  ];
+  const presets = [
+    ['Every minute', '* * * * *'], ['Every 5 minutes', '*/5 * * * *'],
+    ['Every 15 minutes', '*/15 * * * *'], ['Hourly', '0 * * * *'], ['Daily at 09:00', '0 9 * * *']
+  ];
+  let step = -1;
+  let snapshot = [];
+  let sampled = false;
+  let activeDomain = null;
+  const monitors = new Map([
+    ['vivekshyamm.com', {
+      checks: defaults.map(([name, cron, enabled]) => ({name, cron, enabled})),
+      www: true, bot: '', destination: '', recovery: true, sampled: true
+    }]
+  ]);
+  const rows = defaults.map(([name, cron, enabled], index) => {
+    const row = document.createElement('div');
+    row.className = 'row';
+    row.innerHTML = '<label><input type="checkbox"> <span></span></label><label>Frequency<select></select></label><label>Cron<input type="text" spellcheck="false"></label>';
+    row.querySelector('span').textContent = name;
+    const toggle = row.querySelector('input[type=checkbox]');
+    const select = row.querySelector('select');
+    const input = row.querySelector('input[type=text]');
+    select.setAttribute('aria-label', name + ' frequency');
+    input.setAttribute('aria-label', name + ' cron');
+    toggle.checked = enabled;
+    toggle.disabled = index === 1;
+    select.add(new Option('InfraGuard default', cron));
+    for (const [label, value] of presets) select.add(new Option(label, value));
+    select.add(new Option('Custom cron', 'custom'));
+    input.value = cron;
+    select.addEventListener('change', () => { if (select.value !== 'custom') input.value = select.value; });
+    input.addEventListener('input', () => { select.value = 'custom'; });
+    toggle.addEventListener('change', () => { select.disabled = input.disabled = !toggle.checked; });
+    find('[data-rows]').append(row);
+    return {name, toggle, input, select};
+  });
+  fields.bot.addEventListener('change', () => { find('[data-bot]').hidden = !fields.bot.value; });
+  const domain = () => fields.domain.value.trim().toLowerCase();
+  function line(parent, label, value) {
+    const paragraph = document.createElement('p');
+    paragraph.textContent = label + ' · ' + value;
+    parent.append(paragraph);
+  }
+  function load(host, monitor) {
+    form.reset();
+    fields.domain.value = host;
+    fields.www.checked = monitor?.www ?? true;
+    fields.bot.value = monitor?.bot ?? '';
+    fields.destination.value = monitor?.destination ?? '';
+    fields.recovery.checked = monitor?.recovery ?? true;
+    find('[data-bot]').hidden = !fields.bot.value;
+    rows.forEach(({toggle, input, select}, index) => {
+      const [, cron, enabled] = defaults[index];
+      const check = monitor?.checks[index];
+      toggle.checked = check?.enabled ?? enabled;
+      input.value = check?.cron ?? cron;
+      input.disabled = select.disabled = !toggle.checked;
+      select.selectedIndex = input.value === cron ? 0 : select.options.length - 1;
+    });
+    snapshot = monitor?.checks ?? [];
+    sampled = monitor?.sampled ?? false;
+  }
+  function drawFleet() {
+    const body = find('[data-fleet-rows]');
+    const query = find('[data-search]').value.trim().toLowerCase();
+    body.replaceChildren();
+    for (const [host, monitor] of monitors) {
+      if (!host.includes(query)) continue;
+      const tr = body.insertRow();
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = host + ' →';
+      button.addEventListener('click', () => {
+        activeDomain = host;
+        load(host, monitor);
+        show(4);
+      });
+      tr.insertCell().append(button);
+      const availability = tr.insertCell();
+      availability.textContent = monitor.sampled ? 'Up' : 'Awaiting first observation';
+      availability.classList.toggle('healthy', monitor.sampled);
+      const issue = tr.insertCell();
+      issue.textContent = monitor.sampled && monitor.www ? 'www TLS mismatch' : '—';
+      issue.classList.toggle('warn', monitor.sampled && monitor.www);
+      tr.insertCell().textContent = monitor.sampled ? '23 Nov 2026 · Local probe' : 'No report yet · Local probe';
+    }
+    find('[data-empty]').hidden = body.rows.length !== 0;
+  }
+  function show(next) {
+    step = next;
+    find('[data-error]').textContent = '';
+    find('[data-fleet]').hidden = step !== -1;
+    form.hidden = step === -1;
+    find('ol').hidden = step === -1;
+    if (step === -1) {
+      drawFleet();
+      find('[data-search]').focus();
+      return;
+    }
+    for (const pane of root.querySelectorAll('[data-step]')) pane.hidden = Number(pane.dataset.step) !== step;
+    root.querySelectorAll('ol li').forEach((item, i) => {
+      if (i === step) item.setAttribute('aria-current', 'step');
+      else item.removeAttribute('aria-current');
+    });
+    find('[data-back]').hidden = step === 0 || step === 4;
+    find('[data-next]').hidden = step === 4;
+    find('[data-next]').textContent = step === 3 ? 'Save monitoring' : 'Continue';
+    if (step === 3) {
+      snapshot = rows.map(({name, toggle, input}) => ({name, enabled: toggle.checked, cron: input.value.trim()}));
+      const review = find('[data-review]');
+      review.replaceChildren();
+      line(review, 'Domain', domain() + (fields.www.checked ? ' + www' : ''));
+      for (const check of snapshot) line(review, check.name, check.enabled ? check.cron : 'Disabled');
+      line(review, 'Bot', fields.bot.value ? 'Telegram · ' + fields.destination.value.trim() + (fields.recovery.checked ? ' · Recovery on' : ' · Recovery off') : 'None');
+    }
+    if (step === 4) draw();
+    const heading = find('[data-step="' + step + '"] h1');
+    heading.tabIndex = -1;
+    heading.focus();
+  }
+  function draw() {
+    find('[data-domain]').textContent = domain();
+    const status = find('[data-status]');
+    const checks = find('[data-results]');
+    status.replaceChildren();
+    checks.replaceChildren();
+    line(status, 'Primary HTTPS', sampled ? 'Up' : 'Awaiting first observation');
+    line(status, 'Probe', sampled ? 'Local · recorded sample, 23 Nov 2026' : 'Local · awaiting first report');
+    line(status, 'Notifications', fields.bot.value ? 'Telegram selected' : 'No bot');
+    snapshot.forEach((check, index) => {
+      const useEvidence = sampled && check.enabled &&
+        (fields.www.checked || ![0, 2, 3].includes(index));
+      line(checks, check.name, !check.enabled ? 'Disabled' : check.cron + ' · ' + (sampled ? (useEvidence ? evidence[index] : 'No matching sample') : 'Pending'));
+    });
+    find('[data-sample]').hidden = sampled || domain() !== 'vivekshyamm.com';
+  }
+  form.addEventListener('submit', (event) => {
+    event.preventDefault();
+    let error = '';
+    if (step === 0 && !/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i.test(domain())) {
+      error = 'Enter a valid domain name, such as vivekshyamm.com.';
+    }
+    if (step === 0 && monitors.has(domain()) && activeDomain !== domain()) {
+      error = 'This domain is already monitored. Open it from the Domains list.';
+    }
+    if (step === 1 && rows.some(({toggle, input}) => toggle.checked &&
+      !/^[0-9*,/-]+(?:\s+[0-9*,/-]+){4}$/.test(input.value.trim()))) {
+      error = 'Enter five numeric cron fields for each enabled check.';
+    }
+    if (step === 2 && fields.bot.value && !fields.destination.value.trim()) error = 'Enter a chat destination or select No bot.';
+    if (error) find('[data-error]').textContent = error;
+    else if (step === 3) {
+      const host = domain();
+      monitors.set(host, {checks: snapshot, www: fields.www.checked, bot: fields.bot.value,
+        destination: fields.destination.value.trim(), recovery: fields.recovery.checked, sampled});
+      activeDomain = host;
+      find('[data-search]').value = '';
+      show(-1);
+    } else if (step < 3) show(step + 1);
+  });
+  find('[data-back]').addEventListener('click', () => show(activeDomain && step === 1 ? 4 : step - 1));
+  find('[data-fleet-link]').addEventListener('click', () => show(-1));
+  find('[data-search]').addEventListener('input', drawFleet);
+  find('[data-add]').addEventListener('click', () => {
+    activeDomain = null;
+    load('', null);
+    show(0);
+  });
+  find('[data-edit]').addEventListener('click', () => show(1));
+  find('[data-sample]').addEventListener('click', () => {
+    sampled = true;
+    monitors.get(activeDomain).sampled = true;
+    draw();
+  });
+  drawFleet();
+}
+</script>
