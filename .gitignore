@@ -26,3 +26,6 @@ packaging/build/
 packaging/dist/
 packaging/*.tar.gz
 packaging/repository/
+
+# Domain watcher results log: live DNS and site details, never committed
+domain-watch.jsonl
