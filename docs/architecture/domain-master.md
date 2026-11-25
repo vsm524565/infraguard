@@ -1,0 +1,121 @@
+# Domain monitoring on the Master
+
+Step 2 of the [domain-monitoring handover](domain-monitoring-handover.md). The probe host's spool delivers each [observation document](domain-observation-contract.md) to the Master. The Master authenticates it, validates it, stores it, and keeps current state and availability incidents. Notification work is queued for the existing Telegram path but not sent yet. That handover, the crontab entry and incident actions belong to the integration stage.
+
+```mermaid
+flowchart LR
+    subgraph probe["Probe host"]
+        spool[("spool/")] --> submit["domain-submit.py"]
+    end
+    submit -->|"POST /api/v1/domain-results, Ed25519 signed"| receiver
+    subgraph master["Master"]
+        receiver["receiver.py"] --> bridge["domain_bridge.py: authenticate, validate"]
+        bridge -->|"JSON on stdin"| backend["domain-backend.sh apply"]
+        backend --> state[("domain/ state files")]
+        backend --> pending[("notifications/pending/")]
+        reads["domain_bridge list_domains / get_domain"] -->|"list, show"| backend
+    end
+    pending -.->|"integration stage"| outbox["alerts/outbox/telegram"]
+```
+
+| Layer | File | Responsibility |
+|---|---|---|
+| Probe submitter | [`domain-monitor/domain-submit.py`](../../domain-monitor/domain-submit.py) | Signs one document and POSTs it. Its exit code tells the spool to delete, keep or retry. |
+| Receiver route | [`master/receiver.py`](../../master/receiver.py) | `POST /api/v1/domain-results`. Reads at most 256 KiB, then hands over to the bridge. |
+| Python bridge | [`master/domain_bridge.py`](../../master/domain_bridge.py) | Authentication, the [contract validator](../../master/domain_contract.py), domain assignment, bounded calls to fixed Bash commands, HTTP status codes. |
+| Bash backend | [`master/domain-backend.sh`](../../master/domain-backend.sh) | Deduplication, current state, history, incidents, pending notifications, read projections. |
+| Probe registry | [`master/domain-probes.sh`](../../master/domain-probes.sh) | `add`, `list`, `remove`, run by the Master administrator. |
+
+## Setting up a probe
+
+On the probe host, create `/etc/infraguard/domain-probe.conf`:
+
+```bash
+MASTER_URL=http://MASTER:8080
+PROBE_ID=local-1
+```
+
+Then create its key pair and print the public key:
+
+```bash
+sudo /path/to/domain-monitor/domain-submit.py init-key
+```
+
+Copy `domain-probe.pub` to the Master and register it for its domains:
+
+```bash
+sudo -u infraguard-master /usr/local/lib/infraguard-master/master/domain-probes.sh add local-1 --public-key domain-probe.pub --domain vivekshyamm.com
+```
+
+The dispatcher uses the submitter once `INFRAGUARD_DOMAIN_SUBMITTER` points at `domain-submit.py`. Setting that in the crontab entry is part of the integration stage.
+
+## Submission and authentication
+
+```json
+{"protocol": "infraguard.domain-results/1",
+ "probe_id": "local-1",
+ "timestamp": "2026-11-25T10:00:21Z",
+ "document": "{\"schema\": \"infraguard.domain-observations\", ...}",
+ "signature": {"algorithm": "Ed25519", "value": "<base64>"}}
+```
+
+- The probe signs `infraguard.domain-results/1|PROBE_ID|TIMESTAMP|DOCUMENT` with `openssl pkeyutl -rawin`, the same method as Agent messages. The document travels as a string, so the Master verifies exactly the bytes that were signed. No secret crosses the network, which matters while the Master is still plain HTTP.
+- The Master looks up `domain/probes/PROBE_ID.json` and verifies the signature with that public key. Probe identity therefore comes from the key, never from the document's `probe_label`. Unknown probes, removed probes and wrong keys all get the same 403 reply.
+- The signed timestamp must be within 300 seconds of the Master clock. A document kept in the spool for hours is signed again when it is sent, so this limits replay of a captured request, not late delivery. Within the window, a replay is caught as a duplicate.
+- The document must pass the contract validator (400 with up to 20 problems), and its domain must be one the probe is registered for (403).
+
+| Reply | Submitter exit | Spool action |
+|---|---|---|
+| 200 `accepted`, `duplicate` or `ignored` (slot older than 48 h) | 0 | Delete |
+| 400, 403, 413 | 1 | Delete, log the reason |
+| 408, 429, 5xx, no connection | 75 | Keep, retry next run |
+| Local problem: no key, bad URL | 78 | Keep, log an ERROR every run |
+
+## State and rules
+
+Everything is under `/var/lib/infraguard-master/domain/`, written while holding `domain/lock`:
+
+| Path | Content | Retention |
+|---|---|---|
+| `domains/D/current.json` | Latest rows per check, primary availability, and the deduplication index | Index entries 48 h |
+| `domains/D/history/DAY.jsonl` | Every accepted check result, marked `late` when older than current state | 7 days |
+| `domains/D/incidents/open/availability.json` | The open availability incident | Until recovery |
+| `domains/D/incidents/history/*.json` | Recovered incidents with their timeline | 90 days |
+| `notifications/pending/*.json` | `{label, text, created, domain, incident_id, event}`, the fields the Telegram outbox uses | 200 newest |
+
+- **Deduplication** is by probe, check and slot. A replayed slot changes nothing, so it cannot repeat an incident transition.
+- **Late data:** a check whose slot is older than the stored one goes to history only. Current state and incident counting use only the newest slot.
+- **Primary availability** uses the `watch.py` rule on the apex `https` rows. DOWN means no address passed. DEGRADED means some passed, or the apex certificate warns. UP means everything passed. When the slot has no `tls` result, the stored one is used.
+- **Availability incident:** it opens after 3 consecutive DOWN primary slots, with those slots as evidence and an `opened` notification. A newer UP or DEGRADED slot recovers it, with a timeline entry and a `recovered` notification. A later failure opens a new incident. Incident IDs are `DOMAIN:availability:SINCE_EPOCH`.
+- **Freshness** is worked out when state is read, not by a timer. Each check stores the next three slots the probe's schedule will run it in (`next_slots`). The check becomes `stale` 2 minutes after the third has passed without a newer result. Without `next_slots`, freshness is `unknown`. A domain's freshness follows its `https` check. The last outcome and its time stay visible while stale.
+- The backend refuses slots more than 10 minutes in the future and ignores slots older than 48 hours.
+
+Writes go in this order: history, then incident and notification, then `current.json`. After a crash, a replay finds the incident already open or already recovered and does not repeat it. Only the history line can be duplicated.
+
+## Read routes
+
+`domain_bridge.list_domains(state_dir)` and `get_domain(state_dir, domain)` return the operator API's response shape (`api_version`, `error.code`). Each list row carries the four list columns: domain, primary HTTPS, endpoint issues, and the last observation with its probe label, plus freshness and the open incident. The detail adds every check with its evidence, freshness and next due time, certificate and registration expiry with the last lookup time, and open and recent incidents. They will be mounted as `GET /api/v1/operator/domains` and `GET /api/v1/operator/domains/{domain}` on the operator socket once that API is merged.
+
+| Case | Status |
+|---|---|
+| Unknown domain | 404 `not_found` |
+| Malformed domain | 400 `invalid_request` |
+| State cannot be read | 503 `state_unavailable`. This is different from a stale probe, which is a 200 with `freshness: stale`. |
+
+## Tests
+
+```bash
+python3 -m unittest tests.test_domain_backend tests.test_domain_bridge -v
+```
+
+- `tests.test_domain_backend` covers every pilot acceptance check in the handover using synthetic documents that pass the contract.
+- `tests.test_domain_bridge` runs a real receiver with real Ed25519 keys. It covers authentication failures, contract and size limits, the submitter's exit codes, probe registration and the read routes. It ends with dispatcher, spool, submitter, receiver and backend all chained together.
+
+## Deferred
+
+- Sending the pending notifications through the Telegram outbox, and the crontab entry: integration stage.
+- Mounting the read routes on the operator socket: after `feature/operator-reads` is merged.
+- Incidents for other checks, such as certificate expiry at 30 and 7 days, the www certificate or DNS: later policy.
+- Acknowledge, silence and close actions.
+- Flapping and reopen rules like the Agent alert engine has.
+- History is about 7 MB a day per domain at one result a minute. Measure that in the capacity test (step 5).

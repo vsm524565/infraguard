@@ -636,6 +636,7 @@ check_prerequisites() {
         getent
         systemctl
         flock
+        jq
     )
 
     local command
@@ -644,7 +645,8 @@ check_prerequisites() {
     # Tools a minimal image may lack (AlmaLinux minimal has no openssl
     # command) are installed from the distribution, as the Agent
     # installer does; anything else missing stops the installation.
-    local -A packages=([openssl]=openssl [curl]=curl [tar]=tar [flock]=util-linux)
+    # jq: the domain monitoring backend (master/domain-backend.sh).
+    local -A packages=([openssl]=openssl [curl]=curl [tar]=tar [flock]=util-linux [jq]=jq)
 
     for command in "${required_commands[@]}"; do
         command -v "$command" >/dev/null 2>&1 || missing+=("$command")

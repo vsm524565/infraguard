@@ -1,10 +1,10 @@
 """Validate InfraGuard domain observation documents, schema version 1.
 
 The Bash probe (domain-monitor/domain-probe.sh) produces these documents and
-the Master bridge accepts them. The rules are written out in
+the Master bridge (master/domain_bridge.py) accepts them. The rules are written out in
 docs/architecture/domain-observation-contract.md. Standard library only.
 
-    from observation_contract import validate
+    from domain_contract import validate
     problems = validate(document)   # [] when the document is valid
 """
 
@@ -29,7 +29,7 @@ TIME_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z")
 SLOT_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:00Z")
 
 ENVELOPE_KEYS = {"schema", "schema_version", "producer", "probe_label", "config_revision",
-                 "domain",
+                 "next_slots", "domain",
                  "primary_endpoint", "endpoints", "slot", "started_at",
                  "finished_at", "checks", "observations"}
 OBSERVATION_KEYS = {"check", "endpoint", "target", "outcome", "reason",
@@ -180,6 +180,23 @@ def validate(doc):
     if (not isinstance(checks, list) or not checks
             or checks != [c for c in CHECKS if c in checks] or len(set(checks)) != len(checks)):
         problems.append("checks: must be a non-empty list in canonical order")
+
+    next_slots = doc["next_slots"]
+    slot = _time(doc["slot"])
+    if next_slots is not None:
+        if not isinstance(next_slots, dict):
+            problems.append("next_slots: not an object or null")
+        else:
+            for check, times in next_slots.items():
+                if check not in (checks if isinstance(checks, list) else []):
+                    problems.append(f"next_slots.{check}: check was not requested")
+                    continue
+                parsed = [_time(t) for t in times] if isinstance(times, list) else [None]
+                if (not 1 <= len(parsed) <= 3 or None in parsed
+                        or any(not SLOT_RE.fullmatch(t) for t in times)
+                        or parsed != sorted(set(parsed))
+                        or (slot is not None and parsed[0] <= slot)):
+                    problems.append(f"next_slots.{check}: 1-3 whole minutes after slot, oldest first")
 
     observations = doc["observations"]
     if not isinstance(observations, list):

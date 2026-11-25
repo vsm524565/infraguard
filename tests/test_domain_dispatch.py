@@ -127,7 +127,11 @@ class Dispatch(unittest.TestCase):
         self.ws.write_config(config)
         self.ws.dispatch("2026-11-25T10:00:00Z")
         line = (self.ws.tmp / "calls").read_text()
-        for expected in ("--no-www", "--require-http-redirect", "--dkim-selector s1",
+        for expected in ("--next-slots dns=2026-11-25T10:01:00Z,2026-11-25T10:02:00Z,"
+                         "2026-11-25T10:03:00Z",
+                         "--next-slots tls=2026-11-25T11:00:00Z,2026-11-25T12:00:00Z,"
+                         "2026-11-25T13:00:00Z",
+                         "--no-www", "--require-http-redirect", "--dkim-selector s1",
                          "--dkim-selector s2", "--marker Vivek Shyam",
                          "--config-revision 4", "--probe-label local"):
             self.assertIn(expected, line)
@@ -283,6 +287,14 @@ class Spool(unittest.TestCase):
                       result.stderr)
         self.assertEqual(self.ws.delivered(), ["10:01"])
         self.assertEqual(self.ws.spool(), [])
+
+    def test_misconfigured_submitter_keeps_everything(self):
+        self.keep(0, 1)
+        (self.ws.tmp / "submit_rc").write_text("78\n")
+        result = self.ws.run("flush", "--now", "2026-11-25T10:01:30Z", submitter=True)
+        self.assertIn("ERROR domain-dispatch: submitter configuration: refused: bad document",
+                      result.stderr)
+        self.assertEqual(self.ws.spool(), ["10:00", "10:01"])
 
     def test_hanging_submitter_counts_as_unavailable(self):
         self.keep(0)

@@ -13,7 +13,7 @@
 set -uo pipefail
 export LC_ALL=C
 
-readonly PROBE_VERSION="0.1.0"
+readonly PROBE_VERSION="0.2.0"
 readonly SCHEMA="infraguard.domain-observations"
 readonly SCHEMA_VERSION=1
 readonly CANONICAL_CHECKS=(dns https tls http mail_dns registration)
@@ -50,6 +50,9 @@ Run domain checks once and print one JSON observation document.
   --require-www-redirect   www HTTPS must redirect to https://<domain>/
   --probe-label LABEL      Display label for this probe (default local)
   --config-revision N      Revision of the configuration this run used
+  --next-slots CHECK=T[,T[,T]]
+                           Next scheduled slots of CHECK after --slot,
+                           for the Master's staleness rule (repeatable)
   -h, --help               Show this help
 EOF
 }
@@ -72,6 +75,7 @@ REQUIRE_HTTP_REDIRECT=0
 REQUIRE_WWW_REDIRECT=0
 PROBE_LABEL="local"
 CONFIG_REVISION=""
+NEXT_SLOTS=()
 DKIM_SELECTORS=()
 
 need_value() {
@@ -90,6 +94,7 @@ while [[ $# -gt 0 ]]; do
         --require-www-redirect) REQUIRE_WWW_REDIRECT=1; shift ;;
         --probe-label) need_value "$@"; PROBE_LABEL="$2"; shift 2 ;;
         --config-revision) need_value "$@"; CONFIG_REVISION="$2"; shift 2 ;;
+        --next-slots) need_value "$@"; NEXT_SLOTS+=("$2"); shift 2 ;;
         -h | --help) usage; exit 0 ;;
         *) die_usage "unknown option: $1" ;;
     esac
@@ -146,6 +151,29 @@ fi
 CHECKS=()
 for check in "${CANONICAL_CHECKS[@]}"; do
     [[ -n "${WANTED[$check]:-}" ]] && CHECKS+=("$check")
+done
+
+# --next-slots: CHECK=T1[,T2[,T3]], each a whole minute after --slot,
+# oldest first, for a check this run performs.
+SLOT_EPOCH="$(date -u -d "$SLOT" '+%s')"
+declare -A NEXT_SEEN=()
+NEXT_LINES=""
+for entry in "${NEXT_SLOTS[@]}"; do
+    check="${entry%%=*}"
+    times="${entry#*=}"
+    [[ "$entry" == *=* && -n "${WANTED[$check]:-}" && -z "${NEXT_SEEN[$check]:-}" ]] ||
+        die_usage "--next-slots needs CHECK=TIME for a requested check, once per check"
+    NEXT_SEEN[$check]=1
+    IFS=',' read -r -a list <<<"$times"
+    [[ ${#list[@]} -ge 1 && ${#list[@]} -le 3 ]] || die_usage "--next-slots takes 1 to 3 times"
+    previous="$SLOT_EPOCH"
+    for t in "${list[@]}"; do
+        [[ "$t" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:00Z$ ]] &&
+            epoch="$(date -u -d "$t" '+%s' 2>/dev/null)" && ((epoch > previous)) ||
+            die_usage "--next-slots times must be whole UTC minutes after --slot, oldest first"
+        previous="$epoch"
+        NEXT_LINES+="$check"$'\t'"$t"$'\n'
+    done
 done
 
 ENDPOINTS=("$DOMAIN")
@@ -587,13 +615,17 @@ done
 FINISHED_AT="$(utc_now)"
 
 checks_json="$(printf '%s\n' "${CHECKS[@]}" | jq -R . | jq -cs .)"
+next_json="$(printf '%s' "$NEXT_LINES" | jq -Rn '
+    [inputs | select(. != "") | split("\t")]
+    | if length == 0 then null
+      else reduce .[] as [$c, $t] ({}; .[$c] += [$t]) end')"
 endpoints_json="$(printf '%s\n' "${ENDPOINTS[@]}" | jq -R . | jq -cs .)"
 jq -cs \
     --arg schema "$SCHEMA" --argjson version "$SCHEMA_VERSION" \
     --arg producer_version "$PROBE_VERSION" --arg label "$PROBE_LABEL" \
     --arg domain "$DOMAIN" --argjson endpoints "$endpoints_json" \
     --arg slot "$SLOT" --arg started "$STARTED_AT" --arg finished "$FINISHED_AT" \
-    --arg revision "$CONFIG_REVISION" \
+    --arg revision "$CONFIG_REVISION" --argjson next_slots "$next_json" \
     --argjson checks "$checks_json" '
     {schema: $schema, schema_version: $version,
      producer: {name: "infraguard-domain-probe", version: $producer_version},
@@ -602,4 +634,4 @@ jq -cs \
      domain: $domain, primary_endpoint: $domain,
      endpoints: $endpoints, slot: $slot,
      started_at: $started, finished_at: $finished,
-     checks: $checks, observations: .}' "$OBSERVATIONS" || exit 1
+     checks: $checks, next_slots: $next_slots, observations: .}' "$OBSERVATIONS" || exit 1

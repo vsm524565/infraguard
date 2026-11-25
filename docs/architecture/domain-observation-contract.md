@@ -1,6 +1,6 @@
 # Domain observation contract, version 1
 
-The Bash domain probe ([`domain-monitor/domain-probe.sh`](../../domain-monitor/domain-probe.sh)) writes one JSON document per run. The Python bridge validates the same document before it calls the Master backend. The validator lives in [`domain-monitor/observation_contract.py`](../../domain-monitor/observation_contract.py). Producer and consumer change together. A breaking change gets a new `schema_version`.
+The Bash domain probe ([`domain-monitor/domain-probe.sh`](../../domain-monitor/domain-probe.sh)) writes one JSON document per run. The Python bridge validates the same document before it calls the Master backend. The validator lives in [`master/domain_contract.py`](../../master/domain_contract.py). Producer and consumer change together. A breaking change gets a new `schema_version`.
 
 The probe reports facts. Primary availability, incidents, staleness, and notifications are worked out on the Master from these facts. The probe never decides them.
 
@@ -19,6 +19,7 @@ The probe reports facts. Primary availability, incidents, staleness, and notific
 | `slot` | string | Scheduled minute this run belongs to, `YYYY-MM-DDTHH:MM:00Z`. Part of the deduplication key. |
 | `started_at`, `finished_at` | string | When the run started and finished, UTC, `YYYY-MM-DDTHH:MM:SSZ`. |
 | `checks` | array of string | The checks that were asked for, in canonical order. |
+| `next_slots` | object or null | For each check in `checks`, up to three later slots in which the schedule runs it again, oldest first. The dispatcher fills it from the same schedule rules it dispatches with. The Master marks a check stale once the third has passed without a newer observation, so it needs no copy of the schedule. Null when the probe runs by hand: staleness is then unknown. |
 | `observations` | array | One entry per check result, described below. At most 64. |
 
 ## Observation
@@ -84,7 +85,7 @@ Trimmed from a fixture run of the pilot scenario.
 {
   "schema": "infraguard.domain-observations",
   "schema_version": 1,
-  "producer": {"name": "infraguard-domain-probe", "version": "0.1.0"},
+  "producer": {"name": "infraguard-domain-probe", "version": "0.2.0"},
   "probe_label": "local",
   "config_revision": 1,
   "domain": "vivekshyamm.com",
@@ -94,6 +95,8 @@ Trimmed from a fixture run of the pilot scenario.
   "started_at": "2026-11-25T10:00:00Z",
   "finished_at": "2026-11-25T10:00:02Z",
   "checks": ["https", "tls"],
+  "next_slots": {"https": ["2026-11-25T10:01:00Z", "2026-11-25T10:02:00Z", "2026-11-25T10:03:00Z"],
+                 "tls": ["2026-11-25T11:00:00Z", "2026-11-25T12:00:00Z", "2026-11-25T13:00:00Z"]},
   "observations": [
     {"check": "https", "endpoint": "vivekshyamm.com", "target": "127.0.0.1",
      "outcome": "PASS", "reason": "HTTP 200 with the expected marker",

@@ -35,7 +35,7 @@ log_error() { printf 'ERROR %s\n' "$1" >> "$LOG"; }
 echo "=== MISSING TOOLS ==="
 
 BIN="$WORK/bin"
-REQUIRED="id useradd groupadd install tar curl runuser python3 openssl sha256sum grep awk mktemp find getent systemctl flock"
+REQUIRED="id useradd groupadd install tar curl runuser python3 openssl sha256sum grep awk mktemp find getent systemctl flock jq"
 
 make_bin() {
     rm -rf "$BIN"
@@ -52,6 +52,7 @@ echo "\$*" >> "$WORK/dnf.log"
 case "\$*" in
     *openssl*) printf '#!/bin/sh\nexit 0\n' > "$BIN/openssl"; $(command -v chmod) +x "$BIN/openssl" ;;
     *tar*) printf '#!/bin/sh\nexit 0\n' > "$BIN/tar"; $(command -v chmod) +x "$BIN/tar" ;;
+    *jq*) printf '#!/bin/sh\nexit 0\n' > "$BIN/jq"; $(command -v chmod) +x "$BIN/jq" ;;
 esac
 EOF
     chmod +x "$BIN"/*
@@ -72,6 +73,19 @@ if run_prerequisites && [[ -x "$BIN/openssl" && -x "$BIN/tar" ]] &&
     pass "Missing openssl and tar installed with dnf"
 else
     fail "Missing openssl and tar installed with dnf"
+    cat "$WORK/prereq.out" "$WORK/dnf.log"
+fi
+
+# 1b — jq (domain monitoring backend) missing: installed with dnf.
+make_bin
+rm -f "$BIN/jq"
+
+if run_prerequisites && [[ -x "$BIN/jq" ]] &&
+   grep -q "install -y -q jq" "$WORK/dnf.log" &&
+   grep -q "Prerequisites: OK" "$WORK/prereq.out"; then
+    pass "Missing jq installed with dnf"
+else
+    fail "Missing jq installed with dnf"
     cat "$WORK/prereq.out" "$WORK/dnf.log"
 fi
 
