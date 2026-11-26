@@ -1,0 +1,184 @@
+# Operator API contract (version 1)
+
+Status: **read-only slice built** (roadmap step 2), not yet packaged or
+started by the installer. Writes (acknowledge, close, silence), the
+packaged service and the operator group follow in their own reviewed
+slices. Design: "operator, security and application checks" (roadmap steps 2–4, the design notes kept outside the repository).
+
+The CLI (`infraguard-operator`) and, later, the web UI use this contract;
+neither reads Master state files directly.
+
+| Code | File |
+|---|---|
+| Read projections | `master/operator_view.py` |
+| Socket server and routes | `master/operator_api.py` |
+| Command line | `master/infraguard_operator.py` |
+| Tests (synthetic state, temporary socket) | `tests/test_operator_view.py`, `tests/test_operator_api.py`, `tests/test_operator_cli.py`, fixtures in `tests/operator_fixtures.py` |
+
+## Transport and access
+
+- HTTP/1.1 with JSON over a **Master-local Unix socket**, never a network
+  port. Default path `/run/infraguard-master/operator.sock`
+  (`INFRAGUARD_OPERATOR_SOCKET` overrides it).
+- The socket is created with mode **0660**: only its owner and group can
+  connect. The group is **`infraguard-operator`**, a dedicated group
+  created by the Master installer (decided by the owner on 2026-11-25).
+  Its members can use the API and nothing else: they cannot read the
+  bot token in `alerting.conf` or the raw state files, which stay
+  limited to the `infraguard-master` service account. The later web UI's
+  service account joins this group; a read-only viewer group can be
+  added later because the API knows each caller's user ID. Set when the
+  service is packaged.
+- The server reads each caller's user ID from the socket
+  (`SO_PEERCRED`). The write slice records it in audit entries.
+- The socket's whole lifecycle (reclaiming a stale socket, bind, listen,
+  removal on exit) happens under an exclusive `flock` on
+  `operator.sock.lock`, held for the server's lifetime. A second
+  instance is refused before it looks at the socket ("already
+  running"), so concurrent starts have exactly one winner and a socket
+  that is bound but not yet listening is never taken for a stale one.
+  The kernel releases the lock when a process dies, even by `SIGKILL`,
+  so a crash never blocks the next start. The lock file is never
+  deleted; a symbolic link at its path is refused.
+- A socket left by a stopped server is replaced only when it is
+  demonstrably stale: connecting is refused by the kernel
+  (`ECONNREFUSED`). Any other probe failure (no permission, a full
+  backlog, a timeout) cannot rule out a live server, so the new server
+  refuses to start and leaves the path alone. A live socket also makes a
+  second server refuse to start, and any file that is not a socket is
+  never touched.
+- On exit a server removes only the socket it created (same device,
+  inode and change time), never one a replacement instance has put at
+  the path since.
+- One request at a time; 10 s per request; request targets over 2048
+  characters are refused.
+- The Agent receiver keeps its own listener and routes.
+
+## Responses
+
+All bodies carry `"api_version": "1"`. Timestamps are UTC,
+`YYYY-MM-DDTHH:MM:SSZ`. A value that is unknown is `null`, never omitted
+or guessed. Responses have `Cache-Control: no-store`.
+
+Errors:
+
+```json
+{"api_version": "1", "error": {"code": "not_found", "message": "Agent not found."}}
+```
+
+| Status | `code` | When |
+|---|---|---|
+| 400 | `invalid_request` | Malformed ID, limit, cursor or condition; unknown or repeated parameter. Limits are ASCII digits only; a cursor's fields must have the list's types |
+| 404 | `not_found` | Unknown Agent or incident, or no such endpoint |
+| 405 | `method_not_allowed` | Any method but GET (`Allow: GET`); this version is read-only |
+| 414 | `invalid_request` | Request target too long |
+| 503 | `state_unavailable` | Master state the answer needs exists but cannot be read: the state directory, the registry, an Agent's record or results, the alerting incidents or their history. Never reported as empty lists or as 404 |
+
+A directory that does not exist yet (nothing recorded) is empty, and a
+file removed while it is being read (a rotated log, an incident moved
+to history) is skipped. A directory or file that exists but cannot be
+read is 503.
+
+**Registry records fail closed.** A record at a valid Agent ID that
+cannot be read, is not JSON or is not a JSON object makes the fleet
+list and that Agent's detail 503 (the message names the Agent ID), so
+an enrolled server never disappears from an apparently complete view.
+Files whose names are not canonical Agent IDs (temporary files, the
+lock) are ignored, and an Agent with no record is 404. In incident
+lists the host name is only a label: a damaged record leaves it `null`
+there. Other damaged files (a result snapshot, a change-log line, an
+incident) are skipped.
+
+## Pagination
+
+Lists return `next_cursor` (`null` on the last page). Pass it back as
+`cursor` with the same parameters. `limit` is 1–500, default 100. The
+cursor encodes the position in the list's fixed order, so pages do not
+repeat or skip entries that existed before the first page was read.
+
+## Endpoints
+
+### `GET /api/v1/operator/agents?limit=&cursor=`
+
+Every enrolled Agent, ordered by host name (case-insensitive), then ID.
+
+| Field | Meaning |
+|---|---|
+| `agent_id` | UUID |
+| `hostname`, `agent_version` | As last reported; `null` if not known |
+| `liveness` | `online`, `stale`, `offline`, `never_seen` (enrolled, no heartbeat yet) or `unknown` |
+| `last_seen` | Last heartbeat; `null` for `never_seen` |
+| `enrolled_at` | Enrollment time |
+| `highest_severity` | `OK`, `WARNING` or `CRITICAL` over `problems` |
+| `problems` | `[{component, severity}]` from the latest results, plus `liveness` CRITICAL when offline |
+
+### `GET /api/v1/operator/agents/{agent_id}?changes=`
+
+The summary above, plus:
+
+- `components`: each component's latest result, with `status`,
+  `observed_at` (the Agent's measurement time), `delivery` (`live` or
+  `delayed`) and `metrics` (strings);
+- `recent_changes`: the newest status changes, newest first (`changes`
+  1–100, default 20), with `component`, `previous_status`, `new_status`,
+  `observed_at`, `recorded_at`, `delivery` and, for services, `items`.
+
+### `GET /api/v1/operator/incidents?condition=&limit=&cursor=`
+
+Incidents newest first (by when the condition started). `condition` is
+`active` (default), `recovered` (recently recovered, still held by the
+alert engine) or `all` (also the archived history, about 90 days).
+
+| Field | Meaning |
+|---|---|
+| `incident_id` | 32 lowercase hex characters |
+| `revision` | Changes whenever the incident changes; writes will require it |
+| `agent_id`, `hostname` | `master` / `Master` for the receiver check |
+| `component`, `item` | For example `services` and `cron`; `item` is `null` otherwise |
+| `severity`, `peak_severity` | Current and highest in this occurrence |
+| `summary` | Short text, for example `disk / at 93%` |
+| `condition` | `active` or `recovered` (the problem itself) |
+| `condition_since`, `recovered_at` | When it started; when it recovered (`null` while active) |
+| `lifecycle` | `open` or `acknowledged` (the operator's handling); `closed` comes with writes |
+| `silenced_until` | End of a notification silence covering this server, or `null` |
+| `notified`, `reported_late`, `flapping` | Alerting state |
+| `source` | `current` or `history` |
+
+Condition, lifecycle and silence are separate: closing an incident (with
+writes) will not hide a problem that is still active on the server.
+
+### `GET /api/v1/operator/incidents/{incident_id}`
+
+The fields above plus `timeline`: what the alerting state records about
+this occurrence (`first_started`, `condition_started`,
+`severity_changed`, `recovered`), oldest first. Operator actions join it
+with the write slice.
+
+## What is never returned
+
+Raw registry records (the Agent's public key, enrollment fields),
+alerting settings (the bot token), file paths, and anything not listed
+above. Every projection names its fields explicitly.
+
+## Command line
+
+```bash
+infraguard-operator agents [--limit N] [--cursor C] [--json]
+infraguard-operator agent AGENT_ID [--changes N] [--json]
+infraguard-operator incidents [--condition active|recovered|all] [--limit N] [--cursor C] [--json]
+infraguard-operator incident INCIDENT_ID [--json]
+```
+
+`--json` prints the API's answer unchanged (tested for parity). Exit
+status: 0 success, 1 the API returned an error, 2 usage, 3 the API could
+not be reached.
+
+## Not in this slice
+
+- Writes: acknowledge, close (with a reason), silence (with a bounded
+  expiry and a reason); each requires the incident's `revision` (409 when
+  stale), is serialized with the alert engine's lock and records the
+  caller's user ID.
+- The packaged `infraguard-operator` service and socket directory, the
+  `infraguard-operator` group (created by the installer, removed on
+  uninstall), and the launcher in `/usr/sbin`.
