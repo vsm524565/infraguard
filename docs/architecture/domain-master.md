@@ -47,6 +47,8 @@ Copy `domain-probe.pub` to the Master and register it for its domains:
 sudo -u infraguard-master /usr/local/lib/infraguard-master/master/domain-probes.sh add local-1 --public-key domain-probe.pub --domain vivekshyamm.com
 ```
 
+**Only `.com` domains are accepted in version 1.** A name must be lowercase, a single label before `.com` (1–63 letters, digits or hyphens, not starting or ending with a hyphen) and have no trailing dot: `vivekshyamm.com` is accepted; `www.vivekshyamm.com`, `example.org` and `example.co.uk` are refused. `www.<domain>` is still checked, as an endpoint of its domain. Other top-level domains need the same pattern widened, with tests, in every place that checks it: `master/domain_contract.py`, `master/domain_bridge.py`, `master/domain-backend.sh`, `master/domain-probes.sh`, `domain-monitor/domain-probe.sh`, `domain-monitor/domain-dispatch.sh`, `domain-monitor/install-probe.sh` and `domain-monitor/watch.py`.
+
 `install-probe.sh` does all of the probe side in one step. It creates the `infraguard-probe` user, the programs in `/usr/local/lib/infraguard-domain-probe`, and the configuration and key in `/etc/infraguard-domain-probe`. It also writes the cron entry `/etc/cron.d/infraguard-domain-probe`, which runs the dispatcher every minute with the submitter set and logs through `logger -t infraguard-domain-probe`. The directories are separate from an Agent's `/etc/infraguard` and `/var/lib/infraguard`, so both can run on one machine. The manual steps above are what it automates.
 
 ## Submission and authentication
