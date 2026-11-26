@@ -176,6 +176,14 @@ class Submission(unittest.TestCase):
         self.assertEqual(status, 403)
         self.assertIn("timestamp", body["reason"])
 
+    def test_stale_request_never_reaches_openssl(self):
+        old = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 600))
+        body = self.probe.signed(json.dumps(document(current_slot())), stamp=old)
+        with patch.object(domain_bridge, "verify_signature") as verify:
+            status, _ = domain_bridge.ingest(body, self.master.state)
+        self.assertEqual(status, 403)
+        verify.assert_not_called()
+
     def test_document_outside_the_contract_is_refused(self):
         doc = document(current_slot())
         doc["observations"][0]["outcome"] = "UP"
