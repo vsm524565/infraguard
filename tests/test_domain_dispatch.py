@@ -31,6 +31,8 @@ while [[ $# -gt 0 ]]; do
     case "$1" in --slot) slot="$2"; shift ;; --checks) checks="$2"; shift ;; esac
     shift
 done
+# An orphan left running, like an openssl from a probe that timed out.
+[[ -f "$dir/orphan" ]] && { sleep 5 & }
 rc="$(cat "$dir/probe_rc" 2>/dev/null || echo 0)"
 [[ "$rc" == 0 ]] || { echo "probe broke" >&2; exit "$rc"; }
 printf '{"slot":"%s","checks":"%s"}\n' "$slot" "$checks"
@@ -197,6 +199,14 @@ class Dispatch(unittest.TestCase):
         # The grace window picks the slot up on the next run.
         self.ws.dispatch("2026-11-25T10:02:00Z")
         self.assertEqual(self.ws.calls(), [("10:02", "dns,https")])
+
+    def test_orphan_of_the_probe_does_not_hold_the_lock(self):
+        (self.ws.tmp / "orphan").touch()
+        self.ws.dispatch("2026-11-25T10:00:00Z")
+        self.ws.calls()
+        result = self.ws.dispatch("2026-11-25T10:01:00Z")
+        self.assertNotIn("previous run still active", result.stderr)
+        self.assertEqual(self.ws.calls(), [("10:01", "dns,https")])
 
     def test_probe_failure_is_logged_and_the_slot_stays_claimed(self):
         (self.ws.tmp / "probe_rc").write_text("1")

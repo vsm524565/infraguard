@@ -1673,16 +1673,25 @@ apply_selinux_labels() {
             "$LIVENESS_SELINUX_ENTRYPOINT_PATTERN" || return 1
     fi
 
-    restorecon -R -F -- \
-        "$MASTER_INSTALL_DIR" \
-        "$TIME_SYNC_INSTALL_DIR" \
-        /etc/systemd/system/infraguard-master.service \
-        /etc/systemd/system/infraguard-time-sync.service \
-        "$MASTER_LIVENESS_SERVICE_UNIT" \
-        "$MASTER_LIVENESS_TIMER_UNIT" \
-        "$MASTER_ALERTS_SERVICE_UNIT" \
-        "$MASTER_ALERTS_TIMER_UNIT" \
-        "$MASTER_ALERTS_COMMAND" || return 1
+    local label_paths=(
+        "$MASTER_INSTALL_DIR"
+        "$MASTER_SYSTEMD_UNIT"
+        "$MASTER_LIVENESS_SERVICE_UNIT"
+        "$MASTER_LIVENESS_TIMER_UNIT"
+        "$MASTER_ALERTS_SERVICE_UNIT"
+        "$MASTER_ALERTS_TIMER_UNIT"
+        "$MASTER_ALERTS_COMMAND"
+    )
+    local time_sync_path
+
+    # The time-sync files exist only in chrony mode. With TIME_SYNC_MODE=
+    # existing the installer has just removed them, and restorecon fails
+    # on a missing path, which used to roll back every such upgrade.
+    for time_sync_path in "$TIME_SYNC_INSTALL_DIR" "$MASTER_TIME_SYNC_UNIT"; do
+        [[ -e "$time_sync_path" ]] && label_paths+=("$time_sync_path")
+    done
+
+    restorecon -R -F -- "${label_paths[@]}" || return 1
 
     receiver_label="$(stat -c '%C' -- "$receiver_file")" || return 1
 

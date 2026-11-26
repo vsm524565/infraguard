@@ -279,9 +279,15 @@ prepare_state() {
         [[ -w "$STATE_ROOT/claims" && -w "$SPOOL_DIR" ]]
 }
 
+# Every child inherits fd 9, and an orphan of a killed probe (an openssl
+# or curl still running) would keep the lock and make every later run
+# skip. The probe and the submitter are started with fd 9 closed, and the
+# lock is released explicitly on exit, which also frees it from any
+# process substitution that is still finishing.
 acquire_lock() {
     exec 9>"$STATE_ROOT/dispatch.lock" || return 1
-    flock -n 9
+    flock -n 9 || return 1
+    trap 'flock -u 9 2>/dev/null' EXIT
 }
 
 # ---------------------------------------------------------------- commands
@@ -327,7 +333,7 @@ dispatch_domain() {
             missed=$((missed + ${#CRON_MATCHES[@]}))
         fi
         ((missed > 0)) &&
-            log WARN "$domain $check: $missed scheduled slot(s) since $(utc "$last") were not run (limit $GRACE_MINUTES min late); running $(utc "$slot")"
+            log WARN "$domain $check: $missed scheduled slot(s) since $(utc "$last") were not run; running only the newest, $(utc "$slot") (a slot runs at most $GRACE_MINUTES min late)"
         due[$slot]+="${due[$slot]:+,}$check"
         CLAIM[$check]="$slot"
         # The next three slots after this one, for the Master's staleness rule.
@@ -352,7 +358,7 @@ dispatch_domain() {
             [[ -n "${NEXT[$slot|$check]}" ]] &&
                 PROBE_ARGS+=(--next-slots "$check=${NEXT[$slot|$check]}")
         done
-        timeout "$PROBE_TIMEOUT" "$PROBE" "${PROBE_ARGS[@]}" >"$out" 2>"$err"
+        timeout "$PROBE_TIMEOUT" "$PROBE" "${PROBE_ARGS[@]}" >"$out" 2>"$err" 9>&-
         rc=$?
         if [[ $rc -eq 0 && -s "$out" ]]; then
             if spool_keep "$out" "$domain" "$(current_time)"; then

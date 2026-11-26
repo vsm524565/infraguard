@@ -113,13 +113,15 @@ $in[0] as $in | $incident[0] as $incident
          | primary_status($https; $tls; $d.primary_endpoint) as $status
          | primary_reason($https; $d.primary_endpoint; $status) as $reason
          | ($c.primary // {consecutive_failed: 0, failed_slots: [], last_success_slot: null}) as $prev
-         | (if $status == "DOWN"
-            then {consecutive_failed: ($prev.consecutive_failed + 1),
-                  failed_slots: (($prev.failed_slots + [{slot: $slot, reason: $reason}]) | .[-3:]),
-                  last_success_slot: $prev.last_success_slot}
-            else {consecutive_failed: 0, failed_slots: [], last_success_slot: $slot} end)
-           + {slot: $slot, status: $status, reason: $reason, received_at: $now,
-              probe_label: $d.probe_label} as $primary
+         # The sum is parenthesised before "as": jq 1.7 and earlier bind
+         # "as" to the last term only (here the second object).
+         | ((if $status == "DOWN"
+             then {consecutive_failed: ($prev.consecutive_failed + 1),
+                   failed_slots: (($prev.failed_slots + [{slot: $slot, reason: $reason}]) | .[-3:]),
+                   last_success_slot: $prev.last_success_slot}
+             else {consecutive_failed: 0, failed_slots: [], last_success_slot: $slot} end)
+            + {slot: $slot, status: $status, reason: $reason, received_at: $now,
+               probe_label: $d.probe_label}) as $primary
          | (if $status == "DOWN" and $incident == null
                and $primary.consecutive_failed >= $failed_to_open then
               ($primary.failed_slots[0].slot) as $since

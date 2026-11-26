@@ -13,6 +13,7 @@ master/infraguard_alerts.py
 master/domain_bridge.py
 master/domain_contract.py
 master/domain-backend.sh
+master/domain-probes.sh
 
 master-installer/install.sh -> installer/install.sh
 installer/time_sync.sh

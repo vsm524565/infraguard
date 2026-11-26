@@ -9,7 +9,9 @@ Each run (the infraguard-alerts timer, every 30 s):
 2. Update incidents: one per problem (Agent + component, Agent +
    monitored service, Agent offline, receiver not answering).
 3. Queue notifications in an outbox, after the hold time, with flapping,
-   reminders, silences and bursts handled.
+   reminders, silences and bursts handled. Domain availability
+   notifications written by master/domain-backend.sh join the same queue
+   (docs/architecture/domain-master.md).
 4. Send the outbox with retries (alert_delivery in this file).
 
 Everything is written before the cursor moves on: a crash repeats work,
@@ -23,6 +25,7 @@ import calendar
 import fcntl
 import json
 import os
+import re
 import tempfile
 import time
 import urllib.error
@@ -58,6 +61,13 @@ RETRY_DELAYS = (30, 60, 120, 300, 600)
 CONFIG_ERROR_RETRY = 3600   # a refused notification is tried again hourly
 
 EVENT_LOG = Path("events") / "agent-status.jsonl"
+
+# Domain monitoring: notification work queued by master/domain-backend.sh.
+DOMAIN_PENDING = Path("domain") / "notifications" / "pending"
+DOMAIN_EVENTS = ("opened", "recovered")
+DOMAIN_MAX_AGE = 86400      # an older domain notification is dropped, not sent
+# Domains have no Agent ID: only a silence for every server ("*") covers them.
+DOMAIN_SILENCE_TARGET = "domain"
 EVENT_LOG_KEEP = 5
 
 
@@ -219,6 +229,7 @@ class AlertEngine:
         self.incidents = {}     # id -> incident (open, or resolved < 30 min ago)
         self.changed = set()    # incident IDs to save
         self.silences = []
+        self.domain_handled = []  # pending domain files queued in this run
 
     # -- paths -----------------------------------------------------------
 
@@ -280,7 +291,9 @@ class AlertEngine:
 
         self._check_receiver(state)
         self._due()
+        self._read_domain_notifications()
         self._flush_pending()
+        self._remove_domain_handled()
         self._save_incidents()
         self._housekeeping()
 
@@ -847,6 +860,53 @@ class AlertEngine:
         self.pending.append((f"{incident['id']}-{incident['seq']}-{event}",
                              f"{incident['key']} {event}", text))
         return True
+
+    def _read_domain_notifications(self):
+        """Queue the domain backend's notifications, oldest first.
+
+        They wait in domain/notifications/pending while no channel is set
+        or every server is silenced ("*"), as Agent incidents wait; the
+        backend keeps at most 200. Files are removed only after
+        _flush_pending has written them to the outbox; its check by ID
+        stops a crash in between from queuing one twice."""
+        self.domain_handled = []
+
+        if not self.settings.channels or self._silenced(DOMAIN_SILENCE_TARGET):
+            return
+
+        for path in sorted((self.state_dir / DOMAIN_PENDING).glob("[0-9]*.json")):
+            try:
+                item = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                item = None
+
+            valid = (isinstance(item, dict) and item.get("event") in DOMAIN_EVENTS
+                     and isinstance(item.get("incident_id"), str) and item["incident_id"]
+                     and isinstance(item.get("text"), str) and item["text"]
+                     and isinstance(item.get("created"), (int, float)))
+
+            if not valid:
+                log("ERROR", f"domain: unreadable notification {path.name} removed.")
+                path.unlink(missing_ok=True)
+                continue
+
+            if self.now - item["created"] > DOMAIN_MAX_AGE:
+                log("WARN", f"domain: {item['incident_id']} {item['event']} dropped, "
+                            "older than 24 h.")
+                path.unlink(missing_ok=True)
+                continue
+
+            safe = re.sub(r"[^a-z0-9.-]", "_", f"{item['incident_id']}-{item['event']}")
+            self.pending.append((f"domain-{safe}",
+                                 f"domain {item['incident_id']} {item['event']}",
+                                 item["text"][:1000]))
+            self.domain_handled.append(path)
+
+    def _remove_domain_handled(self):
+        for path in self.domain_handled:
+            path.unlink(missing_ok=True)
+
+        self.domain_handled = []
 
     def _notify_text(self, notification_id, text):
         if self.settings.channels:

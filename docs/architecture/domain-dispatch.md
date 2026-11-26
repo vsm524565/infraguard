@@ -58,7 +58,7 @@ The test checks the Bash matcher against an independent Python brute-force match
 
 ## Claiming slots
 
-- The whole run holds `dispatch.lock`, so runs never overlap. A run that finds the lock held exits, and the next run catches up.
+- The whole run holds `dispatch.lock`, so runs never overlap. A run that finds the lock held exits, and the next run catches up. The probe and the submitter start without the lock's file descriptor, and the lock is released explicitly on exit, so a process a killed probe left behind cannot block later runs.
 - Each minute is evaluated once per domain (`@through` in the claims file). A second run in the same minute, or a clock moving back, runs nothing.
 - Within the last 10 minutes, the latest due slot of each check runs, and earlier ones are logged as skipped. Older slots are not run late. The Master's freshness rules show the gap instead. The warning is logged once, with a count, when the next slot is claimed.
 - Checks due in the same slot run in one probe call and share DNS lookups.

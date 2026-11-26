@@ -43,6 +43,8 @@ MASTER_ALERTS_TIMER_UNIT="$WORK_DIR/infraguard-alerts.timer"
 MASTER_ALERTS_COMMAND="$WORK_DIR/infraguard-alerts"
 PACKAGE_MANAGER="dnf"
 TIME_SYNC_INSTALL_DIR="$WORK_DIR/infraguard-time-sync"
+MASTER_TIME_SYNC_UNIT="$WORK_DIR/infraguard-time-sync.service"
+MASTER_SYSTEMD_UNIT="$WORK_DIR/infraguard-master.service"
 
 passed=0
 failed=0
@@ -223,6 +225,9 @@ reset_selinux_mock() {
     MOCK_LIVENESS_LABEL="system_u:object_r:bin_t:s0"
     PACKAGE_MANAGER="dnf"
     mkdir -p "$MASTER_INSTALL_DIR/master"
+    # chrony mode: the time-sync files are installed.
+    mkdir -p "$TIME_SYNC_INSTALL_DIR"
+    touch "$MASTER_TIME_SYNC_UNIT"
 }
 
 echo
@@ -243,12 +248,26 @@ reset_selinux_mock
 
 if apply_selinux_labels &&
    grep -Fq "semanage fcontext --add --type bin_t $LIVENESS_SELINUX_ENTRYPOINT_PATTERN" "$SEL_LOG" &&
-   grep -Fq "restorecon -R -F -- $MASTER_INSTALL_DIR $TIME_SYNC_INSTALL_DIR" "$SEL_LOG" &&
+   grep -Fq "restorecon -R -F -- $MASTER_INSTALL_DIR $MASTER_SYSTEMD_UNIT" "$SEL_LOG" &&
    grep -Fq "$MASTER_LIVENESS_TIMER_UNIT" "$SEL_LOG" &&
-   grep -Fq "$MASTER_ALERTS_TIMER_UNIT $MASTER_ALERTS_COMMAND" "$SEL_LOG"; then
+   grep -Fq "$MASTER_ALERTS_TIMER_UNIT $MASTER_ALERTS_COMMAND $TIME_SYNC_INSTALL_DIR $MASTER_TIME_SYNC_UNIT" "$SEL_LOG"; then
     pass "Liveness rule added and installed files relabeled"
 else
     fail "Liveness rule added and installed files relabeled"
+fi
+
+# 8b — TIME_SYNC_MODE=existing: the installer has just removed the
+# time-sync files, so they are not passed to restorecon, which fails on a
+# missing path (lab, AlmaLinux 10.2: every such upgrade rolled back).
+reset_selinux_mock
+rm -rf -- "$TIME_SYNC_INSTALL_DIR" "$MASTER_TIME_SYNC_UNIT"
+
+if apply_selinux_labels &&
+   grep -Fq "restorecon -R -F -- $MASTER_INSTALL_DIR" "$SEL_LOG" &&
+   ! grep -Fq "infraguard-time-sync" "$SEL_LOG"; then
+    pass "Removed time-sync files not relabeled (existing time service)"
+else
+    fail "Removed time-sync files not relabeled (existing time service)"
 fi
 
 # 9 — Reinstall modifies the existing rule instead of failing on --add.

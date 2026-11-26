@@ -12,8 +12,11 @@ standard input (domain-monitor/spool.sh, INFRAGUARD_DOMAIN_SUBMITTER):
 Exit status, as the spool expects:
     0   accepted by the Master (also a duplicate, or a slot too old to use)
     75  Master unreachable, busy or failing: keep the document, retry later
-    78  this probe's configuration is broken (no key, no URL): keep it
-    1   the Master refused this document: the spool deletes it
+    78  setup problem: no key or URL here, or the Master does not accept
+        this probe (403: not registered, wrong key, domain not assigned,
+        clock off). Keep the document; the dispatcher logs an ERROR
+    1   the Master refused this document itself (400, 413): the spool
+        deletes it
 
 Configuration: ${INFRAGUARD_DOMAIN_PROBE_CONF:-/etc/infraguard/domain-probe.conf}
     MASTER_URL=http://master.example:8080
@@ -116,6 +119,9 @@ def submit():
             pass
         if error.code in (408, 429) or error.code >= 500:
             fail(EX_TEMPFAIL, f"Master answered {error.code}: {reason}")
+        if error.code == 403:
+            # About this probe, not this document: keep it until fixed.
+            fail(EX_CONFIG, f"Master does not accept this probe (403): {reason}")
         fail(EX_REFUSED, f"Master refused the document ({error.code}): {reason}")
     except (urllib.error.URLError, OSError) as error:
         fail(EX_TEMPFAIL, f"Master unreachable: {getattr(error, 'reason', error)}")

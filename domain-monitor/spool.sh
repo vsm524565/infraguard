@@ -107,7 +107,7 @@ spool_flush() {
     spool_trim "$now"
     for file in "${SPOOL_FILES[@]}"; do
         timeout "$SPOOL_SUBMIT_TIMEOUT" "$submitter" <"$file" \
-            >/dev/null 2>"$SPOOL_DIR/.submit.err"
+            >/dev/null 2>"$SPOOL_DIR/.submit.err" 9>&-
         rc=$?
         case "$rc" in
             0)
