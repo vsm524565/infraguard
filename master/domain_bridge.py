@@ -134,16 +134,20 @@ def ingest(body, state_dir, now=None):
     except (binascii.Error, ValueError):
         return _reject(400, "Signature is not base64.")
 
+    # The timestamp is checked before the signature: it is cheap, and it
+    # does not depend on the probe, so it reveals nothing about which probe
+    # IDs exist. Only a fresh request reaches the openssl verification.
+    signed_at = _timestamp(stamp)
+    if signed_at is None or abs(now - signed_at) > MAX_CLOCK_SKEW:
+        return _reject(403, f"Submission timestamp is more than {MAX_CLOCK_SKEW} s from the Master clock.")
+
     # Authentication. The same 403 reason for every failure, so the reply
     # does not tell a caller which probe IDs exist.
     probe = load_probe(state_dir, probe_id)
-    signed_at = _timestamp(stamp)
     if probe is None or not verify_signature(probe["public_key"],
                                              canonical(probe_id, stamp, document),
                                              signature_bytes):
         return _reject(403, "Probe authentication failed.")
-    if signed_at is None or abs(now - signed_at) > MAX_CLOCK_SKEW:
-        return _reject(403, f"Submission timestamp is more than {MAX_CLOCK_SKEW} s from the Master clock.")
 
     try:
         parsed = json.loads(document)

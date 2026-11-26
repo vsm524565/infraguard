@@ -7,7 +7,7 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
-MASTER_VERSION="0.4.2"
+MASTER_VERSION="0.4.3"
 MASTER_PACKAGE_URL="${MASTER_PACKAGE_URL:-}"
 
 if [[ "$EUID" -ne 0 ]]; then
