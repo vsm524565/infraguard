@@ -163,6 +163,8 @@ The bootstrap verifies the package checksum, then invokes the packaged installer
 
 **Master 0.4.3 and later** also need `jq`, which the installer installs when it is missing (the domain monitoring backend uses it). They accept signed results from domain probes on `POST /api/v1/domain-results`; set a probe up with `domain-monitor/install-probe.sh` and register it with `domain-probes.sh` (see [Domain monitoring on the Master](architecture/domain-master.md)). A Master without registered probes refuses every submission.
 
+**Master 0.4.4 and later** write a new Agent's registry record atomically (complete and 0600 from the moment it appears), so tools that read the registry never see a partial record. If removing the temporary file fails, the journal shows `WARNING: Agent <id> was enrolled, but its temporary file .enroll-… could not be removed`; the Agent is enrolled, and the leftover `.enroll-*` file in `/var/lib/infraguard-master/registry/` can be deleted.
+
 The Master installer takes the same time options as the Agent: `INFRAGUARD_TIME_SYNC` (`chrony` by default, or `existing` to keep the host's own synchronised time service; saved in `master.conf` as `TIME_SYNC_MODE`) and `INFRAGUARD_TIME_SERVERS` (chrony mode only). The Master's clock matters more than an Agent's: it rejects every Agent message more than 5 minutes away from its own time.
 
 ### Alerts (Master 0.4.0 and later)
