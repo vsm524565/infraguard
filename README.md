@@ -35,7 +35,7 @@ InfraGuard/
 ```
 ## Current Status (November 22, 2026)
 
-**Pilot, not production-ready.** Agent 0.3.13 and Master 0.4.3 are lab-verified, but Agent and Master still talk plain HTTP: the enrollment token and metrics can be read on the network. Run it only on a trusted network until the security step of the 1.0 plan is done.
+**Pilot, not production-ready.** Agent 0.3.13 and Master 0.4.4 are lab-verified, but Agent and Master still talk plain HTTP: the enrollment token and metrics can be read on the network. Run it only on a trusted network until the security step of the 1.0 plan is done.
 
 What works today:
 - Agents on Ubuntu, Debian and AlmaLinux (SELinux enforcing) collect nine diagnostics, sign every message, and keep status changes while the Master is unreachable.

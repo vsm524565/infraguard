@@ -339,13 +339,94 @@ def _register_agent_locked(message):
         "last_seen": utc_now_iso(),
     }
 
-    agent_file.write_text(
-        json.dumps(registry_data, indent=2) + "\n"
-    )
-
-    os.chmod(agent_file, 0o600)
+    if not publish_new_record(agent_file, registry_data):
+        return False, "Agent is already enrolled."
 
     return True, None
+
+
+def publish_new_record(agent_file, record):
+    """Create a registry record atomically; False if one already exists.
+
+    Readers (the operator API, fleet liveness) never see a partial file:
+    the record is written to a temporary file in the same directory,
+    owner-only (0600) from creation, flushed to disk, and only then
+    published with a hard link, which either creates the final name with
+    the complete content or fails because the name exists. Unlike a
+    rename, a link never replaces an existing record, so an Agent ID
+    that is already enrolled stays as it was even if the caller's
+    existence check was wrong. The temporary name starts with a dot and
+    is not an Agent ID, so every registry reader ignores it, and it is
+    removed whether publication succeeds or fails. Called while holding
+    the registry lock.
+
+    A successful link is the commit point: from then on the Agent is
+    enrolled, so a later failure (removing the temporary name, the
+    directory sync) is logged and never turns the result into an error.
+    Otherwise the receiver would answer "busy", keep the token
+    unconsumed, and the Agent's retry would be refused as a duplicate.
+    Before the link, an OSError (a full disk, for example) propagates
+    unchanged after cleanup, leaving no record.
+    """
+    data = (json.dumps(record, indent=2) + "\n").encode("utf-8")
+    fd, temp_name = tempfile.mkstemp(prefix=".enroll-", dir=agent_file.parent)
+
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+
+        try:
+            os.link(temp_name, agent_file)
+            published = True
+        except FileExistsError:
+            published = False
+    except BaseException:
+        # Before publication: no record exists. Remove the temporary
+        # name; a failure doing so must not hide the original error.
+        _remove_enrollment_temp(temp_name, agent_file.name, "was not enrolled")
+        raise
+
+    # After this point the outcome is decided: `published`.
+    _remove_enrollment_temp(
+        temp_name,
+        agent_file.name,
+        "was enrolled" if published else "was already enrolled",
+    )
+
+    if published:
+        # Make the new directory entry durable too (best effort: the
+        # record is already complete and visible).
+        try:
+            directory = os.open(agent_file.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        except OSError:
+            pass
+
+    return published
+
+
+def _remove_enrollment_temp(temp_name, agent_id, outcome):
+    """Remove an enrollment's temporary name. A failure is logged with the
+    Agent ID, the temporary file's name and the error only: never the
+    record's contents or the enrollment token. A leftover `.enroll-*`
+    file is ignored by every registry reader and can be deleted by hand."""
+    try:
+        os.unlink(temp_name)
+    except FileNotFoundError:
+        pass
+    except OSError as failure:
+        print(
+            f"WARNING: Agent {agent_id} {outcome}, but its temporary file "
+            f"{os.path.basename(temp_name)} could not be removed: "
+            f"{failure.strerror or failure.__class__.__name__}.",
+            flush=True,
+        )
 
 def verify_message_signature(message):
 
