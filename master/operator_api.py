@@ -1,0 +1,312 @@
+#!/usr/bin/env python3
+"""InfraGuard operator API (roadmap step 2, read-only slice).
+
+HTTP/1.1 with JSON over a Master-local Unix socket, never a network
+port: who may connect is decided by the socket file's owner, group and
+mode (0660), and the kernel tells the server each caller's user ID
+(SO_PEERCRED), which the write slice will record in audit entries.
+The Agent receiver keeps its own listener; this is a separate process.
+
+    GET /api/v1/operator/agents                  ?limit=&cursor=
+    GET /api/v1/operator/agents/<agent-id>       ?changes=
+    GET /api/v1/operator/incidents               ?condition=&limit=&cursor=
+    GET /api/v1/operator/incidents/<incident-id>
+
+Read-only: every other method is refused. Contract:
+docs/architecture/operator-api.md.
+"""
+
+import errno
+import fcntl
+import json
+import os
+import signal
+import socket
+import socketserver
+import stat
+import struct
+import sys
+from http.server import BaseHTTPRequestHandler
+from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import operator_view  # noqa: E402
+from operator_view import OperatorView, ViewError  # noqa: E402
+
+DEFAULT_SOCKET = "/run/infraguard-master/operator.sock"
+PREFIX = "/api/v1/operator"
+REQUEST_TIMEOUT = 10
+MAX_TARGET_LENGTH = 2048
+QUERY_KEYS = {
+    "agents": {"limit", "cursor"},
+    "agent": {"changes"},
+    "incidents": {"condition", "limit", "cursor"},
+    "incident": set(),
+}
+
+
+def peer_uid(connection):
+    """User ID of the process at the other end of a Unix socket."""
+    try:
+        data = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                     struct.calcsize("3i"))
+        return struct.unpack("3i", data)[1]
+    except (OSError, AttributeError):
+        return None
+
+
+def identity(info):
+    """Which file an lstat() result describes. Device and inode alone are
+    not enough: a removed socket's inode number can be reused at once by
+    the next one, so the change time (to the nanosecond) is added."""
+    return info.st_dev, info.st_ino, info.st_ctime_ns
+
+
+def route(view, target):
+    """(status, body) for a GET request target. Shared with the tests and
+    the CLI's direct mode, so every path answers the same way."""
+    if len(target) > MAX_TARGET_LENGTH:
+        return error(414, "invalid_request", "Request target too long.")
+
+    parts = urlsplit(target)
+    path = parts.path.rstrip("/")
+    try:
+        query = parse_qs(parts.query, keep_blank_values=True, strict_parsing=bool(parts.query))
+    except ValueError:
+        return error(400, "invalid_request", "Query string is not valid.")
+
+    segments = path[len(PREFIX):].strip("/").split("/") if path.startswith(PREFIX + "/") else []
+
+    if segments == ["agents"]:
+        name, call = "agents", lambda q: view.agents(q.get("limit"), q.get("cursor"))
+    elif len(segments) == 2 and segments[0] == "agents":
+        name, call = "agent", lambda q: view.agent(segments[1], q.get("changes"))
+    elif segments == ["incidents"]:
+        name, call = "incidents", lambda q: view.incidents(q.get("condition"), q.get("limit"), q.get("cursor"))
+    elif len(segments) == 2 and segments[0] == "incidents":
+        name, call = "incident", lambda q: view.incident(segments[1])
+    else:
+        return error(404, "not_found", "No such operator endpoint.")
+
+    unknown = set(query) - QUERY_KEYS[name]
+    if unknown:
+        return error(400, "invalid_request", f"Unknown parameter: {sorted(unknown)[0]}.")
+    if any(len(values) != 1 for values in query.values()):
+        return error(400, "invalid_request", "Each parameter may be given once.")
+
+    try:
+        return 200, call({key: values[0] for key, values in query.items()})
+    except ViewError as failure:
+        return error(failure.status, failure.code, failure.message)
+
+
+def error(status, code, message):
+    return status, {"api_version": operator_view.API_VERSION,
+                    "error": {"code": code, "message": message}}
+
+
+class OperatorHandler(BaseHTTPRequestHandler):
+
+    timeout = REQUEST_TIMEOUT
+    server_version = "InfraGuardOperator/1"
+    sys_version = ""
+
+    def address_string(self):
+        return f"uid={self.peer}"
+
+    def setup(self):
+        super().setup()
+        self.peer = peer_uid(self.connection)
+        # Kept for the write slice's audit records (and the tests).
+        self.server.last_peer_uid = self.peer
+
+    def log_request(self, code="-", size="-"):
+        # Only failures are logged; reads are frequent and carry nothing
+        # an operator would look for in the journal.
+        try:
+            if int(code) < 400:
+                return
+        except (TypeError, ValueError):
+            pass
+        super().log_request(code, size)
+
+    def send_body(self, status, body):
+        data = (json.dumps(body, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        if status == 405:
+            self.send_header("Allow", "GET")
+        self.end_headers()
+        if self.command != "HEAD":
+            self.wfile.write(data)
+
+    def do_GET(self):
+        view = OperatorView(self.server.state_dir)
+        self.send_body(*route(view, self.path))
+
+    def refuse(self):
+        self.close_connection = True
+        self.send_body(*error(405, "method_not_allowed", "The operator API is read-only in this version."))
+
+    do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = refuse
+
+
+class OperatorServer(socketserver.UnixStreamServer):
+    """One request at a time, like the receiver; reads are small and
+    bounded.
+
+    The socket's whole lifecycle (reclaiming a stale socket, bind,
+    listen, and removal on exit) happens while holding an exclusive
+    flock on SOCKET.lock, kept for the server's lifetime. Instances
+    therefore never overlap: a second one is refused before it looks at
+    the socket, so it cannot mistake a socket that is bound but not yet
+    listening for a stale one, or remove a socket between another
+    instance's checks. The kernel releases the lock when a process
+    dies, even by SIGKILL, so a crash never blocks the next start. The
+    lock file itself is never deleted (deleting it would let two
+    instances lock two different files)."""
+
+    allow_reuse_address = False
+
+    def __init__(self, socket_path, state_dir, mode=0o660):
+        self.state_dir = state_dir
+        self.socket_path = Path(socket_path)
+        self.lock_path = Path(f"{socket_path}.lock")
+        self.socket_identity = None  # identity() of the socket this server created
+        self._lock_fd = self._acquire_lock()
+        try:
+            self._replace_stale_socket()
+            old_umask = os.umask(0o177)  # the socket never exists with wider permissions
+            try:
+                super().__init__(str(self.socket_path), OperatorHandler)
+            finally:
+                os.umask(old_umask)
+            os.chmod(self.socket_path, mode)
+            # After chmod, which changes the change time recorded here.
+            self.socket_identity = identity(os.lstat(self.socket_path))
+        except BaseException:
+            self._release_lock()
+            raise
+
+    def _acquire_lock(self):
+        """The lifetime lock, or OSError when another instance holds it.
+        O_NOFOLLOW: a symbolic link at the lock path is refused."""
+        fd = os.open(self.lock_path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC | os.O_NOFOLLOW, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            raise OSError(f"Another operator API is already running on {self.socket_path} "
+                          f"(it holds {self.lock_path}).") from None
+        except BaseException:
+            os.close(fd)
+            raise
+        return fd
+
+    def _release_lock(self):
+        if self._lock_fd is not None:
+            os.close(self._lock_fd)  # closing the descriptor releases the flock
+            self._lock_fd = None
+
+    def _replace_stale_socket(self):
+        """Remove a socket only when it is demonstrably stale.
+
+        Called while holding the lifetime lock, so no cooperating instance
+        is starting or stopping. The probe still guards against a listener
+        that does not take the lock (for example an older version).
+
+        Stale means the kernel refused the connection (ECONNREFUSED: the
+        file exists and nobody listens). Any other failure, such as no
+        permission to connect or a full backlog (EAGAIN), says nothing
+        about whether a server is still listening, so starting is refused
+        and the path is left alone. Any file that is not a socket is never
+        deleted."""
+        try:
+            info = os.lstat(self.socket_path)
+        except FileNotFoundError:
+            return
+        if not stat.S_ISSOCK(info.st_mode):
+            raise OSError(f"{self.socket_path} exists and is not a socket; not replacing it.")
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        probe.settimeout(2)
+        try:
+            probe.connect(str(self.socket_path))
+        except FileNotFoundError:
+            return  # removed between lstat and connect
+        except OSError as failure:
+            if failure.errno != errno.ECONNREFUSED:
+                raise OSError(f"Cannot tell whether {self.socket_path} is still in use "
+                              f"({failure.strerror or failure}); not replacing it.") from failure
+            self._unlink_if_same(info)
+            return
+        finally:
+            probe.close()
+        raise OSError(f"Another operator API is already listening on {self.socket_path}.")
+
+    def _unlink_if_same(self, info):
+        """Unlink the socket path only if it is still the file `info`
+        describes, so a replacement created meanwhile is never removed."""
+        try:
+            current = os.lstat(self.socket_path)
+        except FileNotFoundError:
+            return
+        if stat.S_ISSOCK(current.st_mode) and identity(current) == identity(info):
+            os.unlink(self.socket_path)
+
+    def server_close(self):
+        """Close the listener and remove the socket file, then release the
+        lifetime lock. Only the socket this server created is removed: if
+        something else has replaced it, that file stays."""
+        super().server_close()
+        try:
+            if self.socket_identity is not None:
+                try:
+                    current = os.lstat(self.socket_path)
+                except FileNotFoundError:
+                    pass
+                else:
+                    if stat.S_ISSOCK(current.st_mode) and identity(current) == self.socket_identity:
+                        os.unlink(self.socket_path)
+                self.socket_identity = None
+        finally:
+            self._release_lock()
+
+
+def main(argv):
+    if len(argv) != 1:
+        print("Usage: operator_api.py (settings come from the environment and master.conf)",
+              file=sys.stderr)
+        return 2
+
+    import receiver  # noqa: E402  (state directory from master.conf)
+
+    socket_path = os.environ.get("INFRAGUARD_OPERATOR_SOCKET", DEFAULT_SOCKET)
+    try:
+        server = OperatorServer(socket_path, receiver.MASTER_STATE_DIR)
+    except OSError as failure:
+        print(f"ERROR: {failure}", file=sys.stderr)
+        return 1
+
+    # systemd stops services with SIGTERM: turn it into a normal exit so
+    # the socket file is removed, as on Ctrl-C.
+    def stop(signum, frame):
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+
+    print(f"InfraGuard operator API listening on {socket_path}", flush=True)
+    try:
+        server.serve_forever()
+    except (KeyboardInterrupt, SystemExit):
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
