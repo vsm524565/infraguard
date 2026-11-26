@@ -116,6 +116,7 @@ python3 -m unittest tests.test_domain_backend tests.test_domain_bridge -v
 ```
 
 - `tests.test_domain_backend` covers every pilot acceptance check in the handover using synthetic documents that pass the contract.
+- Run them on jq 1.7 as well as 1.8. The supported Masters ship jq 1.7.1 (Ubuntu 24.04, AlmaLinux 10), and jq 1.7 binds `as` more tightly than 1.8: a missing pair of parentheses once kept availability incidents from opening, and only a jq 1.7 run showed it.
 - `tests.test_domain_bridge` runs a real receiver with real Ed25519 keys. It covers authentication failures, contract and size limits, the submitter's exit codes, probe registration and the read routes. It ends with dispatcher, spool, submitter, receiver and backend all chained together.
 
 ## Deferred

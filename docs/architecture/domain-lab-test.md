@@ -29,12 +29,12 @@ This plan verifies the domain pilot end to end on real machines before release: 
    ```
 
    Expect `spool.documents` greater than 0.
-3. Copy `domain-probe.pub` to the Master and run the printed `domain-probes.sh add …` command there as `infraguard-master`.
+3. Copy the public key to the Master (the configuration directory is 0750, so read it with `sudo cat /etc/infraguard-domain-probe/domain-probe.pub`, or copy the key the installer printed). Put it where `infraguard-master` can read it, such as `/tmp`, and run the printed `domain-probes.sh add …` command there as `infraguard-master`.
 4. At the next minute, expect the kept documents to be delivered, the errors to stop, and the spool to be empty.
 
 ## 3. Acceptance checks on the Master
 
-Read the state with `sudo -u infraguard-master /usr/local/lib/infraguard-master/master/domain-backend.sh list`, and `show vivekshyamm.com` for detail.
+Read the state with `sudo -u infraguard-master /usr/local/lib/infraguard-master/master/domain-backend.sh list`, and `show vivekshyamm.com` for detail. Run them from a directory `infraguard-master` can enter, such as `/tmp`, or `sudo` prints a warning before the JSON.
 
 | Check | How | Expected |
 |---|---|---|
@@ -42,8 +42,8 @@ Read the state with `sudo -u infraguard-master /usr/local/lib/infraguard-master/
 | Hourly and daily checks | Wait past :00, :15 and :30, and 09:00 in the probe's timezone | `tls`, `http`, `mail_dns` and `registration` appear in `show` with their own slot and `next_due`. |
 | Three failed slots | On the probe, set `marker` in `domains.json` to text the page lacks, such as `lab-test-missing-marker` | After 3 minutes, one availability incident and one Telegram message: `[DOMAIN] vivekshyamm.com is DOWN … marker is missing`. No second message on minute 4. |
 | Recovery | Restore the marker | At the next minute, primary is UP, the incident is in `incidents.recent` with `recovered`, and a Telegram message says `… is UP again …`. |
-| Stale probe | Comment out the job line in `/etc/cron.d/infraguard-domain-probe` for 6 minutes | `freshness` stale, with the last outcome and slot unchanged. Restore the line and it is fresh again. |
-| Master unavailable | `systemctl stop infraguard-master` for 3 minutes | The probe logs `delivery unavailable` (INFO with `-v`). The spool grows. After `systemctl start`, the backlog is delivered oldest first, and late slots are marked `late` in history. |
+| Stale probe | Comment out the job line in `/etc/cron.d/infraguard-domain-probe` for 6 minutes | `freshness` stale, with the last outcome and slot unchanged. Restore the line and it is fresh again. The first run after it logs one WARN per check for the slots that were not run, and runs only the newest. |
+| Master unavailable | `systemctl stop infraguard-master` for 3 minutes | The probe logs `delivery unavailable` (INFO with `-v`). The spool grows. After `systemctl start`, the backlog is delivered oldest first and the spool empties. Because it arrives in order, no slot is marked `late`. That only happens when an older slot arrives after a newer one. |
 | Replay | Re-send one spooled document twice with `domain-submit.py` | `duplicate`. No new incident transitions. |
 | Registration Unknown | On the probe, add a `127.0.0.1 rdap.verisign.com` line to `/etc/hosts` until the 09:00 run, then remove it | `expiry.registration.outcome` UNKNOWN, with `checked_at`. Primary stays UP. |
 | Silence | During an outage, write `{"silences": [{"agent_id": "*", "until": "<UTC time 10 min ahead>"}]}` to `/var/lib/infraguard-master/alerts/silences.json` as `infraguard-master` | No Telegram message until the silence ends, then one. |

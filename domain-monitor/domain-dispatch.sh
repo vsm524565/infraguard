@@ -333,7 +333,7 @@ dispatch_domain() {
             missed=$((missed + ${#CRON_MATCHES[@]}))
         fi
         ((missed > 0)) &&
-            log WARN "$domain $check: $missed scheduled slot(s) since $(utc "$last") were not run (limit $GRACE_MINUTES min late); running $(utc "$slot")"
+            log WARN "$domain $check: $missed scheduled slot(s) since $(utc "$last") were not run; running only the newest, $(utc "$slot") (a slot runs at most $GRACE_MINUTES min late)"
         due[$slot]+="${due[$slot]:+,}$check"
         CLAIM[$check]="$slot"
         # The next three slots after this one, for the Master's staleness rule.
