@@ -24,6 +24,8 @@
 #                                  availability, and the deduplication index
 #   domains/D/history/DAY.jsonl    every accepted check result, 7 days
 #   domains/D/incidents/open/availability.json
+#   domains/D/incidents/open/certificate.json, registration.json
+#                                  open expiry incidents
 #   domains/D/incidents/history/*.json   recovered incidents, 90 days
 #   notifications/pending/*.json   notification work for the existing
 #                                  Telegram outbox (handed over in the
@@ -39,6 +41,8 @@ umask 027
 ROOT="${INFRAGUARD_MASTER_STATE_DIR:-/var/lib/infraguard-master}/domain"
 readonly MAX_INPUT_BYTES=300000
 readonly FAILED_SLOTS_TO_OPEN=3     # consecutive DOWN primary slots
+readonly EXPIRY_WARNING_DAYS=30      # expiry incident below this many days left
+readonly EXPIRY_CRITICAL_DAYS=7      # ... and CRITICAL below this many (same as the probe)
 readonly STALE_GRACE=120            # seconds after the third expected slot
 readonly DEDUP_WINDOW=172800        # slots older than 48 h are not accepted
 readonly FUTURE_LIMIT=600           # slots more than 10 min ahead are refused
@@ -68,8 +72,9 @@ atomic_write() {
 # ------------------------------------------------------------------- apply
 
 # The state transition for one document, as one pure jq program:
-# inputs $cur[0] (current.json or null), $in[0] (the apply input) and
-# $incident[0] (the open availability incident or null), all read from
+# inputs $cur[0] (current.json or null), $in[0] (the apply input),
+# $incident[0] (the open availability incident or null) and $expiry[0]
+# ({certificate, registration}: each open expiry incident or null), all read from
 # files (--slurpfile) because they can exceed the 128 KiB limit on one
 # command-line argument; output is everything to write.
 readonly TRANSITION='
@@ -89,8 +94,14 @@ def primary_reason($https; $ep; $status):
   end;
 def minutes($seconds): ($seconds / 60 | floor) as $m
   | if $m < 60 then "\($m) min" else "\($m / 60 | floor) h \($m % 60) min" end;
+def rank: {"WARNING": 1, "CRITICAL": 2}[.] // 0;
+def band($days):
+  if $days < $expiry_critical then "CRITICAL"
+  elif $days < $expiry_warning then "WARNING" else null end;
+def left($days):
+  if $days <= 0 then "has expired" else "expires in \($days) day\(if $days == 1 then "" else "s" end)" end;
 
-$in[0] as $in | $incident[0] as $incident
+$in[0] as $in | $incident[0] as $incident | $expiry[0] as $expiry_open
 | $in.document as $d | $in.probe_id as $p | $in.received_at as $now
 | ($d.slot | epoch) as $slot
 | ($cur[0] // {domain: $d.domain, checks: {}, primary: null, seen: {}}) as $c
@@ -156,11 +167,79 @@ $in[0] as $in | $incident[0] as $incident
          | {primary: $primary, incident: $change,
             notes: (if $change.note then [$change.note] else [] end)}
        end) as $avail
+    # Expiry incidents: the apex certificate (lowest days left over its
+    # addresses) and the registration, from the fresh results of this slot only.
+    # A result without days left (a failed handshake or lookup) changes
+    # nothing: an expired, unreachable certificate is left to the
+    # availability incident.
+    | [ {name: "certificate", source: "tls", what: "the TLS certificate of \($d.primary_endpoint)",
+         rows: [rows("tls")[] | select(.endpoint == $d.primary_endpoint and .target != null
+                                       and (.evidence.days_remaining | type) == "number")]},
+        {name: "registration", source: "registration", what: "the domain registration",
+         rows: [rows("registration")[] | select((.evidence.days_remaining | type) == "number")]}
+      | . as $e
+      | select(($fresh | index($e.source)) != null and ($e.rows | length) > 0)
+      | ($e.rows | min_by(.evidence.days_remaining)) as $row
+      | $row.evidence.days_remaining as $days
+      | ($row.evidence.expires_at // "an unknown date") as $until
+      | band($days) as $sev
+      | $expiry_open[$e.name] as $open
+      | "\($e.what | .[:1] | ascii_upcase)\($e.what | .[1:]) \(left($days)) (\($until))" as $summary
+      | {slot: ($slot | todate), reason: $row.reason} as $evidence
+      | if $sev != null and $open == null then
+          "\($d.domain):\($e.name):\($slot)" as $id
+          | {name: $e.name, action: "open",
+             record: {incident_id: $id, domain: $d.domain, check: $e.name,
+                      severity: $sev, peak_severity: $sev, condition: "active",
+                      probe_id: $p, probe_label: $d.probe_label,
+                      since_slot: ($slot | todate), opened_at: ($now | todate),
+                      recovered_slot: null, recovered_at: null,
+                      expires_at: $row.evidence.expires_at, days_remaining: $days,
+                      summary: $summary, evidence: [$evidence],
+                      timeline: [{event: "opened", slot: ($slot | todate), recorded_at: ($now | todate),
+                                  detail: "\($sev): \($days) days left"}]},
+             note: {event: "opened", incident_id: $id,
+                    text: "[DOMAIN] \($sev) \($d.domain): \($e.what) \(left($days)), on \($until). Seen by probe \($d.probe_label)."}}
+        elif $sev != null then
+          # Parenthesised before "as" for jq 1.7 (see the primary above).
+          (($sev | rank) > (($open.peak_severity // $open.severity) | rank)) as $escalated
+          | {name: $e.name, action: "update",
+             record: ($open
+                      | .severity = $sev
+                      | .peak_severity = (if $escalated then $sev else (.peak_severity // .severity) end)
+                      | .expires_at = $row.evidence.expires_at | .days_remaining = $days
+                      | .summary = $summary
+                      | .evidence = ((.evidence + [$evidence]) | .[-3:])
+                      | if $sev != $open.severity then
+                          .timeline += [{event: "severity_changed", slot: ($slot | todate),
+                                         recorded_at: ($now | todate),
+                                         detail: "\($open.severity) -> \($sev): \($days) days left"}]
+                        else . end),
+             note: (if $escalated then
+                      {event: "escalated", incident_id: $open.incident_id,
+                       text: "[DOMAIN] \($sev) \($d.domain): \($e.what) \(left($days)), on \($until) (was \($open.severity))."}
+                    else null end)}
+        elif $open != null then
+          {name: $e.name, action: "recover",
+           record: ($open | .condition = "recovered"
+                    | .recovered_slot = ($slot | todate) | .recovered_at = ($now | todate)
+                    | .expires_at = $row.evidence.expires_at | .days_remaining = $days
+                    | .timeline += [{event: "recovered", slot: ($slot | todate),
+                                     recorded_at: ($now | todate),
+                                     detail: "Renewed: \($days) days left"}]),
+           note: {event: "recovered", incident_id: $open.incident_id,
+                  text: "[DOMAIN] \($d.domain): \($e.what) was renewed. It now expires on \($until), in \($days) days."}}
+        else empty end
+      # Unchanged days and severity: nothing to write.
+      | select(.action != "update" or .record != $expiry_open[.name])
+    ] as $expiry_changes
     | {result: "applied", checks: $new, current_checks: $fresh, late_checks: ($new - $fresh),
        primary_status: (if ($fresh | index("https")) != null then $avail.primary.status else null end),
        incident: $avail.incident,
-       notifications: [$avail.notes[] | . + {domain: $d.domain, created: $now,
-                                             label: "domain \(.incident_id) \(.event)"}],
+       expiry_incidents: [$expiry_changes[] | {name, action, record}],
+       notifications: [($avail.notes[], ($expiry_changes[] | .note | select(. != null)))
+                       | . + {domain: $d.domain, created: $now,
+                              label: "domain \(.incident_id) \(.event)"}],
        history: [$new[] as $check | {probe_id: $p, slot: $d.slot, received_at: ($now | todate),
                                      check: $check, late: (($fresh | index($check)) == null),
                                      config_revision: $d.config_revision,
@@ -211,9 +290,19 @@ cmd_apply() {
     else echo null >"$WORK/current.json"; fi
     if [[ -s "$incident_file" ]]; then cp -- "$incident_file" "$WORK/incident.json"
     else echo null >"$WORK/incident.json"; fi
+    local name open_file
+    echo '{}' >"$WORK/expiry.json"
+    for name in certificate registration; do
+        open_file="$dir/incidents/open/$name.json"
+        [[ -s "$open_file" ]] || continue
+        jq -c --arg n "$name" --slurpfile r "$open_file" '.[$n] = $r[0]' "$WORK/expiry.json" \
+            >"$WORK/expiry.next" && mv -f -- "$WORK/expiry.next" "$WORK/expiry.json" ||
+            fail 1 "cannot read the open $name incident of $domain"
+    done
     result="$(jq -cn --slurpfile in "$WORK/input.json" --slurpfile cur "$WORK/current.json" \
-        --slurpfile incident "$WORK/incident.json" \
+        --slurpfile incident "$WORK/incident.json" --slurpfile expiry "$WORK/expiry.json" \
         --argjson failed_to_open "$FAILED_SLOTS_TO_OPEN" --argjson window "$DEDUP_WINDOW" \
+        --argjson expiry_warning "$EXPIRY_WARNING_DAYS" --argjson expiry_critical "$EXPIRY_CRITICAL_DAYS" \
         "$TRANSITION" 2>"$WORK/jq.err")" ||
         fail 1 "state transition failed for $domain: $(head -c 300 "$WORK/jq.err")"
     [[ -n "$result" ]] || fail 1 "state transition produced nothing for $domain"
@@ -227,7 +316,7 @@ cmd_apply() {
     # notifications, then current.json (which holds the deduplication
     # index). A replay after a crash finds the incident already open or
     # already recovered and does not repeat it.
-    local day history_line action record id name note
+    local day history_line action record id note change
     day="$(date -u -d "@$received" '+%Y-%m-%d')"
     jq -c '.history[]' <<<"$result" >>"$dir/history/$day.jsonl" || fail 1 "cannot append history"
 
@@ -245,6 +334,24 @@ cmd_apply() {
                 ;;
         esac
     fi
+    while IFS= read -r change; do
+        [[ -n "$change" ]] || continue
+        name="$(jq -r '.name' <<<"$change")"
+        [[ "$name" == certificate || "$name" == registration ]] || fail 1 "unexpected incident $name"
+        action="$(jq -r '.action' <<<"$change")"
+        record="$(jq -c '.record' <<<"$change")"
+        case "$action" in
+            open | update)
+                atomic_write "$dir/incidents/open/$name.json" <<<"$record" ||
+                    fail 1 "cannot write the $name incident"
+                ;;
+            recover)
+                id="$(jq -r '.incident_id | gsub("[^a-z0-9.-]"; "_")' <<<"$record")"
+                atomic_write "$dir/incidents/history/$id.json" <<<"$record" &&
+                    rm -f -- "$dir/incidents/open/$name.json" || fail 1 "cannot close the $name incident"
+                ;;
+        esac
+    done < <(jq -c '.expiry_incidents[]' <<<"$result")
     while IFS= read -r note; do
         [[ -n "$note" ]] || continue
         printf -v name '%010d-%s.json' "$received" \
@@ -259,6 +366,7 @@ cmd_apply() {
     jq -c --arg d "$domain" --arg s "$slot" \
         '{result, domain: $d, slot: $s, checks, current_checks, late_checks,
           primary_status, incident: (.incident.action // null),
+          expiry_incidents: [.expiry_incidents[] | {check: .name, action}],
           notifications: (.notifications | length)}' <<<"$result"
 }
 
@@ -307,15 +415,17 @@ def ok: . == "PASS" or . == "OBSERVED";
                       | if . == null then null else
                         {slot: (.slot | iso), received_at: (.received_at | iso),
                          probe_label} end),
-   open_incident: (if $open == null then null else
-                   {incident_id: $open.incident_id, since_slot: $open.since_slot,
-                    summary: $open.summary} end)}'
+   open_incidents: [$open[] | {incident_id, check, severity: (.severity // "CRITICAL"),
+                               since_slot, summary}]}'
 
 readonly DETAIL='
 def iso: if . == null then null else todate end;
 # Incident records are named field by field, so a field added to the
 # stored record never reaches operators without a review.
 def incident: {incident_id, domain, check, condition, probe_id, probe_label,
+               severity: (.severity // "CRITICAL"),
+               peak_severity: (.peak_severity // .severity // "CRITICAL"),
+               expires_at, days_remaining,
                since_slot, opened_at, recovered_slot, recovered_at, summary,
                evidence: [.evidence[]? | {slot, reason}],
                timeline: [.timeline[]? | {event, slot, recorded_at, detail}]};
@@ -342,14 +452,26 @@ def freshness($check; $now):
                       {outcome, expires_at: .evidence.expires_at,
                        days_remaining: .evidence.days_remaining, checked_at: .observed_at,
                        error: .evidence.error} end)},
-   incidents: {open: (if $open == null then [] else [$open | incident] end),
+   incidents: {open: [$open[] | incident],
                recent: ($recent[0] | sort_by(.recovered_at) | reverse | .[:10] | map(incident))}}'
 
 checks_json='["dns","https","tls","http","mail_dns","registration"]'
 
+# open_incidents DIR: the open incidents as a JSON array, in a fixed
+# order (availability, certificate, registration).
+open_incidents() {
+    local dir="$1/incidents/open" name files=()
+    readable_dir "$dir"
+    for name in availability certificate registration; do
+        [[ -s "$dir/$name.json" ]] && files+=("$dir/$name.json")
+    done
+    ((${#files[@]})) || { echo '[]'; return 0; }
+    jq -cs . -- "${files[@]}"
+}
+
 summary_of() {
-    local dir="$1" now="$2" open="null"
-    [[ -s "$dir/incidents/open/availability.json" ]] && open="$(<"$dir/incidents/open/availability.json")"
+    local dir="$1" now="$2" open
+    open="$(open_incidents "$dir")" || return 1
     jq -c --argjson now "$now" --argjson grace "$STALE_GRACE" --argjson open "$open" \
         "$SUMMARY" "$dir/current.json"
 }
@@ -395,13 +517,13 @@ cmd_show() {
     shift || true
     [[ "$domain" =~ $DOMAIN_RE ]] || fail 2 "show needs a lowercase .com domain"
     parse_now "$@"
-    local dir="$ROOT/domains/$domain" open="null" summary recent
+    local dir="$ROOT/domains/$domain" open summary recent
     readable_dir "$ROOT"
     readable_dir "$ROOT/domains"
     readable_dir "$dir"
     [[ -s "$dir/current.json" ]] || fail 3 "unknown domain $domain"
     summary="$(summary_of "$dir" "$NOW")" || fail 1 "cannot read $domain"
-    [[ -s "$dir/incidents/open/availability.json" ]] && open="$(<"$dir/incidents/open/availability.json")"
+    open="$(open_incidents "$dir")" || fail 1 "cannot read the open incidents of $domain"
     # Recovered incidents, newest 10 by file time, read through a file:
     # the list can exceed one command-line argument.
     # Global, not local: the EXIT trap runs after this function returns.

@@ -170,14 +170,13 @@ def show_domains(body):
     for d in domains:
         primary = d["primary"] or {}
         last = d["last_observation"] or {}
-        incident = d["open_incident"]
         rows.append((d["domain"], primary.get("status"),
                      ", ".join(issue_text(i) for i in d["endpoint_issues"]) or None,
                      last.get("slot") and f"{last['slot']} ({cell(last.get('probe_label'))})",
                      d["freshness"],
-                     incident and f"open since {incident['since_slot']}"))
+                     ", ".join(f"{i['check']} {i['severity']}" for i in d["open_incidents"]) or None))
     out = table(rows, ["DOMAIN", "PRIMARY", "ENDPOINT ISSUES", "LAST OBSERVATION (UTC)",
-                       "FRESHNESS", "INCIDENT"])
+                       "FRESHNESS", "OPEN INCIDENTS"])
     return out + next_page(body)
 
 
@@ -216,7 +215,7 @@ def show_domain(body):
         if d["checks"] else "No observations yet."]
     incidents = d["incidents"]["open"] + d["incidents"]["recent"]
     lines += ["", "Incidents:"]
-    lines += [f"  {i['condition']:<9}  since {i['since_slot']}"
+    lines += [f"  {i['condition']:<9}  {i['severity']:<8}  {i['check']:<12}  since {i['since_slot']}"
               + (f", recovered {i['recovered_slot']}" if i["recovered_slot"] else "")
               + f"  {cell(i['summary'])}  ({i['incident_id']})"
               for i in incidents] or ["  none"]

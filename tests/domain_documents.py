@@ -41,11 +41,13 @@ def _web(url, outcome, reason, stage="http", code=200, expected=200, marker=True
 
 
 def document(slot, apex="PASS", checks=("dns", "https", "tls"), next_slots=True,
-             registration="PASS", revision=1, tls_days=78):
+             registration="PASS", revision=1, tls_days=78, registration_days=None):
     """One probe document for slot (YYYY-MM-DDTHH:MM:00Z).
 
     apex: PASS (HTTP 200 with marker) or FAIL (HTTP 503). www always has
-    the pilot's certificate hostname mismatch.
+    the pilot's certificate hostname mismatch. tls_days and
+    registration_days set the days left (registration_days None: the
+    pilot's recorded registration, 334 days).
     """
     observed = slot[:17] + "05Z"
     rows = []
@@ -73,17 +75,30 @@ def document(slot, apex="PASS", checks=("dns", "https", "tls"), next_slots=True,
                                      stage="tls", code=None, expected=None, marker=None,
                                      error="curl: (60) SSL: no alternative certificate "
                                            "subject name matches target host name"))
-    if "tls" in checks:
+    if "tls" in checks and tls_days is None:      # apex handshake failed
+        row("tls", DOMAIN, IP, "FAIL", "TLS handshake or certificate validation failed",
+            {"protocol": None, "expires_at": None, "days_remaining": None,
+             "error": "verify error:num=10:certificate has expired"})
+    elif "tls" in checks:
         expires = iso(epoch(slot) + tls_days * 86400 + 3600)
         row("tls", DOMAIN, IP, "WARNING" if tls_days < 30 else "PASS",
-            f"Certificate valid for {tls_days} days",
+            f"Certificate expires in {tls_days} days" if tls_days < 30
+            else f"Certificate valid for {tls_days} days",
             {"protocol": "TLSv1.3", "expires_at": expires, "days_remaining": tls_days})
         row("tls", WWW, IP, "FAIL", "TLS handshake or certificate validation failed",
             {"protocol": None, "expires_at": None, "days_remaining": None,
              "error": "verify error:num=62:hostname mismatch"})
     if "registration" in checks:
         source = f"https://rdap.verisign.com/com/v1/domain/{DOMAIN}"
-        if registration == "PASS":
+        if registration == "PASS" and registration_days is not None:
+            row("registration", DOMAIN, None,
+                "WARNING" if registration_days < 30 else "PASS",
+                f"Registration expires in {registration_days} days" if registration_days < 30
+                else f"Registration valid for {registration_days} days",
+                {"source": source, "registry_status": ["client transfer prohibited"],
+                 "expires_at": iso(epoch(slot) + registration_days * 86400 + 3600),
+                 "days_remaining": registration_days})
+        elif registration == "PASS":
             row("registration", DOMAIN, None, "PASS", "Registration valid for 334 days",
                 {"source": source, "registry_status": ["client transfer prohibited"],
                  "expires_at": "2027-10-26T08:31:31Z", "days_remaining": 334})

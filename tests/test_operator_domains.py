@@ -108,8 +108,12 @@ class Routes(DomainApiTestCase):
         [shown] = self.get(f"{PREFIX}/domains/{DOMAIN}")[1]["domain"]["incidents"]["recent"]
         self.assertEqual(set(shown), {
             "incident_id", "domain", "check", "condition", "probe_id", "probe_label",
+            "severity", "peak_severity", "expires_at", "days_remaining",
             "since_slot", "opened_at", "recovered_slot", "recovered_at", "summary",
             "evidence", "timeline"})
+        # An availability incident has no expiry: null, not omitted.
+        self.assertEqual((shown["severity"], shown["expires_at"], shown["days_remaining"]),
+                         ("CRITICAL", None, None))
         self.assertEqual(set(shown["timeline"][0]), {"event", "slot", "recorded_at", "detail"})
         self.assertEqual(set(shown["evidence"][0]), {"slot", "reason"})
 
@@ -118,9 +122,11 @@ class Routes(DomainApiTestCase):
             self.apply(document(at(minute), apex="FAIL"))
         row = self.get(f"{PREFIX}/domains")[1]["domains"][0]
         self.assertEqual(row["primary"]["status"], "DOWN")
-        self.assertEqual(row["open_incident"]["since_slot"], at("11:57"))
+        [summary] = row["open_incidents"]
+        self.assertEqual((summary["check"], summary["severity"], summary["since_slot"]),
+                         ("availability", "CRITICAL", at("11:57")))
         [incident] = self.get(f"{PREFIX}/domains/{DOMAIN}")[1]["domain"]["incidents"]["open"]
-        self.assertEqual(incident["incident_id"], row["open_incident"]["incident_id"])
+        self.assertEqual(incident["incident_id"], summary["incident_id"])
         self.assertEqual(incident["condition"], "active")
 
     def test_paging(self):
@@ -233,8 +239,16 @@ class Cli(DomainApiTestCase):
         self.assertIn("Freshness     fresh", out)
         self.assertIn("Registration  PASS, 334 days (until 2027-10-26T08:31:31Z)", out)
         self.assertIn(f"https {WWW} BLOCKED: TLS validation failed", out)
-        self.assertIn(f"recovered  since {at('11:50')}, recovered {at('11:55')}", out)
+        self.assertIn(f"recovered  CRITICAL  availability  since {at('11:50')}, recovered {at('11:55')}", out)
         self.assertRegex(out, r"(?m)^registration\s+" + at("11:59"))
+
+    def test_readable_expiry_incident(self):
+        self.apply(document(at("11:59"), tls_days=5))
+        _, listing, _ = self.run_cli("domains")
+        self.assertIn("certificate CRITICAL", listing.splitlines()[1])
+        _, detail, _ = self.run_cli("domain", DOMAIN)
+        self.assertIn(f"active     CRITICAL  certificate   since {at('11:59')}", detail)
+        self.assertIn(f"The TLS certificate of {DOMAIN} expires in 5 days", detail)
 
     def test_readable_empty_and_errors(self):
         self.assertEqual(self.run_cli("domains")[:2], (0, "No domains monitored.\n"))
