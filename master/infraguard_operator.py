@@ -8,6 +8,11 @@
     infraguard-operator incident INCIDENT_ID [--json]
     infraguard-operator domains [--limit N] [--cursor C] [--json]
     infraguard-operator domain DOMAIN [--json]
+    infraguard-operator acknowledge INCIDENT_ID --revision REVISION [--json]
+
+acknowledge needs the revision shown by `incident INCIDENT_ID`: it is
+refused (stale_revision) if the incident changed since, and is never
+retried automatically. Read the incident again and decide.
 
 Talks to the operator API over its Master-local socket
 (INFRAGUARD_OPERATOR_SOCKET, default /run/infraguard-operator/operator.sock),
@@ -44,11 +49,16 @@ class UnixHTTPConnection(http.client.HTTPConnection):
         self.sock = sock
 
 
-def request(socket_path, target):
-    """(status, parsed JSON body) from the operator API."""
+def request(socket_path, target, body=None):
+    """(status, parsed JSON body) from the operator API: GET, or POST of
+    `body` (a dict, sent as JSON) when given."""
     connection = UnixHTTPConnection(socket_path)
     try:
-        connection.request("GET", target)
+        if body is None:
+            connection.request("GET", target)
+        else:
+            connection.request("POST", target, body=json.dumps(body).encode("utf-8"),
+                               headers={"Content-Type": "application/json"})
         response = connection.getresponse()
         return response.status, json.loads(response.read())
     finally:
@@ -71,7 +81,14 @@ def target_for(args):
         return with_query(f"{PREFIX}/domains", limit=args.limit, cursor=args.cursor)
     if args.command == "domain":
         return f"{PREFIX}/domains/{quote(args.id, safe='')}"
+    if args.command == "acknowledge":
+        return f"{PREFIX}/incidents/{quote(args.id, safe='')}/acknowledge"
     return f"{PREFIX}/incidents/{quote(args.id, safe='')}"
+
+
+def body_for(args):
+    """The JSON body of a write command, or None for a read."""
+    return {"revision": args.revision} if args.command == "acknowledge" else None
 
 
 # ----------------------------------------------------------------------
@@ -146,6 +163,8 @@ def show_incident(body):
         f"Condition  {i['condition']} since {cell(i['condition_since'])}"
         + (f", recovered {i['recovered_at']}" if i["recovered_at"] else ""),
         f"Lifecycle  {i['lifecycle']}"
+        + (f" by {acknowledger(i.get('acknowledged_by'))} at {i['acknowledged_at']}"
+           if i.get("acknowledged_at") else "")
         + (f", silenced until {i['silenced_until']}" if i["silenced_until"] else ""),
         f"Notified   {'yes' if i['notified'] else 'no'}"
         + (", reported late" if i["reported_late"] else "")
@@ -233,14 +252,34 @@ def next_page(body):
     return f"\n\nMore: add --cursor {cursor}" if cursor else ""
 
 
+def acknowledger(actor):
+    actor = actor or {}
+    return actor.get("user") or (f"uid {actor['uid']}" if "uid" in actor else "unknown")
+
+
+def show_acknowledge(body):
+    who = acknowledger(body.get("acknowledged_by"))
+    if body.get("changed"):
+        lines = [f"Acknowledged {body['incident_id']} as {who} at {cell(body.get('acknowledged_at'))}"
+                 f" (revision {body['revision']})."]
+        if body.get("audit") != "recorded":
+            lines.append("Warning: the audit record could not be written (the acknowledgement stands).")
+        if body.get("commit") != "durable":
+            lines.append("Warning: the change may not survive a crash (directory sync failed).")
+        return "\n".join(lines)
+    return (f"Already acknowledged by {who} at {cell(body.get('acknowledged_at'))}"
+            f" (revision {body['revision']}); nothing changed.")
+
+
 SHOW = {"agents": show_agents, "agent": show_agent,
         "incidents": show_incidents, "incident": show_incident,
-        "domains": show_domains, "domain": show_domain}
+        "domains": show_domains, "domain": show_domain,
+        "acknowledge": show_acknowledge}
 
 
 def parser():
     p = argparse.ArgumentParser(prog="infraguard-operator",
-                                description="InfraGuard operator view (read-only).")
+                                description="InfraGuard operator view.")
     p.add_argument("--socket", default=os.environ.get("INFRAGUARD_OPERATOR_SOCKET", DEFAULT_SOCKET),
                    help=argparse.SUPPRESS)
     sub = p.add_subparsers(dest="command", required=True)
@@ -262,8 +301,13 @@ def parser():
     domains.add_argument("--cursor")
     domain = sub.add_parser("domain", help="one domain: checks, expiry and incidents")
     domain.add_argument("id", metavar="DOMAIN")
+    acknowledge = sub.add_parser("acknowledge",
+                                 help="acknowledge an active incident (needs its current revision)")
+    acknowledge.add_argument("id", metavar="INCIDENT_ID")
+    acknowledge.add_argument("--revision", required=True,
+                             help="the revision shown by `incident INCIDENT_ID`")
 
-    for each in (agents, agent, incidents, incident, domains, domain):
+    for each in (agents, agent, incidents, incident, domains, domain, acknowledge):
         each.add_argument("--json", action="store_true", help="print the API's JSON answer")
     return p
 
@@ -275,7 +319,7 @@ def main(argv):
         return 2 if exit_.code else 0
 
     try:
-        status, body = request(args.socket, target_for(args))
+        status, body = request(args.socket, target_for(args), body_for(args))
     except (OSError, http.client.HTTPException, ValueError) as failure:
         print(f"ERROR: cannot reach the operator API at {args.socket}: {failure}", file=sys.stderr)
         return 3
@@ -287,6 +331,8 @@ def main(argv):
 
     if status != 200:
         message = body.get("error", {}).get("message", f"HTTP {status}") if isinstance(body, dict) else f"HTTP {status}"
+        if status == 409 and isinstance(body, dict) and body.get("revision"):
+            message += f" (current revision {body['revision']})"
         if not args.json:
             print(f"ERROR: {message}", file=sys.stderr)
         return 1

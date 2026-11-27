@@ -6,6 +6,7 @@ Design: docs/architecture/alerting.md.
 """
 
 import calendar
+import hashlib
 import contextlib
 import io
 import json
@@ -26,6 +27,7 @@ sys.path.insert(0, str(MASTER_DIR))
 import alert_config  # noqa: E402
 import alert_engine  # noqa: E402
 import alert_telegram  # noqa: E402
+import operator_actions  # noqa: E402
 from diagnostic_storage import DiagnosticStorage  # noqa: E402
 
 TOKEN = "123456789:" + "A" * 35
@@ -443,6 +445,70 @@ class IncidentTests(AlertingTestCase):
 
         self.assertEqual(self.sent(), [
             "lab-master [CRITICAL] lab-master: Master receiver not responding since 00:01 UTC"])
+
+
+class AcknowledgementTests(AlertingTestCase):
+    """The engine and the operator's acknowledge action on one incident:
+    an acknowledgement stops reminders for its episode, survives engine
+    runs, and a reopened episode starts unacknowledged."""
+
+    def setUp(self):
+        super().setUp()
+        self.settings = self.make_settings(ALERT_REMINDER_INTERVAL="3600")
+        (self.state / "alerts" / "audit").mkdir()
+
+    def acknowledge(self, at):
+        incident = self.open_incidents()[0]
+        path = self.state / "alerts" / "incidents" / "open" / f"{incident['id']}.json"
+        revision = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+        status, body = operator_actions.acknowledge(self.state, incident["id"], revision, 4242, now=at)
+        self.assertEqual((status, body["changed"]), (200, True))
+        return incident["id"]
+
+    def record(self, incident_id):
+        path = self.state / "alerts" / "incidents" / "open" / f"{incident_id}.json"
+        return json.loads(path.read_text())
+
+    def reminders(self):
+        return [text for text in self.sent() if "[STILL CRITICAL]" in text]
+
+    def test_unacknowledged_incident_is_reminded(self):
+        self.change(T0 + 60, "disk", "OK", "CRITICAL", {"usage_percent": "93"})
+        self.run_engine(T0 + 70)
+        self.run_engine(T0 + 3700)
+        self.assertEqual(len(self.reminders()), 1)
+
+    def test_acknowledged_incident_is_not_reminded_and_keeps_its_acknowledgement(self):
+        self.change(T0 + 60, "disk", "OK", "CRITICAL", {"usage_percent": "93"})
+        self.run_engine(T0 + 70)
+        incident_id = self.acknowledge(T0 + 100)
+        self.run_engine(T0 + 3700)
+        self.run_engine(T0 + 7400)
+
+        self.assertEqual(self.reminders(), [])
+        record = self.record(incident_id)
+        self.assertEqual((record["acknowledged"], record["acknowledged_by"]["uid"],
+                          record["acknowledged_at"]), (True, 4242, T0 + 100))
+
+    def test_reopened_episode_is_unacknowledged_and_reminded_again(self):
+        self.change(T0 + 60, "disk", "OK", "CRITICAL", {"usage_percent": "93"})
+        self.run_engine(T0 + 70)
+        incident_id = self.acknowledge(T0 + 100)
+        self.change(T0 + 600, "disk", "CRITICAL", "OK", {"usage_percent": "40"})
+        self.run_engine(T0 + 610)
+        self.change(T0 + 900, "disk", "OK", "CRITICAL", {"usage_percent": "95"})   # within 30 min
+        self.run_engine(T0 + 910)
+
+        record = self.record(incident_id)                     # the same incident, reopened
+        self.assertEqual(record["state"], "open")
+        self.assertIs(record["acknowledged"], False)
+        self.assertNotIn("acknowledged_by", record)
+        self.assertNotIn("acknowledged_at", record)
+        audit = (self.state / "alerts" / "audit" / "operator-actions.jsonl").read_text().splitlines()
+        self.assertEqual(len(audit), 1)                       # the earlier event is kept
+
+        self.run_engine(T0 + 910 + 3700)
+        self.assertEqual(len(self.reminders()), 1)
 
 
 class BootstrapTests(AlertingTestCase):

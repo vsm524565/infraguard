@@ -66,10 +66,10 @@ class ApiTestCase(unittest.TestCase):
 
         self.addCleanup(stop)
 
-    def call(self, method, target, body=None):
+    def call(self, method, target, body=None, headers=None):
         connection = UnixConnection(self.socket_path)
         try:
-            connection.request(method, target, body=body)
+            connection.request(method, target, body=body, headers=headers or {})
             response = connection.getresponse()
             data = response.read()
             return response.status, (json.loads(data) if data else None), response
@@ -165,11 +165,17 @@ class ContractTests(ApiTestCase):
 
         self.assertEqual((status, body["error"]["code"]), (503, "state_unavailable"))
 
-    def test_read_only(self):
-        for method in ("POST", "PUT", "PATCH", "DELETE"):
-            with self.subTest(method=method):
-                status, body, response = self.call(
-                    method, f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}/acknowledge", body=b"{}")
+    def test_other_writes_are_refused(self):
+        # Only POST to an incident's acknowledge action is a write.
+        cases = [(method, f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}/acknowledge")
+                 for method in ("PUT", "PATCH", "DELETE")]
+        cases += [("POST", target) for target in (
+            "/api/v1/operator/agents", f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}",
+            f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}/close",
+            f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}/silence", "/api/v1/operator/domains")]
+        for method, target in cases:
+            with self.subTest(method=method, target=target):
+                status, body, response = self.call(method, target, body=b"{}")
                 self.assertEqual((status, body["error"]["code"]), (405, "method_not_allowed"))
                 self.assertEqual(response.getheader("Allow"), "GET")
 
@@ -345,6 +351,91 @@ class ContractTests(ApiTestCase):
         _, _, response = self.call("GET", "/api/v1/operator/agents")
         self.assertEqual(response.getheader("Cache-Control"), "no-store")
         self.assertEqual(response.getheader("Content-Type"), "application/json")
+
+
+class AcknowledgeApiTests(ApiTestCase):
+    """POST /incidents/{id}/acknowledge over the socket. The action itself
+    is covered in test_operator_actions; this checks the HTTP side."""
+
+    def setUp(self):
+        super().setUp()
+        (self.state / "alerts" / "run.lock").touch()
+        (self.state / "alerts" / "audit").mkdir()
+        self.record = self.state / "alerts" / "incidents" / "open" / f"{fx.INCIDENT_DISK}.json"
+        self.target = f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}/acknowledge"
+
+    def current(self):
+        return self.get(f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}")[1]["incident"]["revision"]
+
+    def post(self, target, body, content_type="application/json"):
+        headers = {"Content-Type": content_type} if content_type else {}
+        status, answer, _ = self.call("POST", target, body=body, headers=headers)
+        return status, answer
+
+    def test_acknowledge_then_repeat(self):
+        rev = self.current()
+        status, body = self.post(self.target, json.dumps({"revision": rev}).encode())
+        self.assertEqual((status, body["changed"], body["audit"]), (200, True, "recorded"))
+        self.assertEqual(body["acknowledged_by"]["uid"], os.getuid())
+        self.assertEqual(self.server.last_peer_uid, os.getuid())
+
+        incident = self.get(f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}")[1]["incident"]
+        self.assertEqual((incident["lifecycle"], incident["revision"]), ("acknowledged", body["revision"]))
+        self.assertEqual(incident["acknowledged_by"], body["acknowledged_by"])
+
+        status, again = self.post(self.target, json.dumps({"revision": rev}).encode())
+        self.assertEqual((status, again["changed"], again["audit"]), (200, False, "not_written"))
+
+    def test_stale_revision_is_409(self):
+        status, body = self.post(self.target, b'{"revision": "0000000000000000"}')
+        self.assertEqual((status, body["error"]["code"], body["revision"]),
+                         (409, "stale_revision", self.current()))
+
+    def test_refusals_leave_the_record_unchanged(self):
+        data = self.record.read_bytes()
+        rev = self.current().encode()
+        good = b'{"revision": "' + rev + b'"}'
+        cases = [
+            ("bad id", "/api/v1/operator/incidents/NOT-AN-ID/acknowledge", good, "application/json", 400),
+            ("query string", self.target + "?force=1", good, "application/json", 400),
+            ("media type", self.target, good, "text/plain", 415),
+            ("no media type", self.target, good, None, 415),
+            ("extra field", self.target, b'{"revision": "' + rev + b'", "uid": 0}', "application/json", 400),
+            ("not JSON", self.target, b"revision=" + rev, "application/json", 400),
+            ("over 1 KiB", self.target, b" " * 1025, "application/json", 413),
+        ]
+        for name, target, body, content_type, expected in cases:
+            with self.subTest(name):
+                status, answer = self.post(target, body, content_type)
+                self.assertEqual(status, expected, answer)
+        self.assertEqual(self.record.read_bytes(), data)
+
+    def test_body_framing_rules_apply(self):
+        data = self.record.read_bytes()
+        head = (f"POST {self.target} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n").encode()
+        for name, extra, expected in (
+                ("chunked", b"Transfer-Encoding: chunked\r\n", b" 400 "),
+                ("two lengths", b"Content-Length: 2\r\nContent-Length: 2\r\n", b" 400 ")):
+            with self.subTest(name):
+                reply, _ = ContractTests.raw_reply(self, head + extra + b"\r\n{}")
+                self.assertIn(expected, reply.split(b"\r\n", 1)[0])
+        # A body that ends early gets no answer and changes nothing.
+        reply, _ = ContractTests.raw_reply(self, head + b"Content-Length: 40\r\n\r\n{", half_close=True)
+        self.assertEqual(reply, b"")
+        self.assertEqual(self.record.read_bytes(), data)
+
+    def test_unverified_peer_is_403(self):
+        data = self.record.read_bytes()
+        with patch.object(operator_api, "peer_uid", return_value=None):
+            status, body = self.post(self.target, json.dumps({"revision": self.current()}).encode())
+        self.assertEqual((status, body["error"]["code"]), (403, "forbidden"))
+        self.assertEqual(self.record.read_bytes(), data)
+
+    def test_missing_engine_lock_is_503(self):
+        (self.state / "alerts" / "run.lock").unlink()
+        status, body = self.post(self.target, json.dumps({"revision": self.current()}).encode())
+        self.assertEqual((status, body["error"]["code"]), (503, "state_unavailable"))
+        self.assertFalse((self.state / "alerts" / "run.lock").exists())
 
 
 class SocketTests(ApiTestCase):

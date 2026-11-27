@@ -14,7 +14,7 @@ export INFRAGUARD_STATE_DIR
 
 source "$SCRIPT_DIR/time_sync.sh"
 
-MASTER_VERSION="${MASTER_VERSION:-0.4.6}"
+MASTER_VERSION="${MASTER_VERSION:-0.4.7}"
 
 MASTER_USER="infraguard-master"
 MASTER_GROUP="infraguard-master"
@@ -22,6 +22,9 @@ MASTER_GROUP="infraguard-master"
 MASTER_INSTALL_DIR="${INFRAGUARD_MASTER_INSTALL_DIR:-/usr/local/lib/infraguard-master}"
 MASTER_CONFIG_DIR="${INFRAGUARD_MASTER_CONFIG_DIR:-/etc/infraguard-master}"
 MASTER_STATE_DIR="${INFRAGUARD_MASTER_STATE_DIR:-/var/lib/infraguard-master}"
+# Set only when the state directory is given explicitly. On an upgrade the
+# saved master.conf decides (resolve_master_state_dir).
+MASTER_STATE_DIR_OVERRIDE="${INFRAGUARD_MASTER_STATE_DIR:-}"
 MASTER_LOG_DIR="${INFRAGUARD_MASTER_LOG_DIR:-/var/log/infraguard-master}"
 MASTER_SOFTWARE_WAS_PRESENT="unknown"
 MASTER_SERVICE_WAS_INSTALLED="unknown"
@@ -70,6 +73,12 @@ OLD_ALERTS_COMMAND="/usr/local/sbin/infraguard-alerts"
 # The command is in /usr/bin because operators are ordinary accounts.
 MASTER_OPERATOR_SERVICE_UNIT="${INFRAGUARD_OPERATOR_SERVICE_UNIT_PATH:-/etc/systemd/system/infraguard-operator.service}"
 MASTER_OPERATOR_COMMAND="${INFRAGUARD_OPERATOR_COMMAND_PATH:-/usr/bin/infraguard-operator}"
+# Acknowledge slice: the operator API writes acknowledgements into two
+# directories of the state directory (the unit's ReadWritePaths). For a
+# state directory other than the default, this drop-in replaces those
+# paths; for the default one it is removed.
+MASTER_OPERATOR_STATE_DROPIN="${INFRAGUARD_OPERATOR_STATE_DROPIN_PATH:-$MASTER_OPERATOR_SERVICE_UNIT.d/state-paths.conf}"
+DEFAULT_MASTER_STATE_DIR="/var/lib/infraguard-master"
 OPERATOR_GROUP="infraguard-operator"
 OPERATOR_SOCKET="${INFRAGUARD_OPERATOR_SOCKET:-/run/infraguard-operator/operator.sock}"
 # Seconds to wait for the operator API's socket after starting it.
@@ -210,6 +219,7 @@ backup_external_runtime() {
         "$MASTER_ALERTS_COMMAND"
         "$MASTER_OPERATOR_SERVICE_UNIT"
         "$MASTER_OPERATOR_COMMAND"
+        "$MASTER_OPERATOR_STATE_DROPIN"
     )
 
     local file
@@ -273,6 +283,7 @@ restore_external_runtime() {
         "$MASTER_ALERTS_COMMAND"
         "$MASTER_OPERATOR_SERVICE_UNIT"
         "$MASTER_OPERATOR_COMMAND"
+        "$MASTER_OPERATOR_STATE_DROPIN"
     )
 
     local file
@@ -386,6 +397,130 @@ restore_external_runtime() {
 
     log_info "External Master runtime files restored."
 }
+# The state directory the installed services will use. receiver.py (and
+# through it the operator API and alerting) reads MASTER_STATE_DIR from
+# master.conf: the last such line, key and value trimmed. A missing key
+# means the default; a key that is present keeps its value, even empty.
+# An existing master.conf is kept on upgrade, so:
+# - with master.conf: its value is used, or the default when the key is
+#   absent. An empty or invalid saved value is refused, and so is an
+#   explicit INFRAGUARD_MASTER_STATE_DIR that differs: the services would
+#   keep using the saved directory, and the installer does not move state;
+# - without (fresh install): the explicit value, else the default; it is
+#   then written to the new master.conf.
+# Every path must be one a systemd unit can hold as written: absolute,
+# plain characters, no ".." component (see install_operator_state_dropin).
+# This runs as the first step, before anything is installed or changed
+# (only the installer's own log exists by then).
+resolve_master_state_dir() {
+    local config_file="$MASTER_CONFIG_DIR/master.conf"
+    local saved
+    local effective
+
+    if [[ -L "$config_file" ]]; then
+        log_error "Master configuration path is a symlink."
+        return 1
+    fi
+
+    if [[ -e "$config_file" && ! -f "$config_file" ]]; then
+        log_error "Unsupported Master configuration file type."
+        return 1
+    fi
+
+    if [[ -f "$config_file" ]]; then
+        # "found:<value>" for the last MASTER_STATE_DIR line, "missing" when none.
+        saved="$(awk '
+            { line = $0; sub(/^[ \t\r]+/, "", line); sub(/[ \t\r]+$/, "", line) }
+            line == "" || substr(line, 1, 1) == "#" || index(line, "=") == 0 { next }
+            {
+                key = substr(line, 1, index(line, "=") - 1)
+                value = substr(line, index(line, "=") + 1)
+                sub(/[ \t]+$/, "", key); sub(/^[ \t]+/, "", value)
+                if (key == "MASTER_STATE_DIR") { found = 1; last = value }
+            }
+            END { if (found) print "found:" last; else print "missing" }' "$config_file")" || {
+            log_error "Cannot read $config_file."
+            return 1
+        }
+
+        case "$saved" in
+            missing)
+                effective="$DEFAULT_MASTER_STATE_DIR"
+                ;;
+            found:)
+                log_error "MASTER_STATE_DIR is empty in $config_file; the installed services would use an empty path. Set it to the state directory (default $DEFAULT_MASTER_STATE_DIR) or remove the line."
+                return 1
+                ;;
+            found:*)
+                effective="${saved#found:}"
+                ;;
+            *)
+                log_error "Cannot read MASTER_STATE_DIR from $config_file."
+                return 1
+                ;;
+        esac
+
+        if [[ -n "$MASTER_STATE_DIR_OVERRIDE" && "$MASTER_STATE_DIR_OVERRIDE" != "$effective" ]]; then
+            log_error "INFRAGUARD_MASTER_STATE_DIR=$MASTER_STATE_DIR_OVERRIDE differs from the state directory in $config_file ($effective). The installed services keep using $effective; the installer does not move state. Run without the override, or change master.conf first."
+            return 1
+        fi
+    else
+        effective="${MASTER_STATE_DIR_OVERRIDE:-$DEFAULT_MASTER_STATE_DIR}"
+    fi
+
+    if ! valid_state_dir "$effective"; then
+        log_error "Unsupported Master state directory: '$effective' (an absolute path in canonical form: components of letters, digits, '.', '_' and '-', no '.' or '..' component, no repeated or trailing '/')."
+        return 1
+    fi
+
+    # The installer runs install -d -o infraguard-master on this path, as
+    # root: never on the filesystem root, under any spelling or link.
+    if ! state_dir_target_safe "$effective"; then
+        return 1
+    fi
+
+    MASTER_STATE_DIR="$effective"
+    log_info "Master state directory: $MASTER_STATE_DIR"
+}
+
+
+# A state directory usable everywhere the installer writes it, including
+# the operator unit's ReadWritePaths, spelled canonically: absolute, one
+# or more components of [A-Za-z0-9._-], no empty component (so no "//"
+# and no trailing "/"), and no "." or ".." component. Every spelling of
+# the filesystem root ("/", "/.", "/./", "//", "/a/..") is therefore
+# refused here, before anything is resolved.
+valid_state_dir() {
+    [[ "$1" =~ ^(/[A-Za-z0-9._-]+)+$ ]] || return 1
+    [[ "$1/" != */./* && "$1/" != */../* ]] || return 1
+}
+
+
+# The state directory must not lead the installer's root-run chown and
+# chmod (install -d -o ... -m 0750) anywhere else: refused when the path
+# itself is a symbolic link (install -d would change the link's target),
+# and when it resolves, through any link in its ancestors, to the
+# filesystem root. Logs the reason.
+state_dir_target_safe() {
+    local resolved
+
+    if [[ -L "$1" ]]; then
+        log_error "Master state directory $1 is a symbolic link; the installer would change ownership and mode of its target. Use the real directory."
+        return 1
+    fi
+
+    resolved="$(realpath -m -- "$1" 2>/dev/null)" || {
+        log_error "Cannot resolve the Master state directory $1."
+        return 1
+    }
+
+    if [[ -z "$resolved" || "$resolved" == "/" ]]; then
+        log_error "Master state directory $1 resolves to the filesystem root."
+        return 1
+    fi
+}
+
+
 # Decide the time-sync mode: the installer option, else the mode saved
 # in master.conf by an earlier install, else chrony.
 resolve_time_sync_mode() {
@@ -765,6 +900,42 @@ create_directories() {
         -g "$MASTER_GROUP" \
         -m 0750 \
         "$MASTER_LOG_DIR"
+
+    provision_operator_state || return 1
+}
+
+
+# The alert state the operator API writes (acknowledge slice): the open
+# incidents and audit directories (its only ReadWritePaths, which must
+# exist before it starts) and the engine lock it takes. Created as the
+# Master account, never as root: these paths are inside a directory that
+# account owns, so root never follows a link placed there. An existing
+# lock is kept (the engine and the API lock the same inode); a link or a
+# non-directory at any of these paths stops the installation.
+provision_operator_state() {
+    local alerts="$MASTER_STATE_DIR/alerts"
+    local path
+
+    for path in "$alerts" "$alerts/incidents" "$alerts/incidents/open" "$alerts/audit"; do
+        if [[ -L "$path" ]] || [[ -e "$path" && ! -d "$path" ]]; then
+            log_error "Unexpected file type at $path (expected a directory)."
+            return 1
+        fi
+    done
+    if [[ -L "$alerts/run.lock" ]] || [[ -e "$alerts/run.lock" && ! -f "$alerts/run.lock" ]]; then
+        log_error "Unexpected file type at $alerts/run.lock (expected a regular file)."
+        return 1
+    fi
+
+    runuser -u "$MASTER_USER" -- sh -c '
+        umask 027
+        mkdir -p -- "$1/incidents/open" "$1/audit" &&
+        chmod 0750 -- "$1" "$1/incidents" "$1/incidents/open" "$1/audit" &&
+        { [ -e "$1/run.lock" ] || : > "$1/run.lock"; }' sh "$alerts" || {
+        log_error "Could not provision the operator API state in $alerts."
+        return 1
+    }
+    log_info "Operator API state provisioned: $alerts (incidents/open, audit, run.lock)."
 }
 
 
@@ -1666,7 +1837,48 @@ install_operator_units() {
     install -o root -g root -m 0755 \
         "$command_source" "$MASTER_OPERATOR_COMMAND" || return 1
 
+    install_operator_state_dropin || return 1
+
     log_info "Operator API unit and command installed."
+}
+
+
+# For the default state directory the unit's own ReadWritePaths apply and
+# no drop-in is kept. For another state directory a drop-in resets them
+# to that directory's two write paths. Only plain path characters are
+# accepted (no spaces, quotes or % specifiers in a unit file).
+install_operator_state_dropin() {
+    local dropin="$MASTER_OPERATOR_STATE_DROPIN"
+    local alerts="$MASTER_STATE_DIR/alerts"
+    local content
+
+    if [[ -L "$dropin" ]] || [[ -e "$dropin" && ! -f "$dropin" ]]; then
+        log_error "Unexpected file type at $dropin."
+        return 1
+    fi
+
+    if [[ "$MASTER_STATE_DIR" == "$DEFAULT_MASTER_STATE_DIR" ]]; then
+        rm -f -- "$dropin" || return 1
+        return 0
+    fi
+
+    if ! valid_state_dir "$MASTER_STATE_DIR"; then
+        log_error "State directory unsuitable for the operator unit: $MASTER_STATE_DIR"
+        return 1
+    fi
+
+    content="# Written by the InfraGuard Master installer for the state directory
+# $MASTER_STATE_DIR: the operator API may write only these directories.
+[Service]
+ReadWritePaths=
+ReadWritePaths=$alerts/incidents/open
+ReadWritePaths=$alerts/audit"
+
+    install -d -o root -g root -m 0755 "$(dirname -- "$dropin")" || return 1
+    printf '%s\n' "$content" > "$dropin.new.$$" || return 1
+    install -o root -g root -m 0644 "$dropin.new.$$" "$dropin" || { rm -f -- "$dropin.new.$$"; return 1; }
+    rm -f -- "$dropin.new.$$"
+    log_info "Operator API write paths set for $MASTER_STATE_DIR: $dropin"
 }
 
 
@@ -1751,6 +1963,8 @@ apply_selinux_labels() {
         "$MASTER_OPERATOR_COMMAND"
     )
     local time_sync_path
+
+    [[ -f "$MASTER_OPERATOR_STATE_DROPIN" ]] && label_paths+=("$MASTER_OPERATOR_STATE_DROPIN")
 
     # The time-sync files exist only in chrony mode. With TIME_SYNC_MODE=
     # existing the installer has just removed them, and restorecon fails
@@ -2407,6 +2621,11 @@ main() {
 
     log_info "InfraGuard Master installer started."
     log_info "Version: $MASTER_VERSION"
+
+    # First: an empty, invalid or conflicting state directory stops the
+    # installation before any package is installed or anything changed.
+    run_step "Resolving the Master state directory" \
+        resolve_master_state_dir || return $?
 
     run_step "Checking prerequisites" \
         check_prerequisites || return $?

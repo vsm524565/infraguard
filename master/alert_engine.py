@@ -691,6 +691,12 @@ class AlertEngine:
         incident.update(state="open", severity=level, peak=level, text=text, opened_at=when,
                         changed_at=when, late=late, notified=False)
         incident.pop("resolved_at", None)
+        # An acknowledgement covers one episode (operator contract): the
+        # new one is unacknowledged and gets reminders again. The audit
+        # log keeps the earlier acknowledgement.
+        incident["acknowledged"] = False
+        incident.pop("acknowledged_at", None)
+        incident.pop("acknowledged_by", None)
         incident["reopen_times"] = [t for t in incident["reopen_times"]
                                     if when - t <= FLAP_WINDOW] + [when]
         self.changed.add(incident["id"])

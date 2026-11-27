@@ -1,8 +1,8 @@
 # Operator API contract (version 1)
 
-Status: **read-only, installed as a service from Master 0.4.5**
-(roadmap step 2). Writes (acknowledge, close, silence) follow in their
-own reviewed slice. Design: "operator, security and application checks" (roadmap steps 2–4, the design notes kept outside the repository).
+Status: **installed as a service from Master 0.4.5** (roadmap step 2).
+Reads, plus one write: **acknowledge** an incident. Close and silence
+follow in their own reviewed slices. Design: "operator, security and application checks" (roadmap steps 2–4, the design notes kept outside the repository).
 
 The CLI (`infraguard-operator`) and, later, the web UI use this contract;
 neither reads Master state files directly.
@@ -11,8 +11,9 @@ neither reads Master state files directly.
 |---|---|
 | Read projections | `master/operator_view.py` |
 | Socket server and routes | `master/operator_api.py` |
+| Write actions (acknowledge) | `master/operator_actions.py` |
 | Command line | `master/infraguard_operator.py` |
-| Tests (synthetic state, temporary socket) | `tests/test_operator_view.py`, `tests/test_operator_api.py`, `tests/test_operator_cli.py`, fixtures in `tests/operator_fixtures.py` |
+| Tests (synthetic state, temporary socket) | `tests/test_operator_view.py`, `tests/test_operator_api.py`, `tests/test_operator_cli.py`, `tests/test_operator_actions.py`, fixtures in `tests/operator_fixtures.py` |
 
 ## Transport and access
 
@@ -81,9 +82,13 @@ Errors:
 | 400 | `invalid_request` | Malformed ID, limit, cursor or condition; unknown or repeated parameter. Limits are ASCII digits only; a cursor's fields must have the list's types |
 | 400 | `invalid_request` | Body framing refused: any `Transfer-Encoding` (even empty), more than one `Content-Length`, or a `Content-Length` that is not made of ASCII digits (letters, signs, spaces inside, non-ASCII digits). Answered at once, without reading the body; the connection is closed, so a client still sending may see a connection error |
 | 404 | `not_found` | Unknown Agent, incident or domain, or no such endpoint |
-| 405 | `method_not_allowed` | Any method but GET (`Allow: GET`); this version is read-only |
+| 403 | `forbidden` | A write whose caller's user ID the kernel did not give |
+| 405 | `method_not_allowed` | Any method but GET, except POST to an incident's `acknowledge` action (`Allow: GET`) |
+| 409 | `stale_revision`, `incident_recovered` | Acknowledge: the incident changed since it was read, or has recovered. The current `revision` is returned beside `error` |
+| 415 | `unsupported_media_type` | A write body that is not `application/json` |
 | 413 | `invalid_request` | A `Content-Length` over 65536, or written with more than five digits even when its value is small (`000002`; one to five digits such as `00002` are read normally). Answered and closed the same way |
 | 414 | `invalid_request` | Request target too long |
+| 503 | `busy` | Acknowledge: the alert engine held its lock for more than 5 s; try again |
 | 503 | `state_unavailable` | Master state the answer needs exists but cannot be read: the state directory, the registry, an Agent's record or results, the alerting incidents or their history. Never reported as empty lists or as 404 |
 
 A directory that does not exist yet (nothing recorded) is empty, and a
@@ -144,14 +149,15 @@ alert engine) or `all` (also the archived history, about 90 days).
 | Field | Meaning |
 |---|---|
 | `incident_id` | 32 lowercase hex characters |
-| `revision` | Changes whenever the incident changes; writes will require it |
+| `revision` | Changes whenever the incident changes (first 16 hex digits of the SHA-256 of its record); acknowledge requires it |
 | `agent_id`, `hostname` | `master` / `Master` for the receiver check |
 | `component`, `item` | For example `services` and `cron`; `item` is `null` otherwise |
 | `severity`, `peak_severity` | Current and highest in this occurrence |
 | `summary` | Short text, for example `disk / at 93%` |
 | `condition` | `active` or `recovered` (the problem itself) |
 | `condition_since`, `recovered_at` | When it started; when it recovered (`null` while active) |
-| `lifecycle` | `open` or `acknowledged` (the operator's handling); `closed` comes with writes |
+| `lifecycle` | `open` or `acknowledged` (the operator's handling); `closed` comes with its own slice |
+| `acknowledged_at`, `acknowledged_by` | When and by whom (`{"uid", "user"}`, `user` may be `null`) the current episode was acknowledged; `null` when not acknowledged, or for an acknowledgement recorded before these fields existed |
 | `silenced_until` | End of a notification silence covering this server, or `null` |
 | `notified`, `reported_late`, `flapping` | Alerting state |
 | `source` | `current` or `history` |
@@ -163,8 +169,50 @@ writes) will not hide a problem that is still active on the server.
 
 The fields above plus `timeline`: what the alerting state records about
 this occurrence (`first_started`, `condition_started`,
-`severity_changed`, `recovered`), oldest first. Operator actions join it
-with the write slice.
+`severity_changed`, `recovered`), oldest first.
+
+### `POST /api/v1/operator/incidents/{incident_id}/acknowledge`
+
+Body: exactly `{"revision": "<16 lowercase hex>"}` as
+`application/json` (optionally `charset=utf-8`), at most 1024 bytes,
+framed and time-limited like every request body. No query string.
+
+- **Who:** anyone who can connect to the socket (root and the
+  `infraguard-operator` group). The actor is the user ID the kernel gives
+  for the connection (`SO_PEERCRED`) and its user name, both derived
+  by the server; the request cannot name an actor. Without a user ID:
+  403.
+- **Serialized with the alert engine:** the action opens the engine's
+  existing `alerts/run.lock` read-only (never creating or replacing it),
+  locks it exclusively, waiting at most 5 s (503 `busy` after that), and
+  re-reads the incident and compares the revision under that lock. It
+  holds the lock through the write and the audit append. A missing lock
+  or unreadable state is 503 `state_unavailable`.
+- **Outcomes, checked in this order:**
+
+| Case | Answer |
+|---|---|
+| Not among open incidents (unknown, or archived) | 404 `not_found` |
+| Record present but unreadable | 503 `state_unavailable` |
+| Recovered (still held in open storage) | 409 `incident_recovered` |
+| Already acknowledged in this episode | 200, `changed: false`: the original `acknowledged_at`/`acknowledged_by`, the current `revision`, `audit: "not_written"`. Nothing is rewritten, whatever revision was sent |
+| Revision differs | 409 `stale_revision` with the current `revision`. Never retried automatically: read the incident again |
+| Otherwise | 200, `changed: true`, the new `revision`, `acknowledged_at`, `acknowledged_by`, `audit`, `commit` |
+
+- **Durability:** the record is replaced atomically (a temporary file
+  in the same directory, flushed, then renamed) and its directory is
+  synced: `commit: "durable"`, or `"uncertain"` when the rename happened
+  but the directory sync failed (logged). A failure before the rename is
+  503 and leaves the record unchanged.
+- **Audit:** the incident record is the authority for the current
+  acknowledgement. One event is then appended to
+  `alerts/audit/operator-actions.jsonl` (action, incident ID, UID, user,
+  UTC time, revisions before and after) and synced: `audit: "recorded"`,
+  or `"incomplete"` (logged as ERROR) when that fails after the commit.
+- **Episodes:** an acknowledgement stops reminders for the current
+  episode only. When the engine reopens the incident (the problem comes
+  back within 30 minutes), the new episode starts unacknowledged; the
+  audit log keeps the earlier event.
 
 ### Domains
 
@@ -235,7 +283,11 @@ infraguard-operator incidents [--condition active|recovered|all] [--limit N] [--
 infraguard-operator incident INCIDENT_ID [--json]
 infraguard-operator domains [--limit N] [--cursor C] [--json]
 infraguard-operator domain DOMAIN [--json]
+infraguard-operator acknowledge INCIDENT_ID --revision REVISION [--json]
 ```
+
+`acknowledge` needs the revision `incident INCIDENT_ID` shows. On a stale
+revision it exits 1 and names the current one; it never retries.
 
 `--json` prints the API's answer unchanged (tested for parity). Exit
 status: 0 success, 1 the API returned an error, 2 usage, 3 the API could
@@ -251,7 +303,8 @@ not be reached.
 | Lock | `/run/infraguard-operator/operator.sock.lock` |
 | Command | `/usr/bin/infraguard-operator` (for operator accounts, so in every user's `PATH`) |
 | Group | `infraguard-operator`, created empty by the installer only when missing. Installs and upgrades never change its membership, and a rolled-back installation keeps it, like the Master account. Removing it (and deciding what happens to its members) belongs to the future uninstaller |
-| Sandbox | the whole file system read-only (`ProtectSystem=strict`) except the runtime directory; Unix sockets only (`RestrictAddressFamilies=AF_UNIX`); no home directories, devices or new privileges |
+| Sandbox | the whole file system read-only (`ProtectSystem=strict`) except the runtime directory and the two directories acknowledge writes, `alerts/incidents/open` and `alerts/audit` (`ReadWritePaths=`); Unix sockets only (`RestrictAddressFamilies=AF_UNIX`); no home directories, devices or new privileges |
+| Write paths | provisioned by the installer as `infraguard-master` (never as root, never following a link), with `alerts/run.lock` created only when missing. For a state directory other than `/var/lib/infraguard-master`, the drop-in `infraguard-operator.service.d/state-paths.conf` resets the write paths to that directory's two; it is backed up and restored with the unit on rollback |
 
 Give an account access, then log in again (group membership is read at
 login):
@@ -269,9 +322,7 @@ alerts are still sent.
 
 ## Not in this slice
 
-- Writes: acknowledge, close (with a reason), silence (with a bounded
-  expiry and a reason); each requires the incident's `revision` (409 when
-  stale), is serialized with the alert engine's lock and records the
-  caller's user ID. The service will then need write access to the
-  alerting state (`ReadWritePaths=`).
+- Close (with a reason) and silence (with a bounded expiry and a
+  reason): their own slices, on the same lock, revision and audit rules
+  as acknowledge.
 - Removing the group: there is no uninstaller yet; the uninstaller will own that policy.

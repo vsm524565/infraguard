@@ -89,6 +89,15 @@ def valid_agent_id(value):
         return False
 
 
+def acknowledged_by(raw):
+    """The recorded actor of an acknowledgement, {"uid", "user"}, or None."""
+    actor = raw.get("acknowledged_by") if raw.get("acknowledged") else None
+    if not isinstance(actor, dict) or not isinstance(actor.get("uid"), int) or isinstance(actor.get("uid"), bool):
+        return None
+    user = actor.get("user")
+    return {"uid": actor["uid"], "user": user if isinstance(user, str) else None}
+
+
 def valid_incident_id(value):
     return isinstance(value, str) and len(value) == 32 and all(c in "0123456789abcdef" for c in value)
 
@@ -397,6 +406,12 @@ class OperatorView:
             "condition_since": iso(raw.get("opened_at")) if isinstance(raw.get("opened_at"), (int, float)) else None,
             "recovered_at": iso(raw.get("resolved_at")) if not active and isinstance(raw.get("resolved_at"), (int, float)) else None,
             "lifecycle": "acknowledged" if raw.get("acknowledged") else "open",
+            # Who acknowledged and when; null for records from before the acknowledge slice
+            # or anything that is not a well-formed actor.
+            "acknowledged_at": (iso(raw.get("acknowledged_at"))
+                                if raw.get("acknowledged") and isinstance(raw.get("acknowledged_at"), (int, float))
+                                else None),
+            "acknowledged_by": acknowledged_by(raw),
             "silenced_until": iso(silenced),
             "notified": bool(raw.get("notified")),
             "reported_late": bool(raw.get("late")),
