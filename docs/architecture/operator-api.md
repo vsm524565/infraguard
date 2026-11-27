@@ -1,9 +1,8 @@
 # Operator API contract (version 1)
 
-Status: **read-only slice built** (roadmap step 2), not yet packaged or
-started by the installer. Writes (acknowledge, close, silence), the
-packaged service and the operator group follow in their own reviewed
-slices. Design: "operator, security and application checks" (roadmap steps 2–4, the design notes kept outside the repository).
+Status: **read-only, installed as a service from Master 0.4.5**
+(roadmap step 2). Writes (acknowledge, close, silence) follow in their
+own reviewed slice. Design: "operator, security and application checks" (roadmap steps 2–4, the design notes kept outside the repository).
 
 The CLI (`infraguard-operator`) and, later, the web UI use this contract;
 neither reads Master state files directly.
@@ -18,7 +17,7 @@ neither reads Master state files directly.
 ## Transport and access
 
 - HTTP/1.1 with JSON over a **Master-local Unix socket**, never a network
-  port. Default path `/run/infraguard-master/operator.sock`
+  port. Default path `/run/infraguard-operator/operator.sock`
   (`INFRAGUARD_OPERATOR_SOCKET` overrides it).
 - The socket is created with mode **0660**: only its owner and group can
   connect. The group is **`infraguard-operator`**, a dedicated group
@@ -27,8 +26,7 @@ neither reads Master state files directly.
   bot token in `alerting.conf` or the raw state files, which stay
   limited to the `infraguard-master` service account. The later web UI's
   service account joins this group; a read-only viewer group can be
-  added later because the API knows each caller's user ID. Set when the
-  service is packaged.
+  added later because the API knows each caller's user ID.
 - The server reads each caller's user ID from the socket
   (`SO_PEERCRED`). The write slice records it in audit entries.
 - The socket's whole lifecycle (reclaiming a stale socket, bind, listen,
@@ -50,8 +48,20 @@ neither reads Master state files directly.
 - On exit a server removes only the socket it created (same device,
   inode and change time), never one a replacement instance has put at
   the path since.
-- One request at a time; 10 s per request; request targets over 2048
-  characters are refused.
+- One request at a time. Two separate limits:
+  - **Request head:** 10 s of inactivity per receive (the socket
+    timeout); targets over 2048 characters are refused.
+  - **Request body:** this API uses no body, but one that is framed
+    acceptably is read and discarded before answering, so a client that
+    sends one still gets its answer. At most 65536 bytes, within **10 s
+    in total** from the end of the head, however steadily it arrives. A
+    body that ends early or misses that deadline gets no answer: the
+    connection is closed and nothing is routed.
+- A client that closes the connection before reading the whole answer
+  (a broken pipe, or a reset or aborted connection) is logged as one
+  line, `operator API: client closed the connection before the answer
+  was complete (…)`, not as a traceback. Every other failure while
+  handling a request keeps its full traceback in the journal.
 - The Agent receiver keeps its own listener and routes.
 
 ## Responses
@@ -69,8 +79,10 @@ Errors:
 | Status | `code` | When |
 |---|---|---|
 | 400 | `invalid_request` | Malformed ID, limit, cursor or condition; unknown or repeated parameter. Limits are ASCII digits only; a cursor's fields must have the list's types |
+| 400 | `invalid_request` | Body framing refused: any `Transfer-Encoding` (even empty), more than one `Content-Length`, or a `Content-Length` that is not 1–5 ASCII digits. Answered at once, without reading the body; the connection is closed, so a client still sending may see a connection error |
 | 404 | `not_found` | Unknown Agent or incident, or no such endpoint |
 | 405 | `method_not_allowed` | Any method but GET (`Allow: GET`); this version is read-only |
+| 413 | `invalid_request` | A `Content-Length` over 65536, or written with more than five digits even when its value is small (`000002`; one to five digits such as `00002` are read normally). Answered and closed the same way |
 | 414 | `invalid_request` | Request target too long |
 | 503 | `state_unavailable` | Master state the answer needs exists but cannot be read: the state directory, the registry, an Agent's record or results, the alerting incidents or their history. Never reported as empty lists or as 404 |
 
@@ -173,12 +185,37 @@ infraguard-operator incident INCIDENT_ID [--json]
 status: 0 success, 1 the API returned an error, 2 usage, 3 the API could
 not be reached.
 
+## Installed service (Master 0.4.5)
+
+| Item | Value |
+|---|---|
+| Unit | `infraguard-operator.service`, enabled and started by the installer after the receiver |
+| Runs as | user `infraguard-master` (owner of the state files), primary group `infraguard-operator` |
+| Socket | `/run/infraguard-operator/operator.sock`, `infraguard-master:infraguard-operator` 0660, in a runtime directory that systemd creates at start (0750) and removes at stop |
+| Lock | `/run/infraguard-operator/operator.sock.lock` |
+| Command | `/usr/bin/infraguard-operator` (for operator accounts, so in every user's `PATH`) |
+| Group | `infraguard-operator`, created empty by the installer only when missing. Installs and upgrades never change its membership, and a rolled-back installation keeps it, like the Master account. Removing it (and deciding what happens to its members) belongs to the future uninstaller |
+| Sandbox | the whole file system read-only (`ProtectSystem=strict`) except the runtime directory; Unix sockets only (`RestrictAddressFamilies=AF_UNIX`); no home directories, devices or new privileges |
+
+Give an account access, then log in again (group membership is read at
+login):
+
+```bash
+sudo usermod -aG infraguard-operator <user>
+```
+
+The installer checks the service at the end of every install and
+upgrade: the socket must appear within 10 s, owned by
+`infraguard-operator` with mode 0660, and `infraguard-operator agents`
+must get an answer. Otherwise the installation rolls back. The receiver
+does not depend on this service: if it stops, Agents still report and
+alerts are still sent.
+
 ## Not in this slice
 
 - Writes: acknowledge, close (with a reason), silence (with a bounded
   expiry and a reason); each requires the incident's `revision` (409 when
   stale), is serialized with the alert engine's lock and records the
-  caller's user ID.
-- The packaged `infraguard-operator` service and socket directory, the
-  `infraguard-operator` group (created by the installer, removed on
-  uninstall), and the launcher in `/usr/sbin`.
+  caller's user ID. The service will then need write access to the
+  alerting state (`ReadWritePaths=`).
+- Removing the group: there is no uninstaller yet; the uninstaller will own that policy.

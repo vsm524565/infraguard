@@ -35,11 +35,12 @@ InfraGuard/
 ```
 ## Current Status (November 22, 2026)
 
-**Pilot, not production-ready.** Agent 0.3.13 and Master 0.4.4 are lab-verified, but Agent and Master still talk plain HTTP: the enrollment token and metrics can be read on the network. Run it only on a trusted network until the security step of the 1.0 plan is done.
+**Pilot, not production-ready.** Agent 0.3.13 and Master 0.4.5 are lab-verified, but Agent and Master still talk plain HTTP: the enrollment token and metrics can be read on the network. Run it only on a trusted network until the security step of the 1.0 plan is done.
 
 What works today:
 - Agents on Ubuntu, Debian and AlmaLinux (SELinux enforcing) collect nine diagnostics, sign every message, and keep status changes while the Master is unreachable.
 - Masters on Ubuntu and AlmaLinux (firewall opened by the installer) store results, track online/stale/offline, and send **Telegram alerts**: one alert and one resolved notice per problem, including results reported late after a Master outage. Setup is offered by the installer (`sudo infraguard-alerts setup | test | status`).
+- A read-only **operator view** on the Master (0.4.5): `infraguard-operator agents | incidents` lists the fleet and incidents for root and members of the `infraguard-operator` group, through a sandboxed local service. Incident actions (acknowledge, close, silence) are not there yet.
 - Transactional installers with rollback, reproducible SHA-256-verified packages.
 
-Next: the operator view (a Master API and command line), then security (TLS, enrollment, signed releases). The 1.0 plan, its order and what is deliberately left for later are in [`docs/11-roadmap.md`](docs/11-roadmap.md); progress is in [`docs/12-progress-tracker.md`](docs/12-progress-tracker.md).
+Next: incident actions in the operator view, then security (TLS, enrollment, signed releases). The 1.0 plan, its order and what is deliberately left for later are in [`docs/11-roadmap.md`](docs/11-roadmap.md); progress is in [`docs/12-progress-tracker.md`](docs/12-progress-tracker.md).

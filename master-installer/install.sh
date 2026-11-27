@@ -14,7 +14,7 @@ export INFRAGUARD_STATE_DIR
 
 source "$SCRIPT_DIR/time_sync.sh"
 
-MASTER_VERSION="${MASTER_VERSION:-0.4.4}"
+MASTER_VERSION="${MASTER_VERSION:-0.4.5}"
 
 MASTER_USER="infraguard-master"
 MASTER_GROUP="infraguard-master"
@@ -64,6 +64,16 @@ MASTER_ALERTS_TIMER_UNIT="${INFRAGUARD_ALERTS_TIMER_UNIT_PATH:-/etc/systemd/syst
 # not include /usr/local/sbin, so "sudo infraguard-alerts" was not found.
 MASTER_ALERTS_COMMAND="${INFRAGUARD_ALERTS_COMMAND_PATH:-/usr/sbin/infraguard-alerts}"
 OLD_ALERTS_COMMAND="/usr/local/sbin/infraguard-alerts"
+# Operator API (Master 0.4.5): a Master-local read-only API on a Unix
+# socket and the infraguard-operator command. Members of OPERATOR_GROUP
+# may use it; they get no access to the bot token or the state files.
+# The command is in /usr/bin because operators are ordinary accounts.
+MASTER_OPERATOR_SERVICE_UNIT="${INFRAGUARD_OPERATOR_SERVICE_UNIT_PATH:-/etc/systemd/system/infraguard-operator.service}"
+MASTER_OPERATOR_COMMAND="${INFRAGUARD_OPERATOR_COMMAND_PATH:-/usr/bin/infraguard-operator}"
+OPERATOR_GROUP="infraguard-operator"
+OPERATOR_SOCKET="${INFRAGUARD_OPERATOR_SOCKET:-/run/infraguard-operator/operator.sock}"
+# Seconds to wait for the operator API's socket after starting it.
+OPERATOR_START_SECONDS="${INFRAGUARD_OPERATOR_START_SECONDS:-10}"
 # Host firewall (Master 0.4.2): "auto" opens the Master's port when
 # firewalld or an active ufw is running; "no" leaves the firewall alone.
 MASTER_FIREWALL="${INFRAGUARD_FIREWALL:-auto}"
@@ -77,6 +87,8 @@ LIVENESS_TIMER_WAS_ENABLED="unknown"
 LIVENESS_TIMER_WAS_ACTIVE="unknown"
 ALERTS_TIMER_WAS_ENABLED="unknown"
 ALERTS_TIMER_WAS_ACTIVE="unknown"
+OPERATOR_SERVICE_WAS_ENABLED="unknown"
+OPERATOR_SERVICE_WAS_ACTIVE="unknown"
 
 # SELinux file-context rule for the liveness script that systemd starts
 # directly. See apply_selinux_labels() for why it must be bin_t.
@@ -196,6 +208,8 @@ backup_external_runtime() {
         "$MASTER_ALERTS_SERVICE_UNIT"
         "$MASTER_ALERTS_TIMER_UNIT"
         "$MASTER_ALERTS_COMMAND"
+        "$MASTER_OPERATOR_SERVICE_UNIT"
+        "$MASTER_OPERATOR_COMMAND"
     )
 
     local file
@@ -257,6 +271,8 @@ restore_external_runtime() {
         "$MASTER_ALERTS_SERVICE_UNIT"
         "$MASTER_ALERTS_TIMER_UNIT"
         "$MASTER_ALERTS_COMMAND"
+        "$MASTER_OPERATOR_SERVICE_UNIT"
+        "$MASTER_OPERATOR_COMMAND"
     )
 
     local file
@@ -704,6 +720,16 @@ create_master_account() {
 
         echo "Created Master user: $MASTER_USER"
     fi
+
+    # The operator API's group (Master 0.4.5). Created empty: an admin
+    # adds operator accounts with usermod -aG. Like the Master user and
+    # group, it is kept if an installation is rolled back.
+    if getent group "$OPERATOR_GROUP" >/dev/null 2>&1; then
+        echo "Operator group already exists: $OPERATOR_GROUP"
+    else
+        groupadd --system "$OPERATOR_GROUP" || return 1
+        echo "Created operator group: $OPERATOR_GROUP"
+    fi
 }
 
 
@@ -1022,6 +1048,19 @@ begin_master_transaction() {
         ALERTS_TIMER_WAS_ACTIVE="false"
     fi
 
+    # The operator API service (absent before Master 0.4.5).
+    if systemctl is-enabled --quiet infraguard-operator.service 2>/dev/null; then
+        OPERATOR_SERVICE_WAS_ENABLED="true"
+    else
+        OPERATOR_SERVICE_WAS_ENABLED="false"
+    fi
+
+    if systemctl is-active --quiet infraguard-operator.service; then
+        OPERATOR_SERVICE_WAS_ACTIVE="true"
+    else
+        OPERATOR_SERVICE_WAS_ACTIVE="false"
+    fi
+
     # alerting.conf holds the bot token: a failed fresh installation
     # removes the file it created, never one that was already there.
     if [[ -L "$MASTER_CONFIG_DIR/alerting.conf" ]]; then
@@ -1218,6 +1257,7 @@ rollback_master_transaction() {
     # Stop the timers first so no run starts during recovery.
     stop_liveness_timer || result=1
     stop_alerts_timer || result=1
+    stop_operator_service || result=1
 
     # Stop the potentially activated new Master service.
     if [[ "$MASTER_SERVICE_WAS_INSTALLED" == "true" ]]; then
@@ -1293,6 +1333,7 @@ rollback_master_transaction() {
         restore_master_service_state || result=1
         restore_liveness_timer_state || result=1
         restore_alerts_timer_state || result=1
+        restore_operator_service_state || result=1
     else
         log_error "Service restoration skipped: rollback incomplete."
     fi
@@ -1533,6 +1574,7 @@ install_systemd_unit() {
 
     install_liveness_units || return 1
     install_alerting_units || return 1
+    install_operator_units || return 1
 
     systemctl daemon-reload || return 1
 
@@ -1601,6 +1643,30 @@ install_alerting_units() {
         "$MASTER_ALERTS_COMMAND" || return 1
 
     log_info "Alerting units and command installed."
+}
+
+
+# Install the operator API service and the infraguard-operator command
+# (Master 0.4.5).
+install_operator_units() {
+    local unit_source="$MASTER_INSTALL_DIR/systemd/infraguard-operator.service"
+    local command_source="$MASTER_INSTALL_DIR/bin/infraguard-operator"
+    local source
+
+    for source in "$unit_source" "$command_source"; do
+        if [[ ! -f "$source" || -L "$source" ]]; then
+            log_error "Operator API file not found: $source"
+            return 1
+        fi
+    done
+
+    install -o root -g root -m 0644 \
+        "$unit_source" "$MASTER_OPERATOR_SERVICE_UNIT" || return 1
+
+    install -o root -g root -m 0755 \
+        "$command_source" "$MASTER_OPERATOR_COMMAND" || return 1
+
+    log_info "Operator API unit and command installed."
 }
 
 
@@ -1681,6 +1747,8 @@ apply_selinux_labels() {
         "$MASTER_ALERTS_SERVICE_UNIT"
         "$MASTER_ALERTS_TIMER_UNIT"
         "$MASTER_ALERTS_COMMAND"
+        "$MASTER_OPERATOR_SERVICE_UNIT"
+        "$MASTER_OPERATOR_COMMAND"
     )
     local time_sync_path
 
@@ -1892,6 +1960,93 @@ restore_alerts_timer_state() {
     fi
 
     log_info "Original alerting timer state restored."
+}
+
+
+# Enable and (re)start the operator API, then prove it answers: the socket
+# appears, belongs to the operator group with mode 0660, and the packaged
+# command gets an answer through it (one fleet page, read-only). Runs
+# after the receiver is confirmed stable.
+enable_operator_service() {
+    local service="infraguard-operator.service"
+    local waited=0
+    local socket_info
+
+    systemctl enable "$service" || return 1
+    # restart, not start: an upgrade must run the new code.
+    systemctl restart "$service" || return 1
+
+    while [[ ! -S "$OPERATOR_SOCKET" ]]; do
+        if (( waited >= OPERATOR_START_SECONDS )); then
+            log_error "Operator API socket did not appear: $OPERATOR_SOCKET"
+            log_service_journal "$service"
+            return 1
+        fi
+        sleep 1
+        waited=$((waited + 1))
+    done
+
+    socket_info="$(stat -c '%a %G' -- "$OPERATOR_SOCKET")" || return 1
+
+    if [[ "$socket_info" != "660 $OPERATOR_GROUP" ]]; then
+        log_error "Operator API socket has unexpected access: $socket_info (expected 660 $OPERATOR_GROUP)."
+        return 1
+    fi
+
+    if ! "$MASTER_OPERATOR_COMMAND" --socket "$OPERATOR_SOCKET" agents --limit 1 \
+            >/dev/null 2>>"$INSTALL_LOG"; then
+        log_error "The operator command got no answer from the operator API."
+        log_service_journal "$service"
+        return 1
+    fi
+
+    echo "Operator API enabled ($OPERATOR_SOCKET, group $OPERATOR_GROUP)."
+    log_info "Operator API enabled; socket $socket_info; first request answered."
+}
+
+
+stop_operator_service() {
+    local result=0
+
+    if systemctl is-active --quiet infraguard-operator.service; then
+        systemctl stop infraguard-operator.service || result=1
+    fi
+
+    if systemctl is-enabled --quiet infraguard-operator.service 2>/dev/null; then
+        systemctl disable infraguard-operator.service || result=1
+    fi
+
+    return "$result"
+}
+
+
+restore_operator_service_state() {
+    local result=0
+
+    case "$OPERATOR_SERVICE_WAS_ENABLED" in
+        true)  systemctl enable infraguard-operator.service || result=1 ;;
+        false) ;;
+        *)
+            log_error "Original operator API enable state is unknown."
+            return 1
+            ;;
+    esac
+
+    case "$OPERATOR_SERVICE_WAS_ACTIVE" in
+        true)  systemctl start infraguard-operator.service || result=1 ;;
+        false) ;;
+        *)
+            log_error "Original operator API active state is unknown."
+            return 1
+            ;;
+    esac
+
+    if (( result != 0 )); then
+        log_error "Operator API state restoration failed."
+        return 1
+    fi
+
+    log_info "Original operator API state restored."
 }
 
 
@@ -2301,6 +2456,9 @@ main() {
     run_step "Enabling alerting timer" \
         enable_alerts_timer || return $?
 
+    run_step "Enabling operator API" \
+        enable_operator_service || return $?
+
     run_step "Opening the firewall for Agents" \
         open_firewall_ports || return $?
 
@@ -2327,6 +2485,7 @@ main() {
     echo "Configuration: $MASTER_CONFIG_DIR"
     echo "State: $MASTER_STATE_DIR"
     echo "Logs: $MASTER_LOG_DIR"
+    echo "Operator API: $OPERATOR_SOCKET (add an operator: sudo usermod -aG $OPERATOR_GROUP <user>)"
 
     offer_alert_setup
 }

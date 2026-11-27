@@ -7,6 +7,7 @@ the socket is not world-accessible, and the caller's user ID is known.
 
 import errno
 import http.client
+import io
 import json
 import os
 import socket
@@ -174,6 +175,171 @@ class ContractTests(ApiTestCase):
 
         incident = self.state / "alerts" / "incidents" / "open" / f"{fx.INCIDENT_DISK}.json"
         self.assertFalse(json.loads(incident.read_text())["acknowledged"])
+
+    def raw_exchange(self, head, body=b"", pause=0.3):
+        """Send the request head, wait, then the body, and read the reply:
+        the way a slow client (or an unlucky schedule) sends a request.
+        Returns (status line, error raised while sending the body)."""
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(5)
+        sock.connect(self.socket_path)
+        try:
+            sock.sendall(head)
+            send_error = None
+            if body:
+                time.sleep(pause)
+                try:
+                    sock.sendall(body)
+                except OSError as failure:
+                    send_error = failure
+            reply = b""
+            try:
+                while b"\r\n" not in reply:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    reply += chunk
+            except OSError as failure:
+                send_error = send_error or failure
+            return reply.split(b"\r\n", 1)[0].decode("latin-1"), send_error
+        finally:
+            sock.close()
+
+    def test_refused_method_reads_the_body_before_answering(self):
+        """Regression (lab, AlmaLinux .118): a POST with a body got a broken
+        pipe instead of 405, because the server answered and closed before
+        the client had sent its body."""
+        for method in ("POST", "PUT", "PATCH", "DELETE"):
+            with self.subTest(method=method):
+                status, send_error = self.raw_exchange(
+                    f"{method} /api/v1/operator/agents HTTP/1.1\r\nHost: x\r\n"
+                    "Content-Type: application/json\r\nContent-Length: 2\r\n\r\n".encode(),
+                    b"{}")
+                self.assertIsNone(send_error)
+                self.assertEqual(status, "HTTP/1.0 405 Method Not Allowed")
+        self.assertEqual(self.get("/api/v1/operator/agents")[0], 200)
+
+    def test_get_with_a_body_still_answers(self):
+        status, send_error = self.raw_exchange(
+            b"GET /api/v1/operator/agents HTTP/1.1\r\nHost: x\r\nContent-Length: 2\r\n\r\n", b"{}")
+        self.assertIsNone(send_error)
+        self.assertEqual(status, "HTTP/1.0 200 OK")
+
+    def raw_reply(self, data, half_close=False, trickle=None, budget=5):
+        """Send raw bytes and return everything the server sent back before
+        closing, plus the elapsed time. half_close shuts down our sending
+        side afterwards (premature EOF). trickle = (count, gap) then sends
+        one more byte every `gap` seconds, `count` times, stopping early
+        when the server closes."""
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(budget)
+        sock.connect(self.socket_path)
+        started = time.monotonic()
+        try:
+            sock.sendall(data)
+            if half_close:
+                sock.shutdown(socket.SHUT_WR)
+            if trickle:
+                count, gap = trickle
+                for _ in range(count):
+                    time.sleep(gap)
+                    try:
+                        sock.sendall(b"x")
+                    except OSError:
+                        break
+            reply = b""
+            try:
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    reply += chunk
+            except OSError:
+                pass
+            return reply, time.monotonic() - started
+        finally:
+            sock.close()
+
+    def head(self, method, *headers):
+        lines = [f"{method} /api/v1/operator/agents HTTP/1.1", "Host: x", *headers, "", ""]
+        return "\r\n".join(lines).encode()
+
+    def status_and_code(self, reply):
+        status = reply.split(b"\r\n", 1)[0].decode("latin-1")
+        body = reply.split(b"\r\n\r\n", 1)[1] if b"\r\n\r\n" in reply else b""
+        code = json.loads(body)["error"]["code"] if body.strip() else None
+        return status, code
+
+    def test_refused_framing_gets_an_error_without_draining(self):
+        """Framing the server will not read is answered at once (400 or
+        413), the connection closed, and nothing routed, for GET too."""
+        cases = [
+            (("Content-Length: 2", "Content-Length: 2"), "400", "duplicate Content-Length"),
+            (("Content-Length: 2", "Content-Length: 3"), "400", "conflicting Content-Length"),
+            (("Content-Length: abc",), "400", "not a number"),
+            (("Content-Length: -1",), "400", "negative"),
+            (("Content-Length: +2",), "400", "signed"),
+            (("Content-Length: ٢",), "400", "non-ASCII digit"),
+            (("Content-Length: 65537",), "413", "one over the cap"),
+            (("Content-Length: " + "9" * 40,), "413", "40 digits, never converted"),
+            (("Transfer-Encoding: chunked",), "400", "chunked"),
+            (("Transfer-Encoding:",), "400", "empty Transfer-Encoding"),
+            (("Transfer-Encoding: chunked", "Content-Length: 2"), "400", "both headers"),
+        ]
+        for method in ("GET", "POST"):
+            for headers, status, name in cases:
+                with self.subTest(method=method, case=name):
+                    reply, elapsed = self.raw_reply(self.head(method, *headers))
+                    line, code = self.status_and_code(reply)
+                    self.assertTrue(line.startswith(f"HTTP/1.0 {status} "), line)
+                    self.assertEqual(code, "invalid_request")
+                    self.assertNotIn(b'"agents"', reply)      # never routed
+                    self.assertLess(elapsed, 2)
+        self.assertEqual(self.get("/api/v1/operator/agents")[0], 200)
+
+    def test_no_body_and_a_body_at_the_cap_are_accepted(self):
+        reply, _ = self.raw_reply(self.head("GET"))
+        self.assertTrue(reply.startswith(b"HTTP/1.0 200 "))
+        body = b"x" * operator_api.MAX_DISCARD_BYTES
+        reply, _ = self.raw_reply(self.head("POST", f"Content-Length: {len(body)}") + body)
+        self.assertEqual(self.status_and_code(reply), ("HTTP/1.0 405 Method Not Allowed", "method_not_allowed"))
+        reply, _ = self.raw_reply(self.head("GET", "Content-Length: 00002") + b"{}")
+        self.assertTrue(reply.startswith(b"HTTP/1.0 200 "))
+
+    def test_premature_end_of_body_is_not_routed(self):
+        """A declared body that ends early (the client closes its side)
+        gets no answer: no GET result, no 405."""
+        for method in ("GET", "POST"):
+            with self.subTest(method=method):
+                reply, elapsed = self.raw_reply(self.head(method, "Content-Length: 10") + b"abc",
+                                                half_close=True)
+                self.assertEqual(reply, b"")
+                self.assertLess(elapsed, 2)
+        self.assertEqual(self.get("/api/v1/operator/agents")[0], 200)
+
+    def test_slow_body_is_cut_at_the_total_deadline(self):
+        """A client that keeps making progress (a byte every 0.1 s, each
+        well inside the inactivity timeout) is still cut off when the total
+        body budget runs out, gets no answer, and the server then serves
+        the next request."""
+        with patch.object(operator_api, "BODY_DEADLINE", 0.8):
+            for method in ("GET", "POST"):
+                with self.subTest(method=method):
+                    reply, elapsed = self.raw_reply(
+                        self.head(method, "Content-Length: 100"), trickle=(40, 0.1), budget=6)
+                    self.assertEqual(reply, b"")
+                    self.assertGreaterEqual(elapsed, 0.8)
+                    self.assertLess(elapsed, 2.5)          # 40 bytes would take 4 s
+        self.assertEqual(self.get("/api/v1/operator/agents")[0], 200)
+
+    def test_body_within_the_deadline_still_answers(self):
+        """The delayed body of the lab regression arrives well inside the
+        budget, in several pieces: 405 for POST, 200 for GET."""
+        with patch.object(operator_api, "BODY_DEADLINE", 3):
+            reply, _ = self.raw_reply(self.head("POST", "Content-Length: 3") + b"a", trickle=(2, 0.3))
+            self.assertEqual(self.status_and_code(reply), ("HTTP/1.0 405 Method Not Allowed", "method_not_allowed"))
+            reply, _ = self.raw_reply(self.head("GET", "Content-Length: 3") + b"a", trickle=(2, 0.3))
+            self.assertTrue(reply.startswith(b"HTTP/1.0 200 "))
 
     def test_responses_are_not_cached(self):
         _, _, response = self.call("GET", "/api/v1/operator/agents")
@@ -392,6 +558,75 @@ class SocketTests(ApiTestCase):
         finally:
             server.server_close()
         self.assertFalse(os.path.exists(stale))  # removed on close
+
+
+class ClientHangupTests(ApiTestCase):
+    """The .105 lab finding: the lab's client read the 405 status line and
+    exited before the body was written, and the server's BrokenPipeError
+    reached the journal as a traceback."""
+
+    def test_client_leaving_after_the_headers_logs_one_line(self):
+        # Hold the server between the header write and the body write
+        # until the client has closed, so the race happens every time.
+        closed = threading.Event()
+        original = operator_api.OperatorHandler.flush_headers
+
+        def flush_then_wait(handler):
+            original(handler)
+            closed.wait(2)
+
+        log = io.StringIO()
+        with patch.object(operator_api.OperatorHandler, "flush_headers", flush_then_wait), \
+                patch("sys.stderr", log):
+            for method in ("POST", "GET"):
+                closed.clear()
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                sock.settimeout(5)
+                sock.connect(self.socket_path)
+                body = b"{}" if method == "POST" else b""
+                sock.sendall(f"{method} /api/v1/operator/agents HTTP/1.1\r\n"
+                             f"Host: x\r\nContent-Length: {len(body)}\r\n\r\n".encode() + body)
+                head = b""
+                while b"\r\n\r\n" not in head:
+                    chunk = sock.recv(1)
+                    self.assertTrue(chunk, "the server closed before the headers")
+                    head += chunk
+                sock.close()
+                closed.set()
+                # The next request is served only after the failed one ended.
+                status, _, _ = self.call("GET", "/api/v1/operator/agents")
+                self.assertEqual(status, 200)
+
+        text = log.getvalue()
+        self.assertNotIn("Traceback", text)
+        self.assertNotIn("ERROR", text)
+        self.assertEqual(text.count("client closed the connection before the answer was complete"), 2)
+
+    def raise_and_handle(self, failure):
+        log = io.StringIO()
+        with patch("sys.stderr", log):
+            try:
+                raise failure
+            except Exception:
+                self.server.handle_error(None, "")
+        return log.getvalue()
+
+    def test_each_hangup_error_is_one_line(self):
+        for failure in (BrokenPipeError(32, "Broken pipe"), ConnectionResetError(104, "reset"),
+                        ConnectionAbortedError(103, "aborted")):
+            with self.subTest(type(failure).__name__):
+                text = self.raise_and_handle(failure)
+                self.assertEqual(text.count("\n"), 1)
+                self.assertIn(type(failure).__name__, text)
+                self.assertNotIn("Traceback", text)
+
+    def test_other_errors_keep_the_traceback(self):
+        for failure in (RuntimeError("boom"), OSError(5, "I/O error"), ValueError("bad")):
+            with self.subTest(type(failure).__name__):
+                text = self.raise_and_handle(failure)
+                self.assertIn("Traceback", text)
+                self.assertIn(type(failure).__name__, text)
+                self.assertNotIn("client closed the connection", text)
 
 
 class EntryPointTests(unittest.TestCase):

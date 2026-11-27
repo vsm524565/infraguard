@@ -1,0 +1,7 @@
+#!/bin/sh
+# InfraGuard operator command (Master 0.4.5). Installed as
+# /usr/bin/infraguard-operator: a command for operator accounts (members
+# of the infraguard-operator group), not only for root, so it lives where
+# every user's PATH looks. It talks to the operator API's socket and
+# reads no state files itself.
+exec /usr/bin/python3 /usr/local/lib/infraguard-master/master/infraguard_operator.py "$@"

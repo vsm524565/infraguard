@@ -21,6 +21,9 @@ MASTER_LIVENESS_TIMER_UNIT="$TEST_ROOT/systemd/fleet-liveness.timer"
 MASTER_ALERTS_SERVICE_UNIT="$TEST_ROOT/systemd/alerts.service"
 MASTER_ALERTS_TIMER_UNIT="$TEST_ROOT/systemd/alerts.timer"
 MASTER_ALERTS_COMMAND="$TEST_ROOT/sbin/infraguard-alerts"
+# Absent before the first install of the operator API (Master 0.4.5).
+MASTER_OPERATOR_SERVICE_UNIT="$TEST_ROOT/systemd/operator.service"
+MASTER_OPERATOR_COMMAND="$TEST_ROOT/bin/infraguard-operator"
 
 EXTERNAL_BACKUP_DIR=""
 EXTERNAL_BACKUP_READY="false"

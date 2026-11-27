@@ -14,6 +14,9 @@ master/domain_bridge.py
 master/domain_contract.py
 master/domain-backend.sh
 master/domain-probes.sh
+master/operator_view.py
+master/operator_api.py
+master/infraguard_operator.py
 
 master-installer/install.sh -> installer/install.sh
 installer/time_sync.sh
@@ -23,6 +26,8 @@ packaging/systemd/infraguard-fleet-liveness.timer -> systemd/infraguard-fleet-li
 packaging/systemd/infraguard-alerts.service -> systemd/infraguard-alerts.service
 packaging/systemd/infraguard-alerts.timer -> systemd/infraguard-alerts.timer
 packaging/infraguard-alerts -> bin/infraguard-alerts
+packaging/systemd/infraguard-operator.service -> systemd/infraguard-operator.service
+packaging/infraguard-operator -> bin/infraguard-operator
 
 installer/time_sync.sh -> infraguard-time-sync/time_sync.sh
 packaging/systemd/infraguard-time-sync.service -> systemd/infraguard-time-sync.service

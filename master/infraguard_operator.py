@@ -8,7 +8,7 @@
     infraguard-operator incident INCIDENT_ID [--json]
 
 Talks to the operator API over its Master-local socket
-(INFRAGUARD_OPERATOR_SOCKET, default /run/infraguard-master/operator.sock),
+(INFRAGUARD_OPERATOR_SOCKET, default /run/infraguard-operator/operator.sock),
 so it shows exactly what the API, and later the web UI, show. --json
 prints the API's answer unchanged.
 
@@ -24,7 +24,7 @@ import socket
 import sys
 from urllib.parse import quote, urlencode
 
-DEFAULT_SOCKET = "/run/infraguard-master/operator.sock"
+DEFAULT_SOCKET = "/run/infraguard-operator/operator.sock"
 PREFIX = "/api/v1/operator"
 TIMEOUT = 15
 
