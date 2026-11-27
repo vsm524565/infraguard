@@ -18,7 +18,8 @@
 #                        One domain: checks, expiry, incidents (JSON).
 #
 # State, under ${INFRAGUARD_MASTER_STATE_DIR:-/var/lib/infraguard-master}/domain:
-#   lock                           held by every write
+#   lock                           held exclusively by every write and
+#                                  shared by every read (list, show)
 #   probes/ID.json                 registered probes (domain-probes.sh)
 #   domains/D/current.json         latest result per check, primary
 #                                  availability, and the deduplication index
@@ -50,6 +51,7 @@ readonly HISTORY_DAYS=7
 readonly INCIDENT_HISTORY_DAYS=90
 readonly PENDING_MAX=200            # pending notifications kept at most
 readonly LOCK_WAIT=10
+readonly READ_LOCK_WAIT=5         # below the bridge's 10 s backend timeout
 
 DOMAIN_RE='^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.com$'
 
@@ -277,10 +279,13 @@ cmd_apply() {
     fi
 
     dir="$ROOT/domains/$domain"
-    mkdir -p -- "$dir/history" "$dir/incidents/open" "$dir/incidents/history" \
-        "$ROOT/notifications/pending" 2>/dev/null || fail 1 "cannot create $dir"
+    # The lock exists and is held before any domain state is created, so
+    # a reader never finds published state without its lock (read_lock).
+    mkdir -p -- "$ROOT" 2>/dev/null || fail 1 "cannot create $ROOT"
     exec 9>>"$ROOT/lock" || fail 1 "cannot open $ROOT/lock"
     flock -w "$LOCK_WAIT" 9 || fail 1 "domain state is locked by another writer"
+    mkdir -p -- "$dir/history" "$dir/incidents/open" "$dir/incidents/history" \
+        "$ROOT/notifications/pending" 2>/dev/null || fail 1 "cannot create $dir"
 
     incident_file="$dir/incidents/open/availability.json"
     WORK="$(mktemp -d "$ROOT/.apply.XXXXXX")" || fail 1 "cannot create a work directory"
@@ -497,9 +502,38 @@ readable_dir() {
     [[ -d "$1" && -r "$1" && -x "$1" ]] || fail 1 "cannot read $1"
 }
 
+# Reads hold the lock shared, so a read never sees a write half done
+# (an open incident listed, then removed by apply before it is read).
+# The lock file is opened read-only: the operator service runs with the
+# state directory read-only and must not create anything in it. A writer
+# holds the lock only for one apply; a read that cannot get it within
+# READ_LOCK_WAIT fails (503 to operators) instead of reading a changing
+# state.
+#
+# apply creates and takes the lock before it creates any domain state.
+# So with no lock file, nothing has been published: READ_STATE=empty and
+# the caller answers "no domains" without scanning. If domains/ exists
+# without a lock, the lock is looked for once more (a first apply may
+# have just created both), and otherwise the store is not one this
+# backend wrote: unavailable (exit 1), never read unlocked.
+read_lock() {
+    READ_STATE="locked"
+    readable_dir "$ROOT"
+    if [[ ! -e "$ROOT/lock" ]]; then
+        if [[ ! -e "$ROOT/domains" ]]; then
+            READ_STATE="empty"
+            return 0
+        fi
+        [[ -e "$ROOT/lock" ]] || fail 1 "domain state exists without its lock file"
+    fi
+    exec 9<"$ROOT/lock" || fail 1 "cannot open $ROOT/lock for reading"
+    flock -s -w "$READ_LOCK_WAIT" 9 || fail 1 "domain state is locked by a writer"
+}
+
 cmd_list() {
     parse_now "$@"
-    [[ -d "$ROOT" ]] || { jq -cn '{domains: []}'; return 0; }
+    read_lock
+    [[ "$READ_STATE" == "locked" ]] || { jq -cn '{domains: []}'; return 0; }
     readable_dir "$ROOT"
     readable_dir "$ROOT/domains"
     local dir rows=""
@@ -517,6 +551,8 @@ cmd_show() {
     shift || true
     [[ "$domain" =~ $DOMAIN_RE ]] || fail 2 "show needs a lowercase .com domain"
     parse_now "$@"
+    read_lock
+    [[ "$READ_STATE" == "locked" ]] || fail 3 "unknown domain $domain"
     local dir="$ROOT/domains/$domain" open summary recent
     readable_dir "$ROOT"
     readable_dir "$ROOT/domains"

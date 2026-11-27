@@ -29,6 +29,8 @@ import calendar
 import json
 import os
 import re
+import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -99,7 +101,8 @@ def verify_signature(public_key, message, signature):
 
 
 def _backend(state_dir, *args, stdin=None):
-    """Run a fixed backend command; (exit status, parsed JSON or None, stderr)."""
+    """Run a fixed backend command; (exit status, parsed JSON or None, stderr).
+    Used for the receiver's apply; reads use _read_backend()."""
     env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C",
            "INFRAGUARD_MASTER_STATE_DIR": str(state_dir)}
     try:
@@ -112,6 +115,64 @@ def _backend(state_dir, *args, stdin=None):
     except ValueError:
         return 1, None, "backend printed invalid JSON"
     return result.returncode, output, result.stderr.strip()[:300]
+
+
+def _stop_group(process):
+    """SIGKILL a read's whole process group (bash and any jq, find or sort
+    it started), then collect it. A child left running would keep holding
+    the shared domain lock (inherited descriptor) and block the
+    receiver's writes."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    try:
+        process.communicate(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+
+
+def _read_backend(state_dir, *args):
+    """Run a read command (list, show) like _backend(), isolated.
+
+    Each read gets its own process group, so a timeout stops every
+    process it started, and its own scratch directory as TMPDIR, removed
+    here whatever happened to the backend (its EXIT trap does not run
+    when it is killed). Under the operator service that directory is
+    inside the service's private /tmp. A scratch directory that cannot be
+    created is a backend failure (503), like any other.
+
+    Only reads: apply keeps _backend(). Killing an apply part-way through
+    its persistent writes is a different question (its staging directory
+    and partial history), not answered by this release."""
+    try:
+        scratch = tempfile.mkdtemp(prefix="infraguard-domain-")
+    except OSError as error:
+        return 1, None, f"cannot create a scratch directory: {error}"
+    try:
+        env = {"PATH": os.environ.get("PATH", "/usr/bin:/bin"), "LC_ALL": "C",
+               "INFRAGUARD_MASTER_STATE_DIR": str(state_dir), "TMPDIR": scratch}
+        try:
+            process = subprocess.Popen(
+                [str(BACKEND), *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, text=True, env=env, start_new_session=True)
+        except OSError as error:
+            return 1, None, str(error)
+        try:
+            stdout, stderr = process.communicate(timeout=BACKEND_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            _stop_group(process)
+            return 1, None, f"backend timed out after {BACKEND_TIMEOUT} s"
+        except BaseException:
+            _stop_group(process)
+            raise
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    try:
+        output = json.loads(stdout) if process.returncode == 0 else None
+    except ValueError:
+        return 1, None, "backend printed invalid JSON"
+    return process.returncode, output, stderr.strip()[:300]
 
 
 def ingest(body, state_dir, now=None):
@@ -191,7 +252,7 @@ def list_domains(state_dir, now=None, limit=None, cursor=None):
     except operator_view.ViewError as failure:
         return _error(failure.status, failure.code, failure.message)
     args = ["list"] + (["--now", str(int(now))] if now is not None else [])
-    code, result, _ = _backend(state_dir, *args)
+    code, result, _ = _read_backend(state_dir, *args)
     if code != 0 or result is None:
         return _error(503, "state_unavailable", "Domain state cannot be read.")
     page, next_cursor = operator_view.paginate(
@@ -203,7 +264,7 @@ def get_domain(state_dir, domain, now=None):
     if not isinstance(domain, str) or not DOMAIN_RE.fullmatch(domain):
         return _error(400, "invalid_request", "Domain must be a lowercase .com name.")
     args = ["show", domain] + (["--now", str(int(now))] if now is not None else [])
-    code, result, _ = _backend(state_dir, *args)
+    code, result, _ = _read_backend(state_dir, *args)
     if code == 3:
         return _error(404, "not_found", "Domain not found.")
     if code != 0 or result is None:

@@ -89,6 +89,16 @@ Ansible playbooks (after the owner's Ansible course).
 
 Releases so far in this plan:
 - [x] Master 0.4.3 (domain monitoring pilot for vivekshyamm.com, a workstream outside the 1.0 plan; PRs #24, #26, #27): accepts Ed25519-signed results from a domain probe on `POST /api/v1/domain-results` (plain HTTP accepted for the pilot, moves to TLS in step 3); a Bash backend keeps current state, 7-day history, freshness and availability incidents (3 failed slots open, a newer success recovers); DOWN/UP alerts go through the existing Telegram outbox; `domain-probes.sh add|list|remove`; `jq` is now a prerequisite (installed when missing). Fixes: an AlmaLinux upgrade with `TIME_SYNC_MODE=existing` rolled back (restorecon on removed time-sync files, present since 0.4.2); the timestamp is checked before the signature. Probe side, not part of the Master package: `domain-monitor/install-probe.sh` (cron every minute, bounded spool). Verified November 26 on AlmaLinux 10.2 (.118, SELinux enforcing) with the full plan in `docs/architecture/domain-lab-test.md` and on Ubuntu 24.04 (.105): upgrade from 0.4.2 by the bootstrap, Agents still reporting, incident and recovery with one Telegram message each on both. The lab found incidents never opening on jq 1.7.1 (Ubuntu 24.04, AlmaLinux 10 ship it; the tests had run on 1.8) and a probe orphan holding the dispatch lock; both fixed before release. Open: 24-hour size measurement.
+- [x] Master 0.4.6 (roadmap step 2, read-only baseline complete; incident actions still open): domain list and detail (`infraguard-operator domains`, `domain DOMAIN`) through the installed, sandboxed operator service.
+  - **Read consistency:** a reproduced read/write race is fixed: about 0.5% of reads during an apply gave a spurious 503 before, none after. Reads hold the domain lock shared and open it read-only; apply takes the lock before publishing; published state without its lock gives 503.
+  - **Isolation:** each read runs in its own process group with a private scratch directory, both stopped or removed on a timeout. A scratch directory that cannot be created gives 503. Fleet and incident reads are unaffected by a domain failure.
+  - **Verified November 27** on Ubuntu 24.04 (.105) and AlmaLinux 10.2 (.118, SELinux enforcing), archive SHA-256 `bd117c91e551cec31ac1b26c401858642a15289b54d4b3c8c82b499642628edf`. All 21 installed files matched the reviewed archive, and both lab scripts passed on both Masters: the 0.4.5 operator regression and the 0.4.6 domain-reads check.
+    - The domain-reads check ran a copy of the installed unit (same identity and sandbox) on throwaway state with synthetic domains: expiry, incidents, paging, error codes, a writer holding the lock, private scratch, reads changing nothing, unreadable state.
+    - .118: Enforcing, 0 AVC denials. Agent liveness unchanged. No Telegram messages.
+  - **Open:**
+    - controlled signed ingestion, in the final end-to-end test with the .118 active-Agent check;
+    - recovery from an interrupted apply (not claimed);
+    - the jq version banner on .118 printed without a number (reads worked): record `rpm -q jq` at the next lab check.
 - [x] Master 0.4.5 (roadmap step 2, read-only operator service; incident actions still open): packages the read-only operator API as `infraguard-operator.service` and adds the `/usr/bin/infraguard-operator` command.
   - **Service:** it runs as `infraguard-master` with primary group `infraguard-operator`, and the group is created only when missing. The socket is `/run/infraguard-operator/operator.sock`, mode 0660, in a 0750 runtime directory. The sandbox is ProtectSystem=strict, ProtectHome, PrivateTmp, PrivateDevices, NoNewPrivileges and AF_UNIX only.
   - **Installer:** it enables the service, checks the socket and makes one root read; the unit and command are part of backup, rollback and SELinux relabel.
@@ -113,7 +123,7 @@ Step 2 of the 1.0 plan: the operator view (November 22, 2026).
 
 Status: pilot, not production-ready (plain HTTP between Agent and
 Master). Released and tagged: Agent 0.3.13 (`agent-v0.3.13`), Master
-0.4.5 (`master-v0.4.5`). Findings 1–24 of the November 15 lab test are
+0.4.6 (`master-v0.4.6`). Findings 1–24 of the November 15 lab test are
 resolved or closed (14 without a code change, 17 lab-only); finding 25
 (installer cannot return a server to the default service list) is open
 with a documented workaround.

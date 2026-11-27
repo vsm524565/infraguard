@@ -79,7 +79,7 @@ Errors:
 | Status | `code` | When |
 |---|---|---|
 | 400 | `invalid_request` | Malformed ID, limit, cursor or condition; unknown or repeated parameter. Limits are ASCII digits only; a cursor's fields must have the list's types |
-| 400 | `invalid_request` | Body framing refused: any `Transfer-Encoding` (even empty), more than one `Content-Length`, or a `Content-Length` that is not 1–5 ASCII digits. Answered at once, without reading the body; the connection is closed, so a client still sending may see a connection error |
+| 400 | `invalid_request` | Body framing refused: any `Transfer-Encoding` (even empty), more than one `Content-Length`, or a `Content-Length` that is not made of ASCII digits (letters, signs, spaces inside, non-ASCII digits). Answered at once, without reading the body; the connection is closed, so a client still sending may see a connection error |
 | 404 | `not_found` | Unknown Agent, incident or domain, or no such endpoint |
 | 405 | `method_not_allowed` | Any method but GET (`Allow: GET`); this version is read-only |
 | 413 | `invalid_request` | A `Content-Length` over 65536, or written with more than five digits even when its value is small (`000002`; one to five digits such as `00002` are read normally). Answered and closed the same way |
@@ -173,6 +173,23 @@ They are answered by the domain bridge through its Bash backend, which
 owns the domain rules, at the server's clock. State that exists but
 cannot be read, at any level, is 503, never an empty list or 404.
 
+Under the installed service (Master 0.4.6), a domain read:
+- holds the domain lock shared, so it never sees a write half done. A
+  write in progress delays it; one that holds the lock more than 5 s
+  gives 503. The lock file is opened read-only, and reads need no write
+  access to the state;
+- runs the backend in its own process group with a scratch directory of
+  its own (inside the service's private `/tmp`). Both are cleaned up
+  whatever happens; after 10 s every process of that call is stopped and
+  the answer is 503, as when the scratch directory cannot be created;
+- answers an empty list (or 404) when nothing has been published yet,
+  and 503 for domain state found without its lock file;
+- does not affect the other routes: after a domain 503, fleet and
+  incident reads answer normally.
+
+The CLI waits 15 s, longer than the backend's 10 s, which is longer than
+the lock's 5 s, so a client always gets the server's answer.
+
 #### `GET /api/v1/operator/domains?limit=&cursor=`
 
 Every monitored domain, ordered by name; `limit` and `cursor` as above.
@@ -224,7 +241,7 @@ infraguard-operator domain DOMAIN [--json]
 status: 0 success, 1 the API returned an error, 2 usage, 3 the API could
 not be reached.
 
-## Installed service (Master 0.4.5)
+## Installed service (Master 0.4.5 and later)
 
 | Item | Value |
 |---|---|
