@@ -7,8 +7,8 @@ never writes domain state itself.
 
 - ingest(body, state_dir): POST /api/v1/domain-results (receiver.py).
 - list_domains(state_dir), get_domain(state_dir, domain): the read-only
-  operator routes, in the operator API's response shape. They are mounted
-  on the operator socket once that API is merged.
+  operator routes GET /api/v1/operator/domains and /domains/<domain>,
+  mounted on the operator socket by operator_api.py.
 
 A submission is a JSON object:
 
@@ -35,6 +35,7 @@ import time
 from pathlib import Path
 
 import domain_contract
+import operator_view
 
 PROTOCOL = "infraguard.domain-results/1"
 MAX_BODY_BYTES = 262144          # the receiver refuses larger bodies (413)
@@ -181,12 +182,21 @@ def _error(status, code, message):
     return _api(status, {"error": {"code": code, "message": message}})
 
 
-def list_domains(state_dir, now=None):
+def list_domains(state_dir, now=None, limit=None, cursor=None):
+    """Domains ordered by name, paged like the operator API's other lists
+    (limit 1-500, default 100; next_cursor null on the last page)."""
+    try:
+        page_size = operator_view.page_limit(limit)
+        after = operator_view.decode_cursor(cursor, [str])
+    except operator_view.ViewError as failure:
+        return _error(failure.status, failure.code, failure.message)
     args = ["list"] + (["--now", str(int(now))] if now is not None else [])
     code, result, _ = _backend(state_dir, *args)
     if code != 0 or result is None:
         return _error(503, "state_unavailable", "Domain state cannot be read.")
-    return _api(200, {"domains": result["domains"]})
+    page, next_cursor = operator_view.paginate(
+        result["domains"], lambda row: (row["domain"],), page_size, after)
+    return _api(200, {"domains": page, "next_cursor": next_cursor})
 
 
 def get_domain(state_dir, domain, now=None):

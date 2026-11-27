@@ -313,6 +313,12 @@ def ok: . == "PASS" or . == "OBSERVED";
 
 readonly DETAIL='
 def iso: if . == null then null else todate end;
+# Incident records are named field by field, so a field added to the
+# stored record never reaches operators without a review.
+def incident: {incident_id, domain, check, condition, probe_id, probe_label,
+               since_slot, opened_at, recovered_slot, recovered_at, summary,
+               evidence: [.evidence[]? | {slot, reason}],
+               timeline: [.timeline[]? | {event, slot, recorded_at, detail}]};
 def freshness($check; $now):
   if $check.next_slots == null then "unknown"
   elif $now > ($check.next_slots[-1] + $grace) then "stale"
@@ -336,8 +342,8 @@ def freshness($check; $now):
                       {outcome, expires_at: .evidence.expires_at,
                        days_remaining: .evidence.days_remaining, checked_at: .observed_at,
                        error: .evidence.error} end)},
-   incidents: {open: (if $open == null then [] else [$open] end),
-               recent: ($recent[0] | sort_by(.recovered_at) | reverse | .[:10])}}'
+   incidents: {open: (if $open == null then [] else [$open | incident] end),
+               recent: ($recent[0] | sort_by(.recovered_at) | reverse | .[:10] | map(incident))}}'
 
 checks_json='["dns","https","tls","http","mail_dns","registration"]'
 
@@ -360,13 +366,24 @@ parse_now() {
     done
 }
 
+# A state directory that exists but cannot be listed is an error (exit 1,
+# 503 to operators), never "no domains" or "unknown domain": a glob or a
+# test in it would otherwise quietly find nothing. Only a directory that
+# does not exist yet means nothing has been recorded.
+readable_dir() {
+    [[ -e "$1" ]] || return 0
+    [[ -d "$1" && -r "$1" && -x "$1" ]] || fail 1 "cannot read $1"
+}
+
 cmd_list() {
     parse_now "$@"
     [[ -d "$ROOT" ]] || { jq -cn '{domains: []}'; return 0; }
-    [[ -r "$ROOT" && -x "$ROOT" ]] || fail 1 "cannot read $ROOT"
+    readable_dir "$ROOT"
+    readable_dir "$ROOT/domains"
     local dir rows=""
     for dir in "$ROOT"/domains/*/; do
         dir="${dir%/}"
+        readable_dir "$dir"
         [[ -s "$dir/current.json" ]] || continue
         rows+="$(summary_of "$dir" "$NOW")"$'\n' || fail 1 "cannot read ${dir##*/}"
     done
@@ -379,6 +396,9 @@ cmd_show() {
     [[ "$domain" =~ $DOMAIN_RE ]] || fail 2 "show needs a lowercase .com domain"
     parse_now "$@"
     local dir="$ROOT/domains/$domain" open="null" summary recent
+    readable_dir "$ROOT"
+    readable_dir "$ROOT/domains"
+    readable_dir "$dir"
     [[ -s "$dir/current.json" ]] || fail 3 "unknown domain $domain"
     summary="$(summary_of "$dir" "$NOW")" || fail 1 "cannot read $domain"
     [[ -s "$dir/incidents/open/availability.json" ]] && open="$(<"$dir/incidents/open/availability.json")"
