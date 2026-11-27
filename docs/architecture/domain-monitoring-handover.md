@@ -30,6 +30,7 @@ Open Claude Code in the existing InfraGuard checkout and give it this prompt.
 | [Fixture test](../../tests/test_domain_probe.py), [dispatcher test](../../tests/test_domain_dispatch.py) and [parity tool](../../domain-monitor/parity.py) | `python3 -m unittest tests.test_domain_probe tests.test_domain_dispatch` runs offline. The probe fixtures run in a private network namespace. `./domain-monitor/parity.py --live` compares the two programs against the real site. |
 | [Master ingestion, storage and incidents](domain-master.md) | Implemented (25 November). Signed probe submissions to `POST /api/v1/domain-results`, the Bash backend with deduplication, late data, availability incidents and freshness, and read functions in the operator API's shape. Notifications are queued, not sent. |
 | [Integration](domain-master.md#notifications) | Built (26 November). Domain notifications go through the existing Telegram outbox. `install-probe.sh` sets up the probe host with its cron entry. The [lab test plan](domain-lab-test.md) is ready to run. |
+| [Operator API and CLI](operator-api.md#domains) | Built (27 November). `GET /api/v1/operator/domains` and `/domains/{domain}` on the operator socket, `infraguard-operator domains` and `domain DOMAIN`. Implementation step 3. |
 | Operator socket routes, CLI, and Web UI | Proposed. The read routes are mounted once the operator API is merged. |
 
 From the repository root, run the baseline with Python 3, `dig`, `curl`, and outbound network access.

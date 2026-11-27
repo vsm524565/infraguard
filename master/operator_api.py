@@ -11,6 +11,8 @@ The Agent receiver keeps its own listener; this is a separate process.
     GET /api/v1/operator/agents/<agent-id>       ?changes=
     GET /api/v1/operator/incidents               ?condition=&limit=&cursor=
     GET /api/v1/operator/incidents/<incident-id>
+    GET /api/v1/operator/domains                 ?limit=&cursor=
+    GET /api/v1/operator/domains/<domain>
 
 Read-only: every other method is refused. Contract:
 docs/architecture/operator-api.md.
@@ -34,6 +36,7 @@ from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import domain_bridge  # noqa: E402
 import operator_view  # noqa: E402
 from operator_view import OperatorView, ViewError  # noqa: E402
 
@@ -58,7 +61,10 @@ QUERY_KEYS = {
     "agent": {"changes"},
     "incidents": {"condition", "limit", "cursor"},
     "incident": set(),
+    "domains": {"limit", "cursor"},
+    "domain": set(),
 }
+BRIDGE_ROUTES = {"domains", "domain"}
 
 
 def peer_uid(connection):
@@ -101,6 +107,12 @@ def route(view, target):
         name, call = "incidents", lambda q: view.incidents(q.get("condition"), q.get("limit"), q.get("cursor"))
     elif len(segments) == 2 and segments[0] == "incidents":
         name, call = "incident", lambda q: view.incident(segments[1])
+    elif segments == ["domains"]:
+        name, call = "domains", lambda q: domain_bridge.list_domains(
+            view.state_dir, int(view.now), q.get("limit"), q.get("cursor"))
+    elif len(segments) == 2 and segments[0] == "domains":
+        name, call = "domain", lambda q: domain_bridge.get_domain(
+            view.state_dir, segments[1], int(view.now))
     else:
         return error(404, "not_found", "No such operator endpoint.")
 
@@ -110,8 +122,14 @@ def route(view, target):
     if any(len(values) != 1 for values in query.values()):
         return error(400, "invalid_request", "Each parameter may be given once.")
 
+    params = {key: values[0] for key, values in query.items()}
+    # Domain reads go through the domain bridge (its Bash backend owns the
+    # domain rules), which answers in this API's shape, errors included.
+    # The view's clock is passed on, so freshness is judged at one instant.
+    if name in BRIDGE_ROUTES:
+        return call(params)
     try:
-        return 200, call({key: values[0] for key, values in query.items()})
+        return 200, call(params)
     except ViewError as failure:
         return error(failure.status, failure.code, failure.message)
 
