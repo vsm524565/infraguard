@@ -1,0 +1,47 @@
+[Unit]
+Description=InfraGuard Operator API (Master-local, read-only)
+Documentation=file:///usr/local/lib/infraguard-master/master/operator_api.py
+# Reads the state the receiver writes; it does not need the receiver
+# running to answer (an empty or stale view is still an answer).
+After=infraguard-master.service
+
+[Service]
+Type=simple
+
+# The state files belong to infraguard-master, so the API reads them as
+# that user. Its primary group is infraguard-operator: the socket it
+# creates is then owned by that group, and mode 0660 (set by the server)
+# lets exactly the operator group connect. Members of infraguard-operator
+# get the API and nothing else: no bot token, no raw state files.
+User=infraguard-master
+Group=infraguard-operator
+
+# /run/infraguard-operator, its own directory, created at start and
+# removed at stop (never shared with the receiver or other units):
+# owner infraguard-master, group infraguard-operator, 0750, so operators
+# can reach the socket inside but not create files there.
+RuntimeDirectory=infraguard-operator
+RuntimeDirectoryMode=0750
+Environment=INFRAGUARD_OPERATOR_SOCKET=/run/infraguard-operator/operator.sock
+Environment=PYTHONUNBUFFERED=1
+
+# Started through python3 (bin_t), like the receiver and alerting, so no
+# SELinux file-context rule is needed.
+ExecStart=/usr/bin/python3 /usr/local/lib/infraguard-master/master/operator_api.py
+
+Restart=on-failure
+RestartSec=5
+
+# Read-only slice: the whole file system is read-only for this service
+# except its runtime directory. The write slice will add the alerting
+# state directory explicitly. Only Unix sockets are allowed.
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+NoNewPrivileges=true
+RestrictAddressFamilies=AF_UNIX
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

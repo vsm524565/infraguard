@@ -22,12 +22,14 @@ import errno
 import fcntl
 import json
 import os
+import re
 import signal
 import socket
 import socketserver
 import stat
 import struct
 import sys
+import time
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
@@ -38,10 +40,22 @@ import domain_bridge  # noqa: E402
 import operator_view  # noqa: E402
 from operator_view import OperatorView, ViewError  # noqa: E402
 
-DEFAULT_SOCKET = "/run/infraguard-master/operator.sock"
+DEFAULT_SOCKET = "/run/infraguard-operator/operator.sock"
 PREFIX = "/api/v1/operator"
 REQUEST_TIMEOUT = 10
 MAX_TARGET_LENGTH = 2048
+# A request body this API never uses is still read (and discarded) up to
+# this size before answering, so the client can finish sending and then
+# read the answer. Closing with unread data makes the client's send fail
+# with a broken pipe (or its read with a reset) instead of seeing 405.
+MAX_DISCARD_BYTES = 65536
+# Total wall-clock budget for receiving that body, from the end of the
+# headers. REQUEST_TIMEOUT is an inactivity timeout (per receive); this
+# one bounds a client that keeps sending a byte at a time.
+BODY_DEADLINE = 10.0
+# One to five ASCII digits: anything longer is over MAX_DISCARD_BYTES
+# without converting it.
+CONTENT_LENGTH_RE = re.compile(r"[0-9]{1,5}")
 QUERY_KEYS = {
     "agents": {"limit", "cursor"},
     "agent": {"changes"},
@@ -162,11 +176,85 @@ class OperatorHandler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(data)
 
+    def body_framing(self):
+        """(length, None) for a body this server will read and discard, or
+        (None, (status, message)) for framing it refuses.
+
+        Accepted: no Content-Length and no Transfer-Encoding (no body), or
+        exactly one Content-Length of one to five ASCII digits, at most
+        MAX_DISCARD_BYTES, and no Transfer-Encoding. Refused, without
+        reading: any Transfer-Encoding header (even empty), more than one
+        Content-Length (even equal ones), a value that is not a decimal
+        number, and a body over the cap. Digits are matched before
+        conversion, so no length string reaches int() unchecked."""
+        if self.headers.get_all("Transfer-Encoding") is not None:
+            return None, (400, "Transfer-Encoding is not supported; send Content-Length.")
+        lengths = self.headers.get_all("Content-Length")
+        if lengths is None:
+            return 0, None
+        if len(lengths) != 1:
+            return None, (400, "Content-Length must be given once.")
+        value = lengths[0].strip()
+        if not value.isascii() or not value.isdigit():
+            return None, (400, "Content-Length is not a whole number.")
+        if not CONTENT_LENGTH_RE.fullmatch(value) or int(value) > MAX_DISCARD_BYTES:
+            return None, (413, f"Request body over {MAX_DISCARD_BYTES} bytes.")
+        return int(value), None
+
+    def drain_body(self, length):
+        """Read and drop `length` body bytes within BODY_DEADLINE seconds
+        in total. Returns None when the whole body arrived, otherwise why
+        not ("ended early", "too slow"). Each read is a read1(), at most
+        one receive on the socket, and waits no longer than the budget
+        left, so a client trickling bytes cannot extend the deadline."""
+        deadline = time.monotonic() + BODY_DEADLINE
+        remaining = length
+        try:
+            while remaining:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return "too slow"
+                self.connection.settimeout(left)
+                chunk = self.rfile.read1(min(remaining, 8192))
+                if not chunk:
+                    return "ended early"
+                remaining -= len(chunk)
+        except (socket.timeout, TimeoutError):
+            return "too slow"
+        except OSError:
+            return "ended early"
+        finally:
+            self.connection.settimeout(self.timeout)
+        return None
+
+    def accept_body(self):
+        """Validate the framing and drain the body before anything is
+        routed. True when the request may be answered normally. Refused
+        framing gets its error and the connection is closed (a client
+        still sending may then see a connection error). A body that ends
+        early or takes too long gets no answer: the connection is closed
+        and nothing is routed."""
+        length, refusal = self.body_framing()
+        if refusal is not None:
+            self.close_connection = True
+            self.send_body(*error(refusal[0], "invalid_request", refusal[1]))
+            return False
+        problem = self.drain_body(length) if length else None
+        if problem is not None:
+            self.close_connection = True
+            self.log_error("request body %s; connection closed without an answer", problem)
+            return False
+        return True
+
     def do_GET(self):
+        if not self.accept_body():
+            return
         view = OperatorView(self.server.state_dir)
         self.send_body(*route(view, self.path))
 
     def refuse(self):
+        if not self.accept_body():
+            return
         self.close_connection = True
         self.send_body(*error(405, "method_not_allowed", "The operator API is read-only in this version."))
 
@@ -209,6 +297,20 @@ class OperatorServer(socketserver.UnixStreamServer):
         except BaseException:
             self._release_lock()
             raise
+
+    # A client that hangs up before reading the whole answer (for
+    # example one that reads the status line and exits) is not a server
+    # fault: log one line instead of a traceback. Every other exception
+    # keeps socketserver's full traceback.
+    CLIENT_HANGUPS = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+
+    def handle_error(self, request, client_address):
+        failure = sys.exc_info()[1]
+        if isinstance(failure, self.CLIENT_HANGUPS):
+            sys.stderr.write("operator API: client closed the connection before the "
+                             f"answer was complete ({type(failure).__name__})\n")
+            return
+        super().handle_error(request, client_address)
 
     def _acquire_lock(self):
         """The lifetime lock, or OSError when another instance holds it.

@@ -66,6 +66,10 @@ restore_liveness_timer_state() { :; }
 # functions are exercised in test_master_alerting_install.sh.
 stop_alerts_timer() { :; }
 restore_alerts_timer_state() { :; }
+# The operator API service (Master 0.4.5) too: its functions are
+# exercised in test_master_operator_install.sh.
+stop_operator_service() { :; }
+restore_operator_service_state() { :; }
 
 pass() {
     printf 'PASS: %s\n' "$1"
