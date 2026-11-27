@@ -112,16 +112,22 @@ Each alerting run (`infraguard-alerts run`, every 30 s) reads `domain/notificati
 | Unknown domain | 404 `not_found` |
 | Malformed domain | 400 `invalid_request` |
 | State cannot be read | 503 `state_unavailable`, at any level: `domain/`, `domain/domains/` or the domain's own directory. Never an empty list or a 404. This is different from a stale probe, which is a 200 with `freshness: stale`. |
+| A write holds the domain lock for more than 5 s, or the backend runs past 10 s | 503 `state_unavailable` |
+| Domain state present without its lock file | 503 `state_unavailable` |
+| Nothing published yet (no lock, no `domains/`) | list: 200, empty; detail: 404 |
+
+Reads (`list`, `show`) hold the domain lock shared and open it read-only, so they never see an `apply` half done and need no write access (the operator service runs with the state directory read-only). `apply` creates and takes the lock before it creates any domain state. So a store with no lock file and no `domains/` has nothing published, and reads answer an empty list or an unknown domain without scanning. A store with `domains/` but no lock was not written by this backend and gives 503; it is never read unlocked. Each read runs in its own process group with its own `TMPDIR`. The bridge removes that directory and, on a timeout, stops the whole group, so no process keeps the lock and no scratch file is left; a scratch directory that cannot be created gives 503. `apply` keeps the plain timeout: killing it part-way through its persistent writes (its `.apply.*` staging and history) is not covered by this release. The read path needs `bash`, `jq`, `flock`, `date`, `find`, `sort`, `head`, `cut`, `xargs`, `cat`, `mktemp` and `rm` (checked by `tests.test_domain_read_isolation`).
 
 ## Tests
 
 ```bash
-python3 -m unittest tests.test_domain_backend tests.test_domain_bridge tests.test_operator_domains -v
+python3 -m unittest tests.test_domain_backend tests.test_domain_bridge tests.test_operator_domains tests.test_domain_read_isolation -v
 ```
 
 - `tests.test_domain_backend` covers every pilot acceptance check in the handover using synthetic documents that pass the contract.
 - Run them on jq 1.7 as well as 1.8. The supported Masters ship jq 1.7.1 (Ubuntu 24.04, AlmaLinux 10), and jq 1.7 binds `as` more tightly than 1.8: a missing pair of parentheses once kept availability incidents from opening, and only a jq 1.7 run showed it.
 - `tests.test_domain_bridge` runs a real receiver with real Ed25519 keys. It covers authentication failures, contract and size limits, the submitter's exit codes, probe registration and the read routes. It ends with dispatcher, spool, submitter, receiver and backend all chained together.
+- `tests.test_domain_read_isolation` checks reads under the service's conditions: they wait for a writer, and a writer that holds the lock too long gives 503; they work with the state read-only and change nothing; scratch files are removed even when the backend is killed; a timeout stops every process of the call; fleet reads work after a domain failure; and the read path needs only the listed tools.
 - `tests.test_operator_domains` runs a real operator server on a temporary socket over state written by the backend: parity with the bridge, paging, error codes, unreadable state at each level, the field-by-field incident projection, and the CLI (`--json` parity and readable output).
 
 ## Deferred
