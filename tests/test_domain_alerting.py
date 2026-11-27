@@ -51,8 +51,8 @@ class DomainAlerts(unittest.TestCase):
             "ALERT_CHANNELS": channels, "ALERT_TELEGRAM_TOKEN": TOKEN,
             "ALERT_TELEGRAM_CHAT_ID": CHAT, "ALERT_MASTER_NAME": "lab-master"})
 
-    def apply(self, hhmm, apex):
-        doc = document(slot(hhmm), apex=apex)
+    def apply(self, hhmm, apex, **options):
+        doc = document(slot(hhmm), apex=apex, **options)
         result = subprocess.run(
             [str(BACKEND), "apply"], capture_output=True, text=True, timeout=60, check=True,
             env={**os.environ, "INFRAGUARD_MASTER_STATE_DIR": str(self.state)},
@@ -90,6 +90,19 @@ class DomainAlerts(unittest.TestCase):
         self.run_engine("10:04")
         self.assertEqual(len(self.telegram.sent), 2)
         self.assertIn("is UP again at 10:04 UTC after 4 min", self.telegram.sent[1])
+
+    def test_certificate_expiry_open_escalate_renew(self):
+        for hhmm, days in (("10:00", 29), ("11:00", 20), ("12:00", 6), ("13:00", 89)):
+            self.apply(hhmm, "PASS", tls_days=days)
+            self.run_engine(hhmm)
+        self.assertEqual(len(self.telegram.sent), 3)
+        opened, escalated, renewed = self.telegram.sent
+        self.assertTrue(opened.startswith("lab-master [DOMAIN] WARNING vivekshyamm.com: "
+                                          "the TLS certificate of vivekshyamm.com expires in 29 days"))
+        self.assertIn("[DOMAIN] CRITICAL vivekshyamm.com", escalated)
+        self.assertIn("(was WARNING)", escalated)
+        self.assertIn("was renewed", renewed)
+        self.assertEqual(self.pending, [])
 
     def test_waits_without_a_channel(self):
         self.outage()

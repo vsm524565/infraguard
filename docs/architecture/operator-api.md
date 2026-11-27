@@ -172,7 +172,7 @@ Every monitored domain, ordered by name; `limit` and `cursor` as above.
 | `freshness` | `fresh`, `stale` (the probe missed its next three slots plus 2 minutes), `awaiting` or `unknown` |
 | `endpoint_issues` | `[{check, endpoint, target, outcome, reason}]`: every result that is not `PASS` or `OBSERVED`, except the primary HTTPS check itself |
 | `last_observation` | `{slot, received_at, probe_label}` of the newest check |
-| `open_incident` | `{incident_id, since_slot, summary}` or `null` |
+| `open_incidents` | `[{incident_id, check, severity, since_slot, summary}]`, in the order availability, certificate, registration; `[]` when none. `check` is `availability`, `certificate` or `registration`; `severity` is `WARNING` or `CRITICAL` (availability is always `CRITICAL`) |
 
 #### `GET /api/v1/operator/domains/{domain}`
 
@@ -182,9 +182,11 @@ The row above, plus `endpoints`, `primary_endpoint`; `checks` (each with
 (`certificate` and `registration`: `outcome`, `expires_at`,
 `days_remaining`, `checked_at`); and `incidents` with `open` and the
 newest 10 `recent`, each with `incident_id`, `domain`, `check`,
-`condition`, `probe_id`, `probe_label`, `since_slot`, `opened_at`,
+`condition`, `severity`, `peak_severity`, `expires_at` and
+`days_remaining` (`null` for availability), `probe_id`, `probe_label`, `since_slot`, `opened_at`,
 `recovered_slot`, `recovered_at`, `summary`, `evidence` (`slot`,
-`reason`) and `timeline` (`event`, `slot`, `recorded_at`, `detail`).
+`reason`) and `timeline` (`event`: `opened`, `severity_changed` or
+`recovered`, with `slot`, `recorded_at`, `detail`).
 
 Domain incidents are not in `GET /incidents` yet; acknowledge, close and
 silence for them come with the write slice.

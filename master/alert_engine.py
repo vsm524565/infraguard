@@ -64,7 +64,7 @@ EVENT_LOG = Path("events") / "agent-status.jsonl"
 
 # Domain monitoring: notification work queued by master/domain-backend.sh.
 DOMAIN_PENDING = Path("domain") / "notifications" / "pending"
-DOMAIN_EVENTS = ("opened", "recovered")
+DOMAIN_EVENTS = ("opened", "escalated", "recovered")
 DOMAIN_MAX_AGE = 86400      # an older domain notification is dropped, not sent
 # Domains have no Agent ID: only a silence for every server ("*") covers them.
 DOMAIN_SILENCE_TARGET = "domain"

@@ -102,7 +102,7 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(note["event"], "opened")
         self.assertIn("[DOMAIN] vivekshyamm.com is DOWN", note["text"])
         self.assertEqual(detail["primary"]["status"], "DOWN")
-        self.assertEqual(detail["open_incident"]["incident_id"], incident["incident_id"])
+        self.assertEqual([i["incident_id"] for i in detail["open_incidents"]], [incident["incident_id"]])
 
     def test_newer_success_recovers(self):
         for minute in ("10:00", "10:01", "10:02"):
@@ -111,7 +111,7 @@ class Acceptance(unittest.TestCase):
         self.assertEqual(result["incident"], "recover")
         detail = self.backend.show(at("10:05"))
         self.assertEqual(detail["primary"]["status"], "UP")
-        self.assertIsNone(detail["open_incident"])
+        self.assertEqual(detail["open_incidents"], [])
         [recovered] = detail["incidents"]["recent"]
         self.assertEqual(recovered["condition"], "recovered")
         self.assertEqual(recovered["recovered_slot"], at("10:05"))
@@ -129,7 +129,9 @@ class Acceptance(unittest.TestCase):
         for minute in ("10:00", "10:01", "10:02"):
             result = self.backend.apply(document(at(minute), tls_days=10))
             self.assertEqual(result["primary_status"], "DEGRADED")
-        self.assertIsNone(self.backend.show(at("10:02"))["open_incident"])
+        # No availability incident; the short certificate has its own.
+        self.assertEqual([i["check"] for i in self.backend.show(at("10:02"))["open_incidents"]],
+                         ["certificate"])
 
     def test_missed_intervals_make_the_probe_stale(self):
         self.backend.apply(document(at("10:00")))
@@ -168,7 +170,7 @@ class Acceptance(unittest.TestCase):
         detail = self.backend.show(at("10:06"))
         self.assertEqual((detail["primary"]["status"], detail["primary"]["slot"]),
                          ("UP", at("10:05")))
-        self.assertIsNone(detail["open_incident"])
+        self.assertEqual(detail["open_incidents"], [])
         late_lines = [line for line in self.backend.history_lines() if line["late"]]
         self.assertEqual(len(late_lines), 9)
 
@@ -192,6 +194,121 @@ class Acceptance(unittest.TestCase):
         self.backend.apply(document(at("10:00")))
         certificate = self.backend.show(at("10:00"))["expiry"]["certificate"]
         self.assertEqual(certificate["days_remaining"], 78)
+
+
+class Expiry(unittest.TestCase):
+    """Certificate and registration expiry incidents: WARNING under 30
+    days left, CRITICAL under 7, recovered by a renewal."""
+
+    def setUp(self):
+        self.backend = Backend(self)
+
+    def open_file(self, name):
+        return self.backend.domain_dir / "incidents" / "open" / f"{name}.json"
+
+    def certificate(self, now):
+        return [i for i in self.backend.show(now)["incidents"]["open"] if i["check"] == "certificate"]
+
+    def test_certificate_warning_escalation_and_renewal(self):
+        self.assertEqual(self.backend.apply(document(at("10:00"), tls_days=30))["expiry_incidents"], [])
+        opened = self.backend.apply(document(at("11:00"), tls_days=29))
+        self.assertEqual(opened["expiry_incidents"], [{"check": "certificate", "action": "open"}])
+        [incident] = self.certificate(at("11:00"))
+        self.assertEqual((incident["severity"], incident["days_remaining"], incident["since_slot"]),
+                         ("WARNING", 29, at("11:00")))
+        self.assertEqual(incident["incident_id"], f"{DOMAIN}:certificate:{epoch(at('11:00'))}")
+        self.assertIn(f"The TLS certificate of {DOMAIN} expires in 29 days", incident["summary"])
+        [note] = self.backend.pending()
+        self.assertEqual(note["event"], "opened")
+        self.assertTrue(note["text"].startswith(f"[DOMAIN] WARNING {DOMAIN}: the TLS certificate"))
+
+        # Same band, fewer days: the record follows, no message.
+        self.assertEqual(self.backend.apply(document(at("12:00"), tls_days=8))["notifications"], 0)
+        self.assertEqual(self.certificate(at("12:00"))[0]["days_remaining"], 8)
+
+        escalated = self.backend.apply(document(at("13:00"), tls_days=6))
+        self.assertEqual(escalated["notifications"], 1)
+        [incident] = self.certificate(at("13:00"))
+        self.assertEqual((incident["severity"], incident["peak_severity"]), ("CRITICAL", "CRITICAL"))
+        self.assertEqual([e["event"] for e in incident["timeline"]], ["opened", "severity_changed"])
+        note = self.backend.pending()[-1]
+        self.assertEqual(note["event"], "escalated")
+        self.assertIn("expires in 6 days", note["text"])
+        self.assertIn("(was WARNING)", note["text"])
+
+        renewed = self.backend.apply(document(at("14:00"), tls_days=89))
+        self.assertEqual(renewed["expiry_incidents"], [{"check": "certificate", "action": "recover"}])
+        self.assertFalse(self.open_file("certificate").exists())
+        detail = self.backend.show(at("14:00"))
+        self.assertEqual(detail["open_incidents"], [])
+        [recovered] = detail["incidents"]["recent"]
+        self.assertEqual((recovered["check"], recovered["condition"], recovered["peak_severity"]),
+                         ("certificate", "recovered", "CRITICAL"))
+        self.assertEqual([n["event"] for n in self.backend.pending()], ["opened", "escalated", "recovered"])
+        self.assertIn("was renewed. It now expires on", self.backend.pending()[-1]["text"])
+
+    def test_opens_critical_directly_and_expired_wording(self):
+        self.backend.apply(document(at("10:00"), tls_days=0))
+        [incident] = self.certificate(at("10:00"))
+        self.assertEqual(incident["severity"], "CRITICAL")
+        [note] = self.backend.pending()
+        self.assertIn("the TLS certificate of vivekshyamm.com has expired", note["text"])
+
+    def test_a_result_without_days_changes_nothing(self):
+        self.backend.apply(document(at("10:00"), tls_days=20))
+        before = self.open_file("certificate").read_text()
+        result = self.backend.apply(document(at("11:00"), tls_days=None))
+        self.assertEqual((result["expiry_incidents"], result["notifications"]), ([], 0))
+        self.assertEqual(self.open_file("certificate").read_text(), before)
+
+    def test_only_the_apex_certificate_counts(self):
+        # www always fails validation with no days left: never an incident.
+        self.backend.apply(document(at("10:00")))
+        self.assertEqual(self.backend.show(at("10:00"))["open_incidents"], [])
+
+    def test_downgrade_is_recorded_without_a_message(self):
+        self.backend.apply(document(at("10:00"), tls_days=5))
+        self.backend.apply(document(at("11:00"), tls_days=20))   # a short renewal
+        [incident] = self.certificate(at("11:00"))
+        self.assertEqual((incident["severity"], incident["peak_severity"]), ("WARNING", "CRITICAL"))
+        self.assertEqual([n["event"] for n in self.backend.pending()], ["opened"])
+        self.backend.apply(document(at("12:00"), tls_days=6))     # back to CRITICAL: no repeat
+        self.assertEqual([n["event"] for n in self.backend.pending()], ["opened"])
+
+    def test_registration(self):
+        checks = ("dns", "https", "registration")
+        self.backend.apply(document(at("09:00"), checks=checks, registration_days=12))
+        [row] = self.backend.list(at("09:00"))
+        self.assertEqual([(i["check"], i["severity"]) for i in row["open_incidents"]],
+                         [("registration", "WARNING")])
+        self.assertIn("the domain registration expires in 12 days", self.backend.pending()[0]["text"])
+        # A failed lookup (no expiry date) neither recovers nor updates it.
+        self.backend.apply(document(at("09:01"), checks=checks, registration="UNKNOWN"))
+        self.assertTrue(self.open_file("registration").exists())
+        self.backend.apply(document(at("09:02"), checks=checks, registration_days=377))
+        self.assertFalse(self.open_file("registration").exists())
+        self.assertEqual([n["event"] for n in self.backend.pending()], ["opened", "recovered"])
+
+    def test_late_result_does_not_touch_expiry(self):
+        self.backend.apply(document(at("11:00")))
+        late = self.backend.apply(document(at("10:00"), tls_days=3), received=epoch(at("11:01")))
+        self.assertEqual((late["expiry_incidents"], late["notifications"]), ([], 0))
+
+    def test_replay_does_not_repeat(self):
+        doc = document(at("10:00"), tls_days=3)
+        self.backend.apply(doc)
+        self.assertEqual(self.backend.apply(doc, received=epoch(at("10:00")) + 40)["result"], "duplicate")
+        self.assertEqual(len(self.backend.pending()), 1)
+
+    def test_availability_and_expiry_are_separate(self):
+        for minute in ("10:00", "10:01", "10:02"):
+            self.backend.apply(document(at(minute), apex="FAIL", tls_days=3))
+        [row] = self.backend.list(at("10:02"))
+        self.assertEqual([(i["check"], i["severity"]) for i in row["open_incidents"]],
+                         [("availability", "CRITICAL"), ("certificate", "CRITICAL")])
+        self.backend.apply(document(at("10:03"), tls_days=3))
+        [row] = self.backend.list(at("10:03"))
+        self.assertEqual([i["check"] for i in row["open_incidents"]], ["certificate"])
 
 
 class Guards(unittest.TestCase):
