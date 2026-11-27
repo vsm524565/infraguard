@@ -13,7 +13,7 @@ flowchart LR
         bridge -->|"JSON on stdin"| backend["domain-backend.sh apply"]
         backend --> state[("domain/ state files")]
         backend --> pending[("notifications/pending/")]
-        reads["domain_bridge list_domains / get_domain"] -->|"list, show"| backend
+        reads["operator_api.py: GET /api/v1/operator/domains"] -->|"list, show via domain_bridge"| backend
     end
     pending -->|"infraguard-alerts run"| outbox["alerts/outbox/telegram"]
 ```
@@ -103,28 +103,28 @@ Each alerting run (`infraguard-alerts run`, every 30 s) reads `domain/notificati
 
 ## Read routes
 
-`domain_bridge.list_domains(state_dir)` and `get_domain(state_dir, domain)` return the operator API's response shape (`api_version`, `error.code`). Each list row carries the four list columns: domain, primary HTTPS, endpoint issues, and the last observation with its probe label, plus freshness and the open incident. The detail adds every check with its evidence, freshness and next due time, certificate and registration expiry with the last lookup time, and open and recent incidents. They will be mounted as `GET /api/v1/operator/domains` and `GET /api/v1/operator/domains/{domain}` on the operator socket once that API is merged.
+`domain_bridge.list_domains(state_dir)` and `get_domain(state_dir, domain)` return the operator API's response shape (`api_version`, `error.code`). Each list row carries the four list columns: domain, primary HTTPS, endpoint issues, and the last observation with its probe label, plus freshness and the open incident. The detail adds every check with its evidence, freshness and next due time, certificate and registration expiry with the last lookup time, and open and recent incidents (the newest 10). Incident records are passed on field by field, so a field added to the stored record is not shown until it is added to the projection. They are mounted on the operator socket as `GET /api/v1/operator/domains` (paged like the other lists) and `GET /api/v1/operator/domains/{domain}`, and `infraguard-operator domains` and `domain DOMAIN` print them. Contract: [operator API](operator-api.md#domains).
 
 | Case | Status |
 |---|---|
 | Unknown domain | 404 `not_found` |
 | Malformed domain | 400 `invalid_request` |
-| State cannot be read | 503 `state_unavailable`. This is different from a stale probe, which is a 200 with `freshness: stale`. |
+| State cannot be read | 503 `state_unavailable`, at any level: `domain/`, `domain/domains/` or the domain's own directory. Never an empty list or a 404. This is different from a stale probe, which is a 200 with `freshness: stale`. |
 
 ## Tests
 
 ```bash
-python3 -m unittest tests.test_domain_backend tests.test_domain_bridge -v
+python3 -m unittest tests.test_domain_backend tests.test_domain_bridge tests.test_operator_domains -v
 ```
 
 - `tests.test_domain_backend` covers every pilot acceptance check in the handover using synthetic documents that pass the contract.
 - Run them on jq 1.7 as well as 1.8. The supported Masters ship jq 1.7.1 (Ubuntu 24.04, AlmaLinux 10), and jq 1.7 binds `as` more tightly than 1.8: a missing pair of parentheses once kept availability incidents from opening, and only a jq 1.7 run showed it.
 - `tests.test_domain_bridge` runs a real receiver with real Ed25519 keys. It covers authentication failures, contract and size limits, the submitter's exit codes, probe registration and the read routes. It ends with dispatcher, spool, submitter, receiver and backend all chained together.
+- `tests.test_operator_domains` runs a real operator server on a temporary socket over state written by the backend: parity with the bridge, paging, error codes, unreadable state at each level, the field-by-field incident projection, and the CLI (`--json` parity and readable output).
 
 ## Deferred
 
-- Mounting the read routes on the operator socket: after `feature/operator-reads` is merged.
 - Incidents for other checks, such as certificate expiry at 30 and 7 days, the www certificate or DNS: later policy.
 - Acknowledge, silence and close actions.
 - Flapping and reopen rules like the Agent alert engine has.
-- History is about 7 MB a day per domain at one result a minute. Measure that in the capacity test (step 5).
+- History was estimated at about 7 MB a day per domain at one result a minute. The lab measured about 2.9 MB a day for vivekshyamm.com (26–27 November, six checks with www), so about 21 MB at 7-day retention. Measure again in the capacity test (step 5).

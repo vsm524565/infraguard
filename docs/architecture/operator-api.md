@@ -69,7 +69,7 @@ Errors:
 | Status | `code` | When |
 |---|---|---|
 | 400 | `invalid_request` | Malformed ID, limit, cursor or condition; unknown or repeated parameter. Limits are ASCII digits only; a cursor's fields must have the list's types |
-| 404 | `not_found` | Unknown Agent or incident, or no such endpoint |
+| 404 | `not_found` | Unknown Agent, incident or domain, or no such endpoint |
 | 405 | `method_not_allowed` | Any method but GET (`Allow: GET`); this version is read-only |
 | 414 | `invalid_request` | Request target too long |
 | 503 | `state_unavailable` | Master state the answer needs exists but cannot be read: the state directory, the registry, an Agent's record or results, the alerting incidents or their history. Never reported as empty lists or as 404 |
@@ -154,6 +154,41 @@ this occurrence (`first_started`, `condition_started`,
 `severity_changed`, `recovered`), oldest first. Operator actions join it
 with the write slice.
 
+### Domains
+
+Domain monitoring reads ([domain monitoring on the Master](domain-master.md#read-routes)).
+They are answered by the domain bridge through its Bash backend, which
+owns the domain rules, at the server's clock. State that exists but
+cannot be read, at any level, is 503, never an empty list or 404.
+
+#### `GET /api/v1/operator/domains?limit=&cursor=`
+
+Every monitored domain, ordered by name; `limit` and `cursor` as above.
+
+| Field | Meaning |
+|---|---|
+| `domain` | Lowercase `.com` name |
+| `primary` | Primary HTTPS: `status` (`UP`, `DEGRADED`, `DOWN`), `reason`, `slot`, `last_success_slot`, `consecutive_failed`; `null` before the first HTTPS result |
+| `freshness` | `fresh`, `stale` (the probe missed its next three slots plus 2 minutes), `awaiting` or `unknown` |
+| `endpoint_issues` | `[{check, endpoint, target, outcome, reason}]`: every result that is not `PASS` or `OBSERVED`, except the primary HTTPS check itself |
+| `last_observation` | `{slot, received_at, probe_label}` of the newest check |
+| `open_incident` | `{incident_id, since_slot, summary}` or `null` |
+
+#### `GET /api/v1/operator/domains/{domain}`
+
+The row above, plus `endpoints`, `primary_endpoint`; `checks` (each with
+`slot`, `received_at`, `probe_label`, `config_revision`, `freshness`,
+`next_due` and its `observations` as the probe reported them); `expiry`
+(`certificate` and `registration`: `outcome`, `expires_at`,
+`days_remaining`, `checked_at`); and `incidents` with `open` and the
+newest 10 `recent`, each with `incident_id`, `domain`, `check`,
+`condition`, `probe_id`, `probe_label`, `since_slot`, `opened_at`,
+`recovered_slot`, `recovered_at`, `summary`, `evidence` (`slot`,
+`reason`) and `timeline` (`event`, `slot`, `recorded_at`, `detail`).
+
+Domain incidents are not in `GET /incidents` yet; acknowledge, close and
+silence for them come with the write slice.
+
 ## What is never returned
 
 Raw registry records (the Agent's public key, enrollment fields),
@@ -167,6 +202,8 @@ infraguard-operator agents [--limit N] [--cursor C] [--json]
 infraguard-operator agent AGENT_ID [--changes N] [--json]
 infraguard-operator incidents [--condition active|recovered|all] [--limit N] [--cursor C] [--json]
 infraguard-operator incident INCIDENT_ID [--json]
+infraguard-operator domains [--limit N] [--cursor C] [--json]
+infraguard-operator domain DOMAIN [--json]
 ```
 
 `--json` prints the API's answer unchanged (tested for parity). Exit

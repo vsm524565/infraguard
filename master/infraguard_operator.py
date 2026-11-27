@@ -6,6 +6,8 @@
     infraguard-operator incidents [--condition active|recovered|all]
                                   [--limit N] [--cursor C] [--json]
     infraguard-operator incident INCIDENT_ID [--json]
+    infraguard-operator domains [--limit N] [--cursor C] [--json]
+    infraguard-operator domain DOMAIN [--json]
 
 Talks to the operator API over its Master-local socket
 (INFRAGUARD_OPERATOR_SOCKET, default /run/infraguard-master/operator.sock),
@@ -65,6 +67,10 @@ def target_for(args):
     if args.command == "incidents":
         return with_query(f"{PREFIX}/incidents", condition=args.condition,
                           limit=args.limit, cursor=args.cursor)
+    if args.command == "domains":
+        return with_query(f"{PREFIX}/domains", limit=args.limit, cursor=args.cursor)
+    if args.command == "domain":
+        return f"{PREFIX}/domains/{quote(args.id, safe='')}"
     return f"{PREFIX}/incidents/{quote(args.id, safe='')}"
 
 
@@ -151,6 +157,72 @@ def show_incident(body):
     return "\n".join(lines)
 
 
+def issue_text(issue):
+    """One endpoint issue: "tls www.example.com FAIL"."""
+    return f"{issue['check']} {issue['endpoint']} {issue['outcome']}"
+
+
+def show_domains(body):
+    domains = body["domains"]
+    if not domains:
+        return "No domains monitored."
+    rows = []
+    for d in domains:
+        primary = d["primary"] or {}
+        last = d["last_observation"] or {}
+        incident = d["open_incident"]
+        rows.append((d["domain"], primary.get("status"),
+                     ", ".join(issue_text(i) for i in d["endpoint_issues"]) or None,
+                     last.get("slot") and f"{last['slot']} ({cell(last.get('probe_label'))})",
+                     d["freshness"],
+                     incident and f"open since {incident['since_slot']}"))
+    out = table(rows, ["DOMAIN", "PRIMARY", "ENDPOINT ISSUES", "LAST OBSERVATION (UTC)",
+                       "FRESHNESS", "INCIDENT"])
+    return out + next_page(body)
+
+
+def show_domain(body):
+    d = body["domain"]
+    primary = d["primary"] or {}
+    last = d["last_observation"] or {}
+    expiry = d["expiry"]
+
+    def expires(entry):
+        if entry is None:
+            return "-"
+        if entry.get("days_remaining") is None:
+            return f"{entry['outcome']}, expiry not known, checked {cell(entry.get('checked_at'))}"
+        return (f"{entry['outcome']}, {entry['days_remaining']} days "
+                f"(until {entry['expires_at']}), checked {cell(entry.get('checked_at'))}")
+
+    lines = [
+        f"Domain        {d['domain']}  (primary {d['primary_endpoint']})",
+        f"Primary       {cell(primary.get('status'))}: {cell(primary.get('reason'))}",
+        f"              slot {cell(primary.get('slot'))}, last success {cell(primary.get('last_success_slot'))}, "
+        f"{cell(primary.get('consecutive_failed'))} failed in a row",
+        f"Freshness     {d['freshness']}, last observation {cell(last.get('slot'))} "
+        f"from probe {cell(last.get('probe_label'))}",
+        f"Certificate   {expires(expiry['certificate'])}",
+        f"Registration  {expires(expiry['registration'])}",
+        "",
+        "Endpoint issues:",
+    ]
+    lines += [f"  {issue_text(i)}: {cell(i['reason'])}" for i in d["endpoint_issues"]] or ["  none"]
+    lines += ["", table(
+        [(c["check"], c["slot"], c["freshness"], c["next_due"],
+          ", ".join(f"{o['endpoint']} {o['outcome']}" for o in c["observations"]))
+         for c in d["checks"]],
+        ["CHECK", "SLOT (UTC)", "FRESHNESS", "NEXT DUE (UTC)", "RESULTS"])
+        if d["checks"] else "No observations yet."]
+    incidents = d["incidents"]["open"] + d["incidents"]["recent"]
+    lines += ["", "Incidents:"]
+    lines += [f"  {i['condition']:<9}  since {i['since_slot']}"
+              + (f", recovered {i['recovered_slot']}" if i["recovered_slot"] else "")
+              + f"  {cell(i['summary'])}  ({i['incident_id']})"
+              for i in incidents] or ["  none"]
+    return "\n".join(lines)
+
+
 def what_of(incident):
     """component or component/item, tolerating a missing component."""
     what = incident.get("component") or "-"
@@ -163,7 +235,8 @@ def next_page(body):
 
 
 SHOW = {"agents": show_agents, "agent": show_agent,
-        "incidents": show_incidents, "incident": show_incident}
+        "incidents": show_incidents, "incident": show_incident,
+        "domains": show_domains, "domain": show_domain}
 
 
 def parser():
@@ -185,8 +258,13 @@ def parser():
     incidents.add_argument("--cursor")
     incident = sub.add_parser("incident", help="one incident with its timeline")
     incident.add_argument("id")
+    domains = sub.add_parser("domains", help="monitored domains with availability and issues")
+    domains.add_argument("--limit")
+    domains.add_argument("--cursor")
+    domain = sub.add_parser("domain", help="one domain: checks, expiry and incidents")
+    domain.add_argument("id", metavar="DOMAIN")
 
-    for each in (agents, agent, incidents, incident):
+    for each in (agents, agent, incidents, incident, domains, domain):
         each.add_argument("--json", action="store_true", help="print the API's JSON answer")
     return p
 
