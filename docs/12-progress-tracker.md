@@ -88,7 +88,7 @@ channel; the reference build's email channel is ready to bring in),
 Ansible playbooks (after the owner's Ansible course).
 
 Releases so far in this plan:
-- [ ] Master 0.4.7 (roadmap step 2, acknowledgement): lab-verified, release pending owner approval. The operator API and CLI acknowledge active incidents with a revision check under the alert-engine lock, persist the actor and time, and record an audit event. Close and silence remain open.
+- [x] Master 0.4.7 (roadmap step 2, acknowledgement; close and silence still open): released and tagged (`master-v0.4.7`, PR #36). The operator API and CLI acknowledge active incidents with a revision check under the alert-engine lock, persist the actor and time, and record an audit event. Close and silence remain open.
   - **Verified November 28, 2026** on Ubuntu 24.04.4 (.105) and AlmaLinux 10.2 (.118, SELinux Enforcing), archive SHA-256 `d5a6b4b8087186e5b023c92617202c85cf6133368f29adadce9390614d6fc576`. All 23 installed-file pins matched. The operator regression and acknowledgement lab passed on both, including narrow writable paths, bounded lock contention, stale revision and duplicate behavior, audit and restart persistence. .118 showed zero AVC denials. Agent liveness stayed at baseline and no Telegram messages arrived. Lab sheet row 98.
   - **Verified offline:** acknowledgement reset on reopen, custom-state reinstall behavior, and audit failure paths. Controlled signed ingestion and the .118 active-Agent check remain in the final end-to-end plan.
 - [x] Master 0.4.3 (domain monitoring pilot for vivekshyamm.com, a workstream outside the 1.0 plan; PRs #24, #26, #27): accepts Ed25519-signed results from a domain probe on `POST /api/v1/domain-results` (plain HTTP accepted for the pilot, moves to TLS in step 3); a Bash backend keeps current state, 7-day history, freshness and availability incidents (3 failed slots open, a newer success recovers); DOWN/UP alerts go through the existing Telegram outbox; `domain-probes.sh add|list|remove`; `jq` is now a prerequisite (installed when missing). Fixes: an AlmaLinux upgrade with `TIME_SYNC_MODE=existing` rolled back (restorecon on removed time-sync files, present since 0.4.2); the timestamp is checked before the signature. Probe side, not part of the Master package: `domain-monitor/install-probe.sh` (cron every minute, bounded spool). Verified November 26 on AlmaLinux 10.2 (.118, SELinux enforcing) with the full plan in `docs/architecture/domain-lab-test.md` and on Ubuntu 24.04 (.105): upgrade from 0.4.2 by the bootstrap, Agents still reporting, incident and recovery with one Telegram message each on both. The lab found incidents never opening on jq 1.7.1 (Ubuntu 24.04, AlmaLinux 10 ship it; the tests had run on 1.8) and a probe orphan holding the dispatch lock; both fixed before release. Open: 24-hour size measurement.
@@ -126,7 +126,7 @@ Step 2 of the 1.0 plan: the operator view. Acknowledgement is lab-verified. Clos
 
 Status: pilot, not production-ready (plain HTTP between Agent and
 Master). Released and tagged: Agent 0.3.13 (`agent-v0.3.13`), Master
-0.4.6 (`master-v0.4.6`). Findings 1–24 of the November 15 lab test are
+0.4.7 (`master-v0.4.7`). Findings 1–24 of the November 15 lab test are
 resolved or closed (14 without a code change, 17 lab-only); finding 25
 (installer cannot return a server to the default service list) is open
 with a documented workaround.
