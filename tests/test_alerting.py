@@ -511,6 +511,842 @@ class AcknowledgementTests(AlertingTestCase):
         self.assertEqual(len(self.reminders()), 1)
 
 
+class CloseTests(AlertingTestCase):
+    """The engine and the operator's close action (operator contract,
+    "Close an incident"): a closed occurrence keeps its ID while active,
+    gets no reminders, keeps the usual notifications, never reopens, and
+    only a problem observed after its recovery starts a new incident."""
+
+    def setUp(self):
+        super().setUp()
+        self.settings = self.make_settings(ALERT_REMINDER_INTERVAL="3600")
+        (self.state / "alerts" / "audit").mkdir()
+
+    def path(self, incident_id):
+        return self.state / "alerts" / "incidents" / "open" / f"{incident_id}.json"
+
+    def record(self, incident_id):
+        return json.loads(self.path(incident_id).read_text())
+
+    def close(self, at, kind="disk", reason="replacing the disk"):
+        incident = next(i for i in self.open_incidents() if i["kind"] == kind)
+        revision = hashlib.sha256(self.path(incident["id"]).read_bytes()).hexdigest()[:16]
+        status, body = operator_actions.close(self.state, incident["id"], revision, reason, 4242, now=at)
+        self.assertEqual((status, body["changed"]), (200, True))
+        return incident["id"]
+
+    def all_records(self, kind="disk"):
+        rows = [json.loads(p.read_text()) for p in (self.state / "alerts" / "incidents" / "open").glob("*.json")]
+        return sorted((r for r in rows if r["kind"] == kind), key=lambda r: r["opened_at"])
+
+    def disk(self, at, previous, new, usage="93", delayed=False):
+        self.change(at, "disk", previous, new, {"usage_percent": usage}, delayed=delayed)
+
+    # -- an active closed occurrence ----------------------------------
+
+    def test_closed_active_keeps_its_id_and_closure_through_severity_changes(self):
+        self.disk(T0 + 60, "OK", "WARNING", "85")
+        self.run_engine(T0 + 70)
+        self.run_engine(T0 + 700)                       # the 600 s WARNING hold has passed: notified
+        self.assertTrue(self.sent()[-1].startswith("lab-master [WARNING]"), self.sent())
+        closed_id = self.close(T0 + 750, reason="known, ticket 42")
+        self.disk(T0 + 800, "WARNING", "CRITICAL", "97")
+        self.run_engine(T0 + 810)
+
+        record = self.record(closed_id)
+        self.assertEqual((record["state"], record["severity"], record["close_reason"]),
+                         ("open", "CRITICAL", "known, ticket 42"))
+        self.assertEqual([r["id"] for r in self.all_records()], [closed_id])
+        self.assertTrue(any("[CRITICAL]" in text and "problem since" in text for text in self.sent()),
+                        self.sent())                    # escalation still sent
+
+    def test_closed_active_gets_no_reminders_but_its_recovery_notice(self):
+        self.disk(T0 + 60, "OK", "CRITICAL")
+        self.run_engine(T0 + 70)
+        self.close(T0 + 100)
+        self.run_engine(T0 + 3800)
+        self.run_engine(T0 + 7500)
+        self.assertEqual([text for text in self.sent() if "[STILL" in text], [])
+        self.disk(T0 + 7600, "CRITICAL", "OK", "40")
+        self.run_engine(T0 + 7610)
+        self.assertTrue(self.sent()[-1].startswith("lab-master [RESOLVED]"), self.sent())
+
+    def test_an_unclosed_incident_is_still_reminded(self):
+        self.disk(T0 + 60, "OK", "CRITICAL")
+        self.run_engine(T0 + 70)
+        self.run_engine(T0 + 3800)
+        self.assertEqual(len([text for text in self.sent() if "[STILL CRITICAL]" in text]), 1)
+
+    def test_a_flapping_incident_closed_keeps_its_flapping_and_stable_notices(self):
+        at = T0 + 60
+        for _ in range(3):                                   # reopen until it flaps
+            self.change(at, "connectivity", "OK", "CRITICAL", {"dns_status": "FAILED"})
+            self.run_engine(at + 5)
+            self.change(at + 60, "connectivity", "CRITICAL", "OK", {"dns_status": "OK"})
+            self.run_engine(at + 65)
+            at += 120
+        self.change(at, "connectivity", "OK", "CRITICAL", {"dns_status": "FAILED"})
+        self.run_engine(at + 5)
+        self.assertEqual(len([text for text in self.sent() if "[FLAPPING]" in text]), 1)
+        closed_id = self.close(at + 10, kind="connectivity")
+        self.assertTrue(self.record(closed_id)["flapping"])
+        self.run_engine(at + 1900)                           # stable for 30 min, still the same problem
+        self.assertIn("[STABLE]", self.sent()[-1])
+        self.assertIn("still CRITICAL", self.sent()[-1])
+        self.assertEqual(self.record(closed_id)["close_reason"], "replacing the disk")
+
+    # -- recurrence after a closed recovery ----------------------------
+
+    def closed_and_recovered(self, recovered_at=T0 + 600):
+        self.disk(T0 + 60, "OK", "CRITICAL")
+        self.run_engine(T0 + 70)
+        closed_id = self.close(T0 + 100)
+        self.disk(recovered_at, "CRITICAL", "OK", "40")
+        return closed_id
+
+    def test_a_newer_problem_after_a_closed_recovery_is_a_new_incident_inside_the_window(self):
+        closed_id = self.closed_and_recovered()
+        self.run_engine(T0 + 610)
+        self.disk(T0 + 900, "OK", "CRITICAL", "96")      # 5 min later: inside the reopen window
+        self.run_engine(T0 + 910)
+
+        old, new = self.all_records()
+        self.assertEqual(old["id"], closed_id)
+        self.assertEqual((old["state"], old["resolved_at"], old["close_reason"]),
+                         ("resolved", T0 + 600, "replacing the disk"))
+        self.assertNotEqual(new["id"], closed_id)
+        self.assertEqual((new["state"], new["opened_at"], new["acknowledged"], new["flapping"],
+                          new["reopen_times"]), ("open", T0 + 900, False, False, []))
+        self.assertNotIn("closed_at", new)
+        self.assertTrue(self.sent()[-1].startswith("lab-master [CRITICAL]"), self.sent())
+
+    def test_same_second_recovery_then_problem_in_change_log_order_is_a_new_incident(self):
+        closed_id = self.closed_and_recovered(T0 + 600)
+        self.disk(T0 + 600, "OK", "CRITICAL", "96")      # same second, written after the OK
+        self.run_engine(T0 + 610)
+        old, new = self.all_records()
+        self.assertEqual((old["id"], old["state"]), (closed_id, "resolved"))
+        self.assertEqual((new["state"], new["opened_at"]), ("open", T0 + 600))
+
+    def test_same_second_problem_in_a_later_run_after_a_restart_is_a_new_incident(self):
+        closed_id = self.closed_and_recovered(T0 + 600)
+        self.run_engine(T0 + 605)                         # recovery applied and saved
+        self.disk(T0 + 600, "OK", "CRITICAL", "96")      # same second, applied in the next run
+        self.run_engine(T0 + 610)
+        old, new = self.all_records()
+        self.assertEqual((old["id"], new["state"]), (closed_id, "open"))
+
+    def test_same_second_delayed_or_older_problem_is_dropped(self):
+        for at, delayed in ((T0 + 600, True), (T0 + 599, False), (T0 + 300, True)):
+            with self.subTest(at=at - T0, delayed=delayed):
+                self.setUp()
+                closed_id = self.closed_and_recovered(T0 + 600)
+                self.run_engine(T0 + 605)
+                self.disk(at, "OK", "CRITICAL", "96", delayed=delayed)
+                self.run_engine(T0 + 610)
+                self.assertEqual([r["id"] for r in self.all_records()], [closed_id])
+                self.assertEqual(self.record(closed_id)["state"], "resolved")
+
+    def test_an_unclosed_recovery_still_reopens_the_same_incident(self):
+        self.disk(T0 + 60, "OK", "CRITICAL")
+        self.run_engine(T0 + 70)
+        self.disk(T0 + 600, "CRITICAL", "OK", "40")
+        self.run_engine(T0 + 610)
+        self.disk(T0 + 900, "OK", "CRITICAL", "96")
+        self.run_engine(T0 + 910)
+        records = self.all_records()
+        self.assertEqual(len(records), 1)
+        self.assertEqual((records[0]["state"], records[0]["opened_at"]), ("open", T0 + 900))
+        self.assertNotIn("resolved_seq", records[0])
+
+    # -- stale results -------------------------------------------------
+
+    def test_an_ok_older_than_the_incident_does_not_end_it(self):
+        for close_it in (False, True):
+            with self.subTest(closed=close_it):
+                self.setUp()
+                self.disk(T0 + 60, "OK", "WARNING", "85")
+                self.run_engine(T0 + 70)
+                self.disk(T0 + 300, "WARNING", "CRITICAL", "97")   # changed_at moves to +300
+                self.run_engine(T0 + 310)
+                if close_it:
+                    self.close(T0 + 320)
+                self.disk(T0 + 200, "WARNING", "OK", "40", delayed=True)   # older than changed_at
+                self.run_engine(T0 + 330)
+                (record,) = self.all_records()
+                self.assertEqual(record["state"], "open")
+                self.disk(T0 + 300, "CRITICAL", "OK", "40")        # the same second: applied
+                self.run_engine(T0 + 340)
+                self.assertEqual(self.record(record["id"])["state"], "resolved")
+
+    def test_a_removal_older_than_the_incident_does_not_end_it(self):
+        self.services(T0 + 60, "OK", "CRITICAL", {"cron": "STOPPED", "sshd": "RUNNING"})
+        self.run_engine(T0 + 70)
+        self.close(T0 + 80, kind="services/cron")
+        self.services(T0 + 30, "CRITICAL", "OK", {"sshd": "RUNNING"})   # older, without cron
+        self.run_engine(T0 + 90)
+        (cron,) = [i for i in self.open_incidents() if i["kind"] == "services/cron"]
+        self.assertEqual(cron["state"], "open")
+        self.services(T0 + 60, "CRITICAL", "OK", {"sshd": "RUNNING"})   # same second: applied
+        self.run_engine(T0 + 100)
+        self.assertEqual(self.record(cron["id"])["state"], "resolved")
+
+    # -- saving a run as one unit (r5 verification) -------------------
+
+    class PowerLoss(BaseException):
+        """The machine stops: nothing after this point is written."""
+
+    def run_with_power_loss(self, at, step):
+        """Run the engine and lose power just before durable step `step`
+        of its save: the commit record's write is step 0, then every file
+        write, directory sync and the commit's removal while the record
+        exists (a recovery's steps count the same way). What was written
+        before the step stays on disk, nothing after. Returns the number
+        of steps when the run ends first."""
+        commit = self.state / "alerts" / alert_engine.COMMIT_FILE
+        real_write, real_sync, real_unlink = alert_engine.atomic_write_json, alert_engine.sync_directory, Path.unlink
+        steps = []
+
+        def step_here(path):
+            if Path(path).name == alert_engine.COMMIT_FILE or commit.exists():
+                steps.append(Path(path))
+                if len(steps) - 1 == step:
+                    raise self.PowerLoss()
+
+        def write(path, data):
+            if Path(path).name == alert_engine.COMMIT_FILE:
+                self.assertTrue(alert_engine.valid_commit(data), "the engine wrote a commit it would refuse")
+            step_here(path)
+            return real_write(path, data)
+
+        def sync(path):
+            step_here(path)
+            return real_sync(path)
+
+        def unlink(path, missing_ok=False):
+            if path == commit:
+                step_here(path)
+            return real_unlink(path, missing_ok=missing_ok)
+
+        with patch.object(alert_engine, "atomic_write_json", write), \
+                patch.object(alert_engine, "sync_directory", sync), patch.object(Path, "unlink", unlink):
+            try:
+                self.run_engine(at)
+            except self.PowerLoss:
+                return None
+        return len(steps)
+
+    def outcome(self, kinds):
+        """What must not depend on where power was lost: every record
+        (not its random ID), what was sent, and no commit left behind."""
+        records = sorted((r for kind in kinds for r in self.all_records(kind)),
+                         key=lambda r: (r["opened_at"], r["kind"], r["state"]))
+        return ([(r["kind"], r["state"], r["severity"], r["text"], r["opened_at"], r.get("resolved_at"),
+                  r.get("close_reason"), r["acknowledged"], r["reopen_times"]) for r in records],
+                sorted(text.split(":")[0] for text in self.sent()),
+                (self.state / "alerts" / alert_engine.COMMIT_FILE).exists())
+
+    def assert_power_loss_anywhere_changes_nothing(self, prepare, batch, at, kinds=("disk",), between=None):
+        """prepare(): the state before the batch; batch(): its input lines;
+        between(): a change before the next run (a rotation). Losing power
+        at any step of the batch's save, and then also at any step of the
+        recovery, must end (after two more runs) exactly as a run with no
+        power loss: no lost or invented occurrence, no lost closure, no
+        missing or repeated notification."""
+        def scenario(step=None, recovery_step=None):
+            self.setUp()
+            prepare()
+            batch()
+            steps = self.run_with_power_loss(at, -1 if step is None else step)
+            if between:
+                between()
+            recovery_steps = None
+            if recovery_step is not None:
+                recovery_steps = self.run_with_power_loss(at + 10, recovery_step)
+            self.run_engine(at + 20)
+            self.run_engine(at + 40)
+            return steps, recovery_steps, self.outcome(kinds)
+
+        total, _, expected = scenario()
+        self.assertGreater(total, 3, "the batch must change something")
+        self.assertFalse(expected[2])
+        for step in range(total):
+            with self.subTest(power_lost_at=step):
+                self.assertEqual(scenario(step)[2], expected)
+        steps, recovery_total, _ = scenario(1, -1)          # commit durable: the next run recovers it
+        self.assertIsNone(steps)
+        self.assertGreater(recovery_total, 3)
+        for recovery_step in range(recovery_total):
+            with self.subTest(power_lost_at=1, then_in_recovery_at=recovery_step):
+                self.assertEqual(scenario(1, recovery_step)[2], expected)
+
+    def closed_critical(self):
+        self.disk(T0 + 60, "OK", "CRITICAL", "97")
+        self.run_engine(T0 + 70)
+        self.close(T0 + 100)
+
+    def test_power_loss_same_second_problem_then_recovery_of_a_closed_occurrence(self):
+        def batch():
+            self.disk(T0 + 800, "WARNING", "CRITICAL", "97")
+            self.disk(T0 + 800, "CRITICAL", "OK", "40")
+        self.assert_power_loss_anywhere_changes_nothing(self.closed_warning, batch, T0 + 810)
+
+    def test_power_loss_same_second_recovery_and_recurrence(self):
+        def batch():
+            self.disk(T0 + 600, "CRITICAL", "OK", "40")      # one line resolves X,
+            self.disk(T0 + 600, "OK", "CRITICAL", "98")      # the next creates Y: two records
+        self.assert_power_loss_anywhere_changes_nothing(self.closed_critical, batch, T0 + 610)
+
+    def test_power_loss_monitored_item_removal_and_recurrence(self):
+        def prepare():
+            self.services(T0 + 60, "OK", "CRITICAL", {"cron": "STOPPED"})
+            self.run_engine(T0 + 70)
+            self.close(T0 + 100, kind="services/cron")
+
+        def batch():
+            self.services(T0 + 600, "CRITICAL", "OK", {})
+            self.services(T0 + 600, "OK", "CRITICAL", {"cron": "STOPPED"})
+        self.assert_power_loss_anywhere_changes_nothing(prepare, batch, T0 + 610, kinds=("services/cron",))
+
+    def test_power_loss_later_updates_of_a_new_occurrence(self):
+        def batch():
+            self.disk(T0 + 600, "CRITICAL", "OK", "40")
+            self.disk(T0 + 600, "OK", "WARNING", "85")
+            self.disk(T0 + 600, "WARNING", "CRITICAL", "97")
+            self.disk(T0 + 605, "CRITICAL", "CRITICAL", "98")   # same severity: changed_at stays
+        self.assert_power_loss_anywhere_changes_nothing(self.closed_critical, batch, T0 + 610)
+
+    def test_power_loss_unclosed_recovery_and_same_second_reopening(self):
+        def prepare():
+            self.disk(T0 + 60, "OK", "CRITICAL", "97")
+            self.run_engine(T0 + 70)
+
+        def batch():
+            self.disk(T0 + 30, "OK", "WARNING", "85")        # older than the incident: ignored
+            self.disk(T0 + 600, "CRITICAL", "OK", "40")
+            self.disk(T0 + 600, "CRITICAL", "OK", "40")      # the same again
+            self.disk(T0 + 600, "OK", "CRITICAL", "97")      # reopened in the same second
+        self.assert_power_loss_anywhere_changes_nothing(prepare, batch, T0 + 610)
+
+    def test_power_loss_batch_across_daily_files(self):
+        def batch():
+            self.disk(T0 + 800, "WARNING", "CRITICAL", "97")
+            with self.day("2026-11-22"):
+                self.disk(T0 + 800, "CRITICAL", "OK", "40")
+                self.disk(T0 + 800, "OK", "WARNING", "86")
+        self.assert_power_loss_anywhere_changes_nothing(self.closed_warning, batch, T0 + 810)
+
+    def test_power_loss_liveness_batch_split_by_a_rotation(self):
+        def batch():
+            self.event(T0 + 600, "offline", "online")        # recovery, end of the old file,
+            os.rename(self.events, f"{self.events}.1")       # rotated,
+            self.event(T0 + 600, "online", "offline")        # a new problem in the new file
+        self.assert_power_loss_anywhere_changes_nothing(self.liveness_closed, batch, T0 + 610,
+                                                        kinds=("liveness",))
+
+    def test_power_loss_then_rotation_before_the_next_run(self):
+        def batch():
+            self.event(T0 + 600, "online", "offline")
+            self.event(T0 + 600, "offline", "online")
+
+        def rotate():
+            os.rename(self.events, f"{self.events}.1")
+        self.assert_power_loss_anywhere_changes_nothing(self.liveness_closed, batch, T0 + 610,
+                                                        kinds=("liveness",), between=rotate)
+
+    def test_operator_actions_wait_while_a_save_is_incomplete(self):
+        self.closed_critical()
+        first = self.all_records()[0]["id"]
+        self.disk(T0 + 600, "CRITICAL", "OK", "40")
+        self.disk(T0 + 600, "OK", "CRITICAL", "98")
+        self.assertIsNone(self.run_with_power_loss(T0 + 610, 2))   # commit durable, files not
+        data = self.path(first).read_bytes()
+        revision = hashlib.sha256(data).hexdigest()[:16]
+        audit = self.state / "alerts" / "audit" / "operator-actions.jsonl"
+        audit_before = audit.read_bytes()
+        for action in (lambda: operator_actions.close(self.state, first, revision, "other", 4242, now=T0 + 615),
+                       lambda: operator_actions.acknowledge(self.state, first, revision, 4242, now=T0 + 615)):
+            status, body = action()
+            self.assertEqual((status, body["error"]["code"]), (503, "state_unavailable"))
+        self.assertEqual(self.path(first).read_bytes(), data)
+        self.assertEqual(audit.read_bytes(), audit_before)           # no action row
+        self.run_engine(T0 + 620)                            # completes the save
+        second = self.close(T0 + 630, reason="second occurrence")
+        self.run_engine(T0 + 660)
+        self.assertEqual(self.record(second)["close_reason"], "second occurrence")
+        self.assertEqual([r["state"] for r in self.all_records()], ["resolved", "open"])
+
+    def test_an_unreadable_commit_stops_the_run_and_reads_nothing(self):
+        for name, content in (("not JSON", "{"), ("other version", json.dumps({"version": 2})),
+                              ("path outside", json.dumps({"version": 1, "incidents": {}, "outbox": [],
+                                                           "remove": ["alerts/cursor.json"], "state": {},
+                                                           "cursor": {"files": {}}})),
+                              ("path escaping", json.dumps({"version": 1, "incidents": {}, "outbox": [],
+                                                            "remove": ["domain/notifications/pending/"
+                                                                       "../../../alerts/cursor.json"],
+                                                            "state": {}, "cursor": {"files": {}}})),
+                              ("wrong ID", json.dumps({"version": 1, "incidents": {"../x": {"id": "../x"}},
+                                                       "outbox": [], "remove": [], "state": {},
+                                                       "cursor": {"files": {}}})),
+                              *self.malformed_nested_commits()):
+            with self.subTest(name):
+                self.setUp()
+                cursor = self.cursor()
+                commit = self.state / "alerts" / alert_engine.COMMIT_FILE
+                commit.write_text(content)
+                self.disk(T0 + 60, "OK", "CRITICAL", "97")
+                with contextlib.redirect_stdout(self.log):
+                    code = alert_engine.AlertEngine(self.state, self.settings, now=T0 + 70).run()
+                self.assertEqual(code, 1)
+                self.assertIn(f"[ERROR] Unreadable {alert_engine.COMMIT_FILE}", self.log.getvalue())
+                self.assertEqual((self.all_records(), self.cursor(), commit.read_text()), ([], cursor, content))
+
+    def malformed_nested_commits(self):
+        """Commits whose outer shape is right but an entry inside is not:
+        each would overwrite good state, or fail part-way, if applied."""
+        record = {"id": "a" * 32, "key": f"{AGENT}/disk", "agent_id": AGENT, "kind": "disk", "text": "disk",
+                  "state": "open", "severity": "CRITICAL", "opened_at": T0, "changed_at": T0, "notified": False,
+                  "flapping": False, "late": False, "reopen_times": [], "seq": 0}
+        data = {"id": "n1", "label": "l", "text": "t", "created": T0, "attempts": 0, "next_attempt": T0}
+        good = {"version": 1, "incidents": {"a" * 32: record}, "outbox": [
+            {"channel": "telegram", "name": f"{'0' * 15}-0000-n1.json", "data": data}],
+            "remove": [], "state": {}, "cursor": {"files": {"x": {"inode": 1, "offset": 0}}}}
+        self.assertTrue(alert_engine.valid_commit(good))      # the cases below differ in one entry only
+
+        def variant(path, value):
+            commit = json.loads(json.dumps(good))
+            *parents, last = path
+            target = commit
+            for part in parents:
+                target = target[part]
+            if value is None:
+                del target[last]
+            else:
+                target[last] = value
+            return json.dumps(commit)
+
+        return (("incident with only its ID", variant(("incidents", "a" * 32), {"id": "a" * 32})),
+                ("incident in an unknown state", variant(("incidents", "a" * 32, "state"), "weird")),
+                ("resolved incident without resolved_at", variant(("incidents", "a" * 32, "state"), "resolved")),
+                ("incident time not a number", variant(("incidents", "a" * 32, "opened_at"), "now")),
+                ("cursor entry a string", variant(("cursor", "files", "x"), "offset")),
+                ("cursor offset negative", variant(("cursor", "files", "x", "offset"), -1)),
+                ("cursor head a number", variant(("cursor", "files", "x", "head"), 5)),
+                ("outbox text missing", variant(("outbox", 0, "data", "text"), None)),
+                ("outbox name for another ID", variant(("outbox", 0, "name"), f"{'0' * 15}-0000-n2.json")),
+                ("outbox attempts a bool", variant(("outbox", 0, "data", "attempts"), True)))
+
+    def test_a_commit_with_domain_removals_and_notifications_passes_its_own_check(self):
+        pending = self.state / "domain" / "notifications" / "pending"
+        pending.mkdir(parents=True)
+        (pending / "0001.json").write_text(json.dumps({"event": "opened", "incident_id": "example.com",
+                                                       "text": "example.com is DOWN", "created": T0 + 60}))
+        self.disk(T0 + 60, "OK", "CRITICAL", "97")
+        self.assertGreater(self.run_with_power_loss(T0 + 70, -1), 3)   # checked as it is written
+        self.assertEqual(list(pending.iterdir()), [])
+        self.assertTrue(any("example.com is DOWN" in text for text in self.sent()))
+
+    # -- retiring the commit durably (r6 verification) --------------------
+
+    @contextlib.contextmanager
+    def power_model(self):
+        """What a power loss keeps of alerts/commit.json: whether it
+        existed at the last sync of alerts/ (by the engine or by an
+        operator action), not whether it is visible now. An unlink not yet
+        synced can come back. Yields lose_power(), which applies that.
+        Other files are taken as durable once written (their directories
+        are synced before the record is retired)."""
+        alerts = self.state / "alerts"
+        commit = alerts / alert_engine.COMMIT_FILE
+        durable = {"bytes": commit.read_bytes() if commit.exists() else None}
+
+        def noting(real):
+            def sync(path):
+                real(path)
+                if Path(path) == alerts:
+                    durable["bytes"] = commit.read_bytes() if commit.exists() else None
+            return sync
+
+        def lose_power():
+            if durable["bytes"] is None:
+                commit.unlink(missing_ok=True)
+            else:
+                commit.write_bytes(durable["bytes"])
+
+        with patch.object(alert_engine, "sync_directory", noting(alert_engine.sync_directory)), \
+                patch.object(operator_actions, "fsync_directory", noting(operator_actions.fsync_directory)):
+            yield lose_power
+
+    def stop_right_after_retiring(self, at):
+        """Run until the commit record has been unlinked, then lose power
+        before anything else happens (before any later sync)."""
+        commit = self.state / "alerts" / alert_engine.COMMIT_FILE
+        real_unlink = Path.unlink
+
+        def unlink(path, missing_ok=False):
+            real_unlink(path, missing_ok=missing_ok)
+            if path == commit:
+                raise self.PowerLoss()
+
+        with patch.object(Path, "unlink", unlink):
+            with self.assertRaises(self.PowerLoss):
+                self.run_engine(at)
+
+    def recurrence_batch(self):
+        self.closed_critical()
+        first = self.all_records()[0]["id"]
+        self.disk(T0 + 600, "CRITICAL", "OK", "40")
+        self.disk(T0 + 600, "OK", "CRITICAL", "98")
+        return first
+
+    def test_a_close_after_an_unsynced_retirement_survives_a_power_loss(self):
+        first = self.recurrence_batch()
+        audit = self.state / "alerts" / "audit" / "operator-actions.jsonl"
+        with self.power_model() as lose_power:
+            self.stop_right_after_retiring(T0 + 610)        # removed from view, not yet durable
+            second = next(r["id"] for r in self.all_records() if r["id"] != first)
+            self.close(T0 + 615, reason="second occurrence")   # 200: the action syncs alerts/ first
+            audit_after_close = audit.read_bytes()
+            lose_power()
+            self.run_engine(T0 + 620)
+            self.run_engine(T0 + 650)
+        self.assertEqual(self.record(second)["close_reason"], "second occurrence")
+        self.assertEqual(self.record(first)["state"], "resolved")
+        self.assertEqual(audit.read_bytes(), audit_after_close)
+        openings = [text for text in self.sent() if "[CRITICAL]" in text and "disk / at 98%" in text]
+        self.assertEqual(len(openings), 1, self.sent())
+
+    def test_a_delivery_is_not_repeated_after_a_power_loss(self):
+        self.recurrence_batch()
+        with self.power_model() as lose_power:
+            self.run_engine(T0 + 610)                        # saved, retired, delivered
+            sent = self.sent()
+            self.assertTrue(sent)
+            lose_power()                                     # after retirement: nothing comes back
+            self.run_engine(T0 + 620)
+            self.run_engine(T0 + 650)
+        self.assertEqual(self.sent(), sent)
+
+    def test_a_failed_retirement_sync_stops_before_delivery_and_operator_writes(self):
+        first = self.recurrence_batch()
+        already = self.sent()                                # the first occurrence's alert
+        alerts = self.state / "alerts"
+        commit = alerts / alert_engine.COMMIT_FILE
+
+        with self.power_model() as lose_power:
+            real = alert_engine.sync_directory               # the model's: it notes each sync
+            seen = []
+
+            def failing(path):                               # only the sync that retires the record
+                if commit.exists():
+                    seen.append(True)
+                elif seen and Path(path) == alerts:
+                    raise OSError("sync failed")
+                return real(path)
+
+            with patch.object(alert_engine, "sync_directory", failing):
+                with self.assertRaises(OSError):
+                    self.run_engine(T0 + 610)                # unlinked, the retirement sync fails
+            self.assertEqual(self.sent(), already)                # stopped before delivery
+            data = self.path(first).read_bytes()
+            revision = hashlib.sha256(data).hexdigest()[:16]
+            with patch.object(operator_actions, "fsync_directory", side_effect=OSError("sync failed")):
+                status, body = operator_actions.close(self.state, first, revision, "other", 4242, now=T0 + 615)
+            self.assertEqual((status, body["error"]["code"]), (503, "state_unavailable"))
+            self.assertEqual(self.path(first).read_bytes(), data)
+            with patch.object(alert_engine, "sync_directory", side_effect=OSError("sync failed")):
+                with self.assertRaises(OSError):
+                    self.run_engine(T0 + 620)                # the next run cannot sync either: stops
+            self.assertEqual(self.sent(), already)
+            lose_power()                                     # the record was never durably removed
+            self.assertTrue(commit.exists())
+            self.run_engine(T0 + 630)                        # recovered, retired, delivered once
+            self.run_engine(T0 + 660)
+        self.assertEqual([r["state"] for r in self.all_records()], ["resolved", "open"])
+        self.assertEqual(len([t for t in self.sent() if "disk / at 98%" in t]), 1, self.sent())
+
+    def test_written_directories_and_their_parents_are_synced_before_retirement(self):
+        self.recurrence_batch()
+        alerts = self.state / "alerts"
+        events, real_sync, real_unlink = [], alert_engine.sync_directory, Path.unlink
+
+        def sync(path):
+            events.append(Path(path))
+            return real_sync(path)
+
+        def unlink(path, missing_ok=False):
+            if path == alerts / alert_engine.COMMIT_FILE:
+                events.append("retired")
+            return real_unlink(path, missing_ok=missing_ok)
+
+        with patch.object(alert_engine, "sync_directory", sync), patch.object(Path, "unlink", unlink):
+            self.run_engine(T0 + 610)
+        before = events[:events.index("retired")]
+        for directory in (alerts / "incidents" / "open", alerts / "incidents",
+                          alerts / "outbox" / "telegram", alerts / "outbox", alerts):
+            self.assertIn(directory, before)
+        self.assertLess(before.index(alerts / "outbox" / "telegram"), before.index(alerts / "outbox"))
+        self.assertEqual(events[events.index("retired") + 1], alerts)   # the removal itself is synced
+
+    def test_a_run_that_changes_nothing_writes_no_commit(self):
+        steps = self.run_with_power_loss(T0 + 70, -1)
+        self.assertEqual(steps, 0)
+        self.assertFalse((self.state / "alerts" / alert_engine.COMMIT_FILE).exists())
+
+    def test_fields_and_files_left_by_development_rounds_are_ignored(self):
+        closed_id = self.closed_and_recovered(T0 + 600)
+        self.run_engine(T0 + 605)
+        self.rewrite(closed_id, consumed={"x": "y"}, source_pos=[1], resolved_pos="bad", resolved_seq=10 ** 9)
+        leftover = self.state / "alerts" / "sources.json"
+        leftover.write_text('{"next": "\u00b2"}')
+        self.disk(T0 + 600, "OK", "CRITICAL", "96")         # same second, a new line
+        self.run_engine(T0 + 610)
+        old, new = self.all_records()
+        self.assertEqual((old["id"], new["state"]), (closed_id, "open"))
+        self.assertEqual(leftover.read_text(), '{"next": "\u00b2"}')
+
+    # -- input order and file identity -----------------------------------
+
+    def cursor(self):
+        return (self.state / "alerts" / "cursor.json").read_bytes()
+
+    def liveness_closed(self):
+        registry = self.state / "registry" / AGENT
+        record = json.loads(registry.read_text())
+        record["last_seen"] = iso(T0)
+        registry.write_text(json.dumps(record))
+        self.event(T0 + 400, "online", "offline")
+        self.run_engine(T0 + 410)
+        closed_id = self.close(T0 + 420, kind="liveness")
+        record["last_seen"] = iso(T0 + 600)                  # the heartbeat that brings it back
+        registry.write_text(json.dumps(record))
+        return closed_id
+
+    def test_a_same_second_problem_in_the_new_event_log_after_rotation_is_new(self):
+        closed_id = self.liveness_closed()
+        self.event(T0 + 600, "offline", "online")
+        self.run_engine(T0 + 610)
+        os.rename(self.events, f"{self.events}.1")
+        self.event(T0 + 600, "online", "offline")            # same second, in the new file
+        self.run_engine(T0 + 620)
+        old, new = self.all_records("liveness")
+        self.assertEqual((old["id"], new["state"]), (closed_id, "open"))
+
+    def rewrite(self, incident_id, **fields):
+        record = self.record(incident_id)
+        for field, value in fields.items():
+            if value is None:
+                record.pop(field, None)
+            else:
+                record[field] = value
+        self.path(incident_id).write_text(json.dumps(record))
+
+    def test_read_from_gives_the_complete_lines(self):
+        path = self.state / "lines.jsonl"
+        path.write_bytes(b'{"a":1}\n\n{"b":22}\n{"partial"')
+        with open(path, "rb") as file:
+            self.assertEqual(alert_engine.AlertEngine._read_from(file, 0), ([b'{"a":1}', b"", b'{"b":22}'], 18))
+            self.assertEqual(alert_engine.AlertEngine._read_from(file, 9), ([b'{"b":22}'], 18))
+
+    @contextlib.contextmanager
+    def day(self, name):
+        today, self.changes = self.changes, self.changes.with_name(f"{name}.jsonl")
+        try:
+            yield
+        finally:
+            self.changes = today
+
+    def closed_warning(self):
+        self.disk(T0 + 60, "OK", "WARNING", "85")
+        self.run_engine(T0 + 70)
+        self.run_engine(T0 + 700)                            # WARNING notified
+        return self.close(T0 + 750)
+
+    def test_a_same_second_problem_in_a_later_daily_file_is_new(self):
+        closed_id = self.closed_warning()
+        with self.day("2026-11-22"):
+            self.disk(T0 + 800, "WARNING", "OK", "40")
+        self.run_engine(T0 + 810)
+        with self.day("2026-11-23"):
+            self.disk(T0 + 800, "OK", "CRITICAL", "97")      # same second, a later file
+        self.run_engine(T0 + 820)
+        old, new = self.all_records()
+        self.assertEqual((old["id"], new["state"]), (closed_id, "open"))
+
+    def change_entry(self, name):
+        cursor = json.loads(self.cursor())["files"]
+        return cursor[f"diagnostics/{AGENT}/changes/{name}.jsonl"]
+
+    def storage(self, clock):
+        """The receiver's change storage with a Master clock to step back."""
+        return DiagnosticStorage(self.state, clock=lambda: clock[0])
+
+    def store_disk(self, storage, number, status, usage, at):
+        storage.store(AGENT, {"agent_id": AGENT, "message_id": f"m{number}", "timestamp": iso(at),
+                              "payload": {"result": {"component": "disk", "timestamp": iso(at),
+                                                     "status": status, "metrics": {"usage_percent": usage}}}})
+
+    def test_rollback_recovery_and_recurrence_read_in_one_run(self):
+        # OK received on the new UTC day, then the Master clock steps back
+        # and a real same-second CRITICAL arrives: both read in one run.
+        closed_id = self.closed_warning()
+        clock = [T0 + 800 + 86400]
+        storage = self.storage(clock)
+        self.store_disk(storage, 0, "WARNING", "85", T0 + 800)
+        self.store_disk(storage, 1, "OK", "40", T0 + 800)
+        clock[0] -= 86400
+        self.store_disk(storage, 2, "CRITICAL", "97", T0 + 800)
+        self.assertFalse((self.changes.parent / "2026-11-21.jsonl").read_text().count("m2"))
+        self.run_engine(T0 + 810)
+        old, new = self.all_records()
+        self.assertEqual((old["id"], old["state"], new["state"], new["severity"]),
+                         (closed_id, "resolved", "open", "CRITICAL"))
+        newest = self.changes.parent / "2026-11-22.jsonl"
+        self.assertEqual(self.change_entry("2026-11-22")["offset"], newest.stat().st_size)
+
+    def test_rollback_problem_then_recovery_read_in_one_run(self):
+        closed_id = self.closed_warning()
+        clock = [T0 + 800 + 86400]
+        storage = self.storage(clock)
+        self.store_disk(storage, 0, "WARNING", "85", T0 + 800)
+        self.store_disk(storage, 1, "CRITICAL", "97", T0 + 800)
+        clock[0] -= 86400
+        self.store_disk(storage, 2, "OK", "40", T0 + 800)
+        self.run_engine(T0 + 810)
+        self.assertEqual([(r["id"], r["state"]) for r in self.all_records()], [(closed_id, "resolved")])
+
+    def test_a_new_line_in_an_older_daily_file_is_applied(self):
+        # Written by an earlier receiver after a clock rollback, in a later run.
+        closed_id = self.closed_warning()
+        with self.day("2026-11-22"):
+            self.disk(T0 + 800, "WARNING", "CRITICAL", "97")
+        self.run_engine(T0 + 810)
+        self.disk(T0 + 800, "CRITICAL", "OK", "40")
+        self.run_engine(T0 + 820)
+        self.assertEqual(self.record(closed_id)["state"], "resolved")
+        self.assertEqual(self.change_entry("2026-11-21")["offset"], self.changes.stat().st_size)
+
+    def recycle_inode(self, old, new):
+        """The cursor entry of the deleted file, as if the new file had
+        been given its inode (the file system reuses freed inodes)."""
+        path = self.state / "alerts" / "cursor.json"
+        cursor = json.loads(path.read_text())
+        for entry in cursor["files"].values():
+            if entry.get("inode") == old:
+                entry["inode"] = new
+        path.write_text(json.dumps(cursor))
+
+    def test_a_recycled_inode_is_a_new_file(self):
+        closed_id = self.liveness_closed()
+        self.event(T0 + 600, "offline", "online")
+        self.run_engine(T0 + 610)                            # recovered, late in the old file
+        old_inode = os.stat(self.events).st_ino
+        os.rename(self.events, f"{self.events}.1")
+        os.unlink(f"{self.events}.1")                        # rotated away and deleted
+        self.event(T0 + 600, "online", "offline")            # same second, first line of the new file
+        with self.events.open("a") as file:                  # longer than the cursor's old offset
+            file.write('{"event_type":"padding"}\n' * 20)
+        self.recycle_inode(old_inode, os.stat(self.events).st_ino)
+        self.assertEqual(json.loads(self.cursor())["files"]["events/agent-status.jsonl"]["inode"],
+                         os.stat(self.events).st_ino)          # the cursor now names the new file's inode
+        self.run_engine(T0 + 620)
+        old, new = self.all_records("liveness")
+        self.assertEqual((old["id"], new["state"]), (closed_id, "open"))
+
+    def test_rotation_while_the_log_is_being_opened_keeps_identity_and_bytes_together(self):
+        closed_id = self.liveness_closed()
+        self.event(T0 + 600, "offline", "online")            # recovery, not yet read
+        real_open, rotated = open, []
+
+        def rotate_first(file, *args, **kwargs):
+            if Path(file) == self.events and not rotated:
+                rotated.append(True)                         # the receiver rotates just now
+                os.rename(self.events, f"{self.events}.1")
+                self.event(T0 + 600, "online", "offline")    # same second, in the new file
+            return real_open(file, *args, **kwargs)
+
+        with patch.object(alert_engine, "open", rotate_first, create=True):
+            self.run_engine(T0 + 610)
+        self.assertTrue(rotated)
+        old, new = self.all_records("liveness")
+        self.assertEqual((old["id"], old["state"], new["state"]), (closed_id, "resolved", "open"))
+        entry = json.loads(self.cursor())["files"]["events/agent-status.jsonl"]
+        current = os.stat(self.events)
+        self.assertEqual((entry["inode"], entry["offset"]), (current.st_ino, current.st_size))
+
+    def test_a_cursor_from_an_earlier_release_is_followed_once_then_upgraded(self):
+        self.disk(T0 + 60, "OK", "CRITICAL")
+        self.run_engine(T0 + 70)
+        cursor_path = self.state / "alerts" / "cursor.json"
+        cursor = json.loads(cursor_path.read_text())
+        key = f"diagnostics/{AGENT}/changes/2026-11-21.jsonl"
+        cursor["files"][key] = {"inode": cursor["files"][key]["inode"],   # 0.4.7: inode and offset only
+                                "offset": cursor["files"][key]["offset"]}
+        cursor_path.write_text(json.dumps(cursor))
+        self.disk(T0 + 100, "CRITICAL", "OK", "40")
+        self.run_engine(T0 + 110)
+        self.assertEqual([r["state"] for r in self.all_records()], ["resolved"])   # not read twice
+        entry = json.loads(cursor_path.read_text())["files"][key]
+        self.assertEqual(sorted(entry), ["dev", "head", "inode", "offset"])
+
+    # -- lookup ----------------------------------------------------------
+
+    def engine(self):
+        return alert_engine.AlertEngine(self.state, self.settings, now=T0)
+
+    def test_lookup_is_deterministic_whatever_the_load_order(self):
+        base = {"key": f"{AGENT}/disk", "agent_id": AGENT, "kind": "disk", "severity": "CRITICAL"}
+        records = [
+            dict(base, id="b" * 32, state="resolved", opened_at=10, resolved_at=50),
+            dict(base, id="a" * 32, state="resolved", opened_at=20, resolved_at=50),
+            dict(base, id="c" * 32, state="resolved", opened_at=5, resolved_at=40),
+        ]
+        for order in (records, list(reversed(records))):
+            engine = self.engine()
+            engine.incidents = {r["id"]: dict(r) for r in order}
+            self.assertEqual(engine._by_key(f"{AGENT}/disk")["id"], "b" * 32)   # newest, tie by ID
+            engine.incidents.update({
+                "d" * 32: dict(base, id="d" * 32, state="open", opened_at=30),
+                "e" * 32: dict(base, id="e" * 32, state="open", opened_at=60),
+            })
+            self.assertEqual(engine._by_key(f"{AGENT}/disk")["id"], "e" * 32)   # open first, newest
+        self.assertIsNone(self.engine()._by_key("nothing/here"))
+
+    def test_a_closed_recovery_saved_by_an_earlier_round_precedes_new_results(self):
+        closed_id = self.closed_and_recovered(T0 + 600)
+        self.run_engine(T0 + 605)
+        record = self.record(closed_id)
+        record["resolved_seq"] = 10 ** 9                    # a development-round field: ignored
+        self.path(closed_id).write_text(json.dumps(record))
+        self.disk(T0 + 600, "OK", "CRITICAL", "96")         # same second, not delayed
+        self.run_engine(T0 + 610)
+        self.assertEqual(len(self.all_records()), 2)
+
+    # -- archive -------------------------------------------------------
+
+    def test_closure_is_archived_and_a_newer_problem_after_archival_is_new(self):
+        closed_id = self.closed_and_recovered(T0 + 600)
+        self.run_engine(T0 + 610)
+        self.run_engine(T0 + 600 + 1800)                     # archived
+        history = (self.state / "alerts" / "incidents" / "history" / "2026-11.jsonl").read_text()
+        archived = [json.loads(line) for line in history.splitlines()]
+        self.assertEqual([(r["id"], r["close_reason"]) for r in archived], [(closed_id, "replacing the disk")])
+        self.disk(T0 + 3000, "OK", "CRITICAL", "96")
+        self.run_engine(T0 + 3010)
+        (new,) = self.all_records()
+        self.assertNotEqual(new["id"], closed_id)
+
+    def test_documented_limit_a_delayed_old_result_after_archival_opens_a_new_incident(self):
+        closed_id = self.closed_and_recovered(T0 + 600)
+        self.run_engine(T0 + 610)
+        self.run_engine(T0 + 600 + 1800)                     # archived: only history knows it
+        self.disk(T0 + 300, "OK", "CRITICAL", "96", delayed=True)   # from before the recovery
+        self.run_engine(T0 + 2500)
+        (new,) = self.all_records()
+        self.assertNotEqual(new["id"], closed_id)
+        self.assertEqual(new["opened_at"], T0 + 300)        # the known limit: old time, new ID
+
+
 class BootstrapTests(AlertingTestCase):
 
     def test_first_run_opens_current_problems_not_history(self):

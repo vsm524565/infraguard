@@ -333,6 +333,286 @@ class PartialAuditTests(ActionTestCase):
         self.assertEqual(len(self.lines()), 1)
 
 
+class CloseTests(ActionTestCase):
+    """operator_actions.close: the contract's eligibility, precedence,
+    audit and durability rules, with the real engine lock file."""
+
+    def do_close(self, incident_id=fx.INCIDENT_DISK, reason="disk replaced, ticket 42", rev=None,
+                 uid=UID, now=fx.NOW + 120):
+        if rev is None:
+            rev = revision(self.open_dir / f"{incident_id}.json")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            status, body = operator_actions.close(self.state, incident_id, rev, reason, uid, now=now)
+        self.stderr = err.getvalue()
+        return status, body
+
+    def record(self, incident_id=fx.INCIDENT_DISK):
+        return json.loads((self.open_dir / f"{incident_id}.json").read_text())
+
+    def test_closes_an_active_incident(self):
+        before = revision(self.disk)
+        status, body = self.do_close()
+        self.assertEqual(status, 200)
+        self.assertEqual((body["changed"], body["condition"], body["lifecycle"], body["audit"], body["commit"]),
+                         (True, "active", "closed", "recorded", "durable"))
+        self.assertEqual((body["close_reason"], body["closed_at"], body["closed_by"]["uid"]),
+                         ("disk replaced, ticket 42", "2026-11-25T12:02:00Z", UID))
+        self.assertEqual(body["revision"], revision(self.disk))
+        record = self.record()
+        self.assertEqual((record["state"], record["closed_at"], record["close_reason"]),
+                         ("open", fx.NOW + 120, "disk replaced, ticket 42"))
+        self.assertEqual(self.audit_lines(), [{
+            "action": "close", "incident_id": fx.INCIDENT_DISK, "uid": UID,
+            "user": body["closed_by"]["user"], "at": "2026-11-25T12:02:00Z",
+            "revision_before": before, "revision_after": body["revision"],
+            "reason": "disk replaced, ticket 42", "prior_lifecycle": "open", "condition": "active"}])
+
+    def test_closes_a_recovered_acknowledged_incident_keeping_the_acknowledgement(self):
+        cron = self.open_dir / f"{fx.INCIDENT_CRON}.json"
+        acknowledged = json.loads(cron.read_text())["acknowledged"]
+        status, body = self.do_close(fx.INCIDENT_CRON, reason="cron fixed")
+        self.assertEqual((status, body["changed"], body["condition"]), (200, True, "recovered"))
+        record = self.record(fx.INCIDENT_CRON)
+        self.assertEqual((record["acknowledged"], record["close_reason"]), (acknowledged, "cron fixed"))
+        self.assertEqual(self.audit_lines()[0]["prior_lifecycle"], "acknowledged")
+
+    def test_closes_an_acknowledged_active_incident(self):
+        self.ack()
+        status, body = self.do_close()
+        self.assertEqual((status, body["changed"]), (200, True))
+        self.assertTrue(self.record()["acknowledged"])
+        self.assertEqual(self.audit_lines()[-1]["prior_lifecycle"], "acknowledged")
+
+    def test_same_reason_again_is_a_no_op_even_with_a_stale_revision(self):
+        old = revision(self.disk)
+        _, first = self.do_close(rev=old)
+        data = self.disk.read_bytes()
+        status, again = self.do_close(rev=old, uid=UID + 1,      # trimmed by the parser, as the API does
+                                      reason=operator_actions.normalize_reason("  disk replaced, ticket 42 "))
+        self.assertEqual((status, again["changed"], again["audit"], again["lifecycle"], again["condition"]),
+                         (200, False, "not_written", "closed", "active"))
+        self.assertEqual((again["closed_by"], again["closed_at"], again["revision"]),
+                         (first["closed_by"], first["closed_at"], first["revision"]))
+        self.assertEqual(self.disk.read_bytes(), data)
+        self.assertEqual(len(self.audit_lines()), 1)
+
+    def test_another_reason_is_409_incident_closed(self):
+        self.do_close()
+        data = self.disk.read_bytes()
+        status, body = self.do_close(reason="Disk replaced, ticket 42")      # case is kept
+        self.assertEqual((status, body["error"]["code"], body["revision"]),
+                         (409, "incident_closed", revision(self.disk)))
+        self.assertEqual(self.disk.read_bytes(), data)
+        self.assertEqual(len(self.audit_lines()), 1)
+
+    def test_stale_revision_on_an_unclosed_incident(self):
+        data = self.disk.read_bytes()
+        status, body = self.do_close(rev="0" * 16)
+        self.assertEqual((status, body["error"]["code"], body["revision"]), (409, "stale_revision", revision(self.disk)))
+        self.assertEqual(self.disk.read_bytes(), data)
+        self.assertEqual(self.audit_lines(), [])
+
+    def test_archived_unknown_unreadable_unverified_and_missing_lock(self):
+        for incident_id in (fx.INCIDENT_OLD, "e" * 32):
+            self.assertEqual(self.do_close(incident_id, rev="0" * 16)[0], 404)
+        self.assertEqual(self.do_close(uid=None)[1]["error"]["code"], "forbidden")
+        (self.alerts / "run.lock").unlink()
+        self.assertEqual(self.do_close()[1]["error"]["code"], "state_unavailable")
+        (self.alerts / "run.lock").touch()
+        self.disk.write_bytes(b"{broken")
+        self.assertEqual(self.do_close(rev="0" * 16)[1]["error"]["code"], "state_unavailable")
+        self.assertEqual(self.disk.read_bytes(), b"{broken")
+
+    def test_a_matching_record_without_a_known_state_is_503_and_untouched(self):
+        base = self.record()
+        for name, change in (("unknown state", {"state": "invalid"}), ("no state", None),
+                             ("state not a string", {"state": 1})):
+            for action in ("close", "acknowledge"):
+                with self.subTest(name=name, action=action):
+                    record = dict(base)
+                    if change is None:
+                        record.pop("state")
+                    else:
+                        record.update(change)
+                    self.disk.write_text(json.dumps(record))
+                    data = self.disk.read_bytes()
+                    status, body = self.do_close() if action == "close" else self.ack()
+                    self.assertEqual((status, body["error"]["code"]), (503, "state_unavailable"))
+                    self.assertEqual(self.disk.read_bytes(), data)
+                    self.assertEqual(self.audit_lines(), [])
+
+    def test_an_unfinished_engine_save_is_503_before_any_other_check(self):
+        # The engine's commit record waits (it stopped after saving it): the
+        # files may not show that run yet, and the engine would overwrite a
+        # change made now. Even an unknown ID is 503, not 404.
+        commit = self.alerts / operator_actions.COMMIT_FILE
+        commit.write_text("{}")
+        data = self.disk.read_bytes()
+        for name, call in (("close", self.do_close), ("acknowledge", self.ack),
+                           ("unknown", lambda: self.do_close(incident_id="f" * 32, rev="0" * 16))):
+            with self.subTest(name):
+                status, body = call()
+                self.assertEqual((status, body["error"]["code"]), (503, "state_unavailable"))
+                self.assertIn("completing a save", body["error"]["message"])
+        self.assertEqual(self.disk.read_bytes(), data)
+        self.assertEqual(self.audit_lines(), [])
+        commit.unlink()                                   # the engine finished
+        status, body = self.do_close()
+        self.assertEqual((status, body["changed"]), (200, True))
+
+    def test_the_engine_record_removal_is_made_durable_before_any_write(self):
+        # Gone from view is not enough: an unsynced removal could come back
+        # after a power loss and overwrite this change. A failed sync is 503.
+        data = self.disk.read_bytes()
+        for name, call in (("close", self.do_close), ("acknowledge", self.ack)):
+            with self.subTest(name), patch.object(operator_actions, "fsync_directory",
+                                                  side_effect=OSError("sync failed")):
+                status, body = call()
+                self.assertEqual((status, body["error"]["code"]), (503, "state_unavailable"))
+        self.assertEqual(self.disk.read_bytes(), data)
+        self.assertEqual(self.audit_lines(), [])
+        order, real_sync, real_replace = [], operator_actions.fsync_directory, operator_actions.replace_record
+
+        def sync(path):
+            order.append(("sync", Path(path)))
+            return real_sync(path)
+
+        def replace(path, new):
+            order.append(("write", Path(path).parent.name))
+            return real_replace(path, new)
+
+        with patch.object(operator_actions, "fsync_directory", sync), \
+                patch.object(operator_actions, "replace_record", replace):
+            status, body = self.do_close()
+        self.assertEqual((status, body["changed"]), (200, True))
+        self.assertEqual(order[0], ("sync", self.alerts))
+        self.assertIn(("write", "open"), order)
+
+    def test_a_legacy_record_with_only_the_engine_fields_can_be_closed_and_acknowledged(self):
+        legacy = {"id": fx.INCIDENT_DISK, "key": "x/disk", "agent_id": "x", "kind": "disk",
+                  "state": "open", "severity": "CRITICAL", "text": "disk", "opened_at": fx.NOW - 60,
+                  "changed_at": fx.NOW - 60}
+        self.disk.write_text(json.dumps(legacy))
+        status, body = self.ack()
+        self.assertEqual((status, body["changed"]), (200, True))
+        status, body = self.do_close()
+        self.assertEqual((status, body["changed"], body["condition"]), (200, True, "active"))
+
+    def test_acknowledge_after_close_is_409_before_recovered_and_duplicate_checks(self):
+        for incident_id in (fx.INCIDENT_DISK, fx.INCIDENT_CRON):      # active; recovered and acknowledged
+            with self.subTest(incident_id[:4]):
+                self.do_close(incident_id)
+                path = self.open_dir / f"{incident_id}.json"
+                data = path.read_bytes()
+                status, body = self.ack(incident_id)
+                self.assertEqual((status, body["error"]["code"], body["revision"]),
+                                 (409, "incident_closed", revision(path)))
+                self.assertEqual(path.read_bytes(), data)
+
+    def test_the_view_shows_the_closure_after_a_restart(self):
+        _, body = self.do_close()
+        incident = OperatorView(self.state, now=fx.NOW).incident(fx.INCIDENT_DISK)["incident"]
+        self.assertEqual((incident["lifecycle"], incident["condition"], incident["close_reason"],
+                          incident["closed_by"], incident["closed_at"], incident["revision"]),
+                         ("closed", "active", body["close_reason"], body["closed_by"],
+                          body["closed_at"], body["revision"]))
+        active = [row["incident_id"] for row in OperatorView(self.state, now=fx.NOW).incidents()["incidents"]]
+        self.assertIn(fx.INCIDENT_DISK, active)            # a closed active problem stays listed
+
+    def test_busy_engine_lock(self):
+        handle = open(self.alerts / "run.lock", "a")
+        self.addCleanup(handle.close)
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        data = self.disk.read_bytes()
+        with patch.object(operator_actions, "LOCK_WAIT", 0.3):
+            status, body = self.do_close()
+        self.assertEqual((status, body["error"]["code"]), (503, "busy"))
+        self.assertEqual(self.disk.read_bytes(), data)
+
+    def test_concurrent_close_and_acknowledge_change_it_once(self):
+        rev = revision(self.disk)
+        results = []
+        calls = [lambda: operator_actions.close(self.state, fx.INCIDENT_DISK, rev, "replaced", UID, now=fx.NOW),
+                 lambda: operator_actions.acknowledge(self.state, fx.INCIDENT_DISK, rev, UID, now=fx.NOW),
+                 lambda: operator_actions.close(self.state, fx.INCIDENT_DISK, rev, "replaced", UID, now=fx.NOW)]
+        with contextlib.redirect_stderr(io.StringIO()):
+            threads = [threading.Thread(target=lambda c=c: results.append(c())) for c in calls]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(10)
+        changed = [body for status, body in results if status == 200 and body.get("changed")]
+        self.assertEqual(len(changed), 1)
+        self.assertEqual(len(self.audit_lines()), 1)
+        record = self.record()
+        if "closed_at" in record:      # close won: the ack is 409 incident_closed, the other close a no-op
+            self.assertEqual(sorted((s, b.get("changed", b.get("error", {}).get("code"))) for s, b in results),
+                             [(200, False), (200, True), (409, "incident_closed")])
+        else:                          # acknowledge won: both closes are stale
+            self.assertEqual(sorted(s for s, _ in results), [200, 409, 409])
+
+    def test_failure_before_the_replace_leaves_the_record_and_no_audit(self):
+        data = self.disk.read_bytes()
+        with patch.object(operator_actions.os, "replace", side_effect=OSError(28, "No space")):
+            status, body = self.do_close()
+        self.assertEqual((status, body["error"]["code"]), (503, "state_unavailable"))
+        self.assertEqual(self.disk.read_bytes(), data)
+        self.assertEqual(self.audit_lines(), [])
+
+    def test_directory_sync_failure_and_audit_failure_after_the_commit(self):
+        real = operator_actions.fsync_directory
+        with patch.object(operator_actions, "fsync_directory",
+                          side_effect=lambda d: (_ for _ in ()).throw(OSError(5, "I/O")) if Path(d) == self.open_dir else real(d)):
+            status, body = self.do_close()
+        self.assertEqual((status, body["commit"], body["audit"]), (200, "uncertain", "recorded"))
+        (self.alerts / "audit" / "operator-actions.jsonl").unlink()
+        (self.alerts / "audit").rmdir()
+        (self.alerts / "audit").write_text("not a directory")
+        status, body = self.do_close(fx.INCIDENT_CRON, reason="secret-free reason")
+        self.assertEqual((status, body["changed"], body["audit"]), (200, True, "incomplete"))
+        self.assertIn("ERROR: audit record for close", self.stderr)
+        self.assertNotIn("secret-free reason", self.stderr)    # reasons stay out of diagnostics
+
+
+class CloseRequestTests(unittest.TestCase):
+
+    def parse(self, body, content_type="application/json"):
+        return operator_actions.parse_close(content_type, json.dumps(body).encode()
+                                            if not isinstance(body, bytes) else body)
+
+    def test_accepted_and_normalized(self):
+        rev = "0123456789abcdef"
+        cases = {
+            "disk replaced": "disk replaced",
+            "  Disk  Replaced  ": "Disk  Replaced",                  # trim only; case and inner spaces kept
+            "e\u0301t\u00e9": "e\u0301t\u00e9",                    # Unicode form kept (no NFC)
+            "\U0001F600" * 160: "\U0001F600" * 160,                  # 160 astral code points
+            "x" * 160: "x" * 160,
+            "  " + "y" * 160 + "  ": "y" * 160,                      # counted after trimming
+        }
+        for reason, stored in cases.items():
+            with self.subTest(reason=reason[:12]):
+                self.assertEqual(self.parse({"revision": rev, "reason": reason}), ((rev, stored), None))
+
+    def test_refused(self):
+        rev = "0123456789abcdef"
+        bad_reasons = ["", "   ", "x" * 161, "line\nbreak", "tab\there", "nul\x00", "zero\u200bwidth",
+                       "line\u2028sep", "para\u2029sep", "no\u00a0break", "private\ue000use",
+                       "\ud800 lone surrogate", 42, None, ["list"]]
+        for reason in bad_reasons:
+            with self.subTest(reason=repr(reason)[:20]):
+                _, refusal = self.parse({"revision": rev, "reason": reason})
+                self.assertEqual((refusal[0], refusal[1]["error"]["code"]), (400, "invalid_request"))
+        for body in ({"revision": rev}, {"reason": "x"}, {"revision": rev, "reason": "x", "uid": 0},
+                     b'{"revision": "0123456789abcdef", "reason": "a", "reason": "b"}',
+                     {"revision": "0123456789ABCDEF", "reason": "x"}):
+            with self.subTest(body=str(body)[:30]):
+                _, refusal = self.parse(body)
+                self.assertEqual(refusal[0], 400)
+        self.assertEqual(self.parse({"revision": rev, "reason": "x"}, "text/plain")[1][0], 415)
+
+
 class RequestBodyTests(unittest.TestCase):
 
     def parse(self, content_type, body):

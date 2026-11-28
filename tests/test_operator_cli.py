@@ -9,6 +9,7 @@ import io
 import json
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -146,6 +147,69 @@ class AcknowledgeCliTests(ApiTestCase):
     def test_id_cannot_escape_the_action_route(self):
         code, out, _ = self.run_cli("acknowledge", "../agents", "--revision", "0" * 16, "--json")
         self.assertEqual((code, json.loads(out)["error"]["code"]), (1, "invalid_request"))
+
+
+
+class CloseCliTests(ApiTestCase):
+
+    run_cli = CliTests.run_cli
+
+    def setUp(self):
+        super().setUp()
+        (self.state / "alerts" / "run.lock").touch()
+        (self.state / "alerts" / "audit").mkdir()
+
+    def revision(self, incident_id=fx.INCIDENT_DISK):
+        return self.get(f"/api/v1/operator/incidents/{incident_id}")[1]["incident"]["revision"]
+
+    def test_close_json_is_the_api_answer_and_a_repeat_is_a_no_op(self):
+        rev = self.revision()
+        code, out, _ = self.run_cli("close", fx.INCIDENT_DISK, "--revision", rev, "--reason", "disk replaced", "--json")
+        body = json.loads(out)
+        self.assertEqual((code, body["changed"], body["lifecycle"], body["revision"]),
+                         (0, True, "closed", self.revision()))
+        code, out, _ = self.run_cli("close", fx.INCIDENT_DISK, "--revision", rev, "--reason", "disk replaced", "--json")
+        self.assertEqual((code, json.loads(out)["changed"]), (0, False))
+
+    def test_readable_close_and_incident(self):
+        code, out, _ = self.run_cli("close", fx.INCIDENT_DISK, "--revision", self.revision(), "--reason", "replaced")
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith(f"Closed {fx.INCIDENT_DISK} (active) as "), out)
+        self.assertIn("still active on the server", out)
+        _, again, _ = self.run_cli("close", fx.INCIDENT_DISK, "--revision", self.revision(), "--reason", "replaced")
+        self.assertIn("Already closed by", again)
+        _, incident, _ = self.run_cli("incident", fx.INCIDENT_DISK)
+        self.assertIn("Lifecycle  closed by ", incident)
+        self.assertIn(": replaced", incident)
+
+    def test_another_reason_exits_1_naming_the_current_revision(self):
+        self.run_cli("close", fx.INCIDENT_DISK, "--revision", self.revision(), "--reason", "one")
+        code, out, err = self.run_cli("close", fx.INCIDENT_DISK, "--revision", self.revision(), "--reason", "two")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn(f"(current revision {self.revision()})", err)
+
+    def test_the_cli_sends_utf8_so_160_astral_characters_fit(self):
+        reason = "\U0001F600" * 160
+        code, out, _ = self.run_cli("close", fx.INCIDENT_DISK, "--revision", self.revision(), "--reason", reason, "--json")
+        self.assertEqual((code, json.loads(out)["close_reason"]), (0, reason))
+
+    def test_the_cli_body_is_raw_utf8_not_escapes(self):
+        sent = []
+        real = cli.UnixHTTPConnection.request
+
+        def capture(connection, method, target, body=None, headers=None):
+            sent.append(body)
+            return real(connection, method, target, body=body, headers=headers or {})
+
+        with patch.object(cli.UnixHTTPConnection, "request", capture):
+            self.run_cli("close", fx.INCIDENT_DISK, "--revision", self.revision(), "--reason", "caf\u00e9 \U0001F600")
+        self.assertIn("caf\u00e9 \U0001F600".encode("utf-8"), sent[-1])
+        self.assertNotIn(b"\\u", sent[-1])
+
+    def test_revision_and_reason_are_required(self):
+        for args in (["close", fx.INCIDENT_DISK, "--reason", "x"], ["close", fx.INCIDENT_DISK, "--revision", "0" * 16]):
+            with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(self.run_cli(*args)[0], 2)
 
 
 if __name__ == "__main__":

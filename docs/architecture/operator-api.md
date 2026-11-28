@@ -1,8 +1,8 @@
 # Operator API contract (version 1)
 
 Status: **installed as a service from Master 0.4.5** (roadmap step 2).
-Reads, plus one write: **acknowledge** an incident. Close and silence
-follow in their own reviewed slices. Design: "operator, security and application checks" (roadmap steps 2–4, the design notes kept outside the repository).
+Reads, plus two writes on incidents: **acknowledge** and **close**.
+Silence follows in its own reviewed slice. Design: "operator, security and application checks" (roadmap steps 2–4, the design notes kept outside the repository).
 
 The CLI (`infraguard-operator`) and, later, the web UI use this contract;
 neither reads Master state files directly.
@@ -83,12 +83,12 @@ Errors:
 | 400 | `invalid_request` | Body framing refused: any `Transfer-Encoding` (even empty), more than one `Content-Length`, or a `Content-Length` that is not made of ASCII digits (letters, signs, spaces inside, non-ASCII digits). Answered at once, without reading the body; the connection is closed, so a client still sending may see a connection error |
 | 404 | `not_found` | Unknown Agent, incident or domain, or no such endpoint |
 | 403 | `forbidden` | A write whose caller's user ID the kernel did not give |
-| 405 | `method_not_allowed` | Any method but GET, except POST to an incident's `acknowledge` action (`Allow: GET`) |
-| 409 | `stale_revision`, `incident_recovered` | Acknowledge: the incident changed since it was read, or has recovered. The current `revision` is returned beside `error` |
+| 405 | `method_not_allowed` | Any method but GET, except POST to an incident's `acknowledge` or `close` action (`Allow: GET`) |
+| 409 | `stale_revision`, `incident_recovered`, `incident_closed` | Acknowledge or close: the incident changed since it was read, has recovered (acknowledge only), or is closed (acknowledge, or close with another reason). The current `revision` is returned beside `error` |
 | 415 | `unsupported_media_type` | A write body that is not `application/json` |
-| 413 | `invalid_request` | A `Content-Length` over 65536, or written with more than five digits even when its value is small (`000002`; one to five digits such as `00002` are read normally). Answered and closed the same way |
+| 413 | `invalid_request` | A write body over its action's limit (acknowledge 1024 bytes, close 2048 bytes), or a `Content-Length` over 65536, or written with more than five digits even when its value is small (`000002`; one to five digits such as `00002` are read normally). Answered and closed the same way |
 | 414 | `invalid_request` | Request target too long |
-| 503 | `busy` | Acknowledge: the alert engine held its lock for more than 5 s; try again |
+| 503 | `busy` | Acknowledge or close: the alert engine held its lock for more than 5 s; try again |
 | 503 | `state_unavailable` | Master state the answer needs exists but cannot be read: the state directory, the registry, an Agent's record or results, the alerting incidents or their history. Never reported as empty lists or as 404 |
 
 A directory that does not exist yet (nothing recorded) is empty, and a
@@ -156,14 +156,17 @@ alert engine) or `all` (also the archived history, about 90 days).
 | `summary` | Short text, for example `disk / at 93%` |
 | `condition` | `active` or `recovered` (the problem itself) |
 | `condition_since`, `recovered_at` | When it started; when it recovered (`null` while active) |
-| `lifecycle` | `open` or `acknowledged` (the operator's handling); `closed` comes with its own slice |
+| `lifecycle` | `open`, `acknowledged` or `closed` (the operator's handling; `closed` takes precedence, and acknowledgement metadata is kept) |
 | `acknowledged_at`, `acknowledged_by` | When and by whom (`{"uid", "user"}`, `user` may be `null`) the current episode was acknowledged; `null` when not acknowledged, or for an acknowledgement recorded before these fields existed |
+| `closed_at`, `closed_by`, `close_reason` | When, by whom (`{"uid", "user"}`) and why the occurrence was closed; `null` when not closed |
 | `silenced_until` | End of a notification silence covering this server, or `null` |
 | `notified`, `reported_late`, `flapping` | Alerting state |
 | `source` | `current` or `history` |
 
-Condition, lifecycle and silence are separate: closing an incident (with
-writes) will not hide a problem that is still active on the server.
+Condition, lifecycle and silence are separate: closing an incident does
+not hide a problem that is still active on the server. A closed active
+incident stays in `condition=active` reads, and Agents keep their active
+problems.
 
 ### `GET /api/v1/operator/incidents/{incident_id}`
 
@@ -192,8 +195,10 @@ framed and time-limited like every request body. No query string.
 
 | Case | Answer |
 |---|---|
+| The engine's last save is not complete (`alerts/commit.json` waits; see "Saving a run" below) | 503 `state_unavailable`: try again after the next engine run (30 s) |
 | Not among open incidents (unknown, or archived) | 404 `not_found` |
 | Record present but unreadable | 503 `state_unavailable` |
+| Closed | 409 `incident_closed` with the current `revision` |
 | Recovered (still held in open storage) | 409 `incident_recovered` |
 | Already acknowledged in this episode | 200, `changed: false`: the original `acknowledged_at`/`acknowledged_by`, the current `revision`, `audit: "not_written"`. Nothing is rewritten, whatever revision was sent |
 | Revision differs | 409 `stale_revision` with the current `revision`. Never retried automatically: read the incident again |
@@ -213,6 +218,135 @@ framed and time-limited like every request body. No query string.
   episode only. When the engine reopens the incident (the problem comes
   back within 30 minutes), the new episode starts unacknowledged; the
   audit log keeps the earlier event.
+
+### `POST /api/v1/operator/incidents/{incident_id}/close`
+
+Body: exactly `{"revision": "<16 lowercase hex>", "reason": "<text>"}`
+as `application/json` (optionally `charset=utf-8`), at most **2048
+bytes** (acknowledge stays at 1024), framed and time-limited like every
+request body. No query string. Who may call, the lock, the revision
+check, durability and `busy`/`state_unavailable` are as for
+acknowledge.
+
+- **Reason:** a string that passes Python's `str.isprintable()` before
+  trimming (no control, format, line or paragraph separator, surrogate,
+  private-use or unassigned code point, and no space other than the
+  ordinary space), trimmed of spaces at both ends only (case, internal
+  spaces and Unicode form are kept), then 1 to 160 code points; otherwise
+  400. 160 code points always fit in 2048 bytes, even as escaped astral
+  characters. **The reason is stored in the incident record and the
+  operator audit log: never put credentials or secrets in it.**
+- **Eligible:** active and recovered incidents still in open storage,
+  acknowledged or not.
+- **Outcomes, checked in this order:**
+
+| Case | Answer |
+|---|---|
+| The engine's last save is not complete (`alerts/commit.json` waits; see "Saving a run" below) | 503 `state_unavailable`: try again after the next engine run (30 s) |
+| Not among open incidents (unknown, or archived) | 404 `not_found` |
+| Record present but unreadable | 503 `state_unavailable` |
+| Already closed with the same (trimmed) reason | 200, `changed: false`: the original closure, the current `condition`, `lifecycle` and `revision`, `audit: "not_written"`. Nothing is rewritten, whatever revision was sent |
+| Already closed with another reason | 409 `incident_closed` with the current `revision` |
+| Revision differs | 409 `stale_revision` with the current `revision` |
+| Otherwise | 200, `changed: true`, the new `revision`, `condition`, `lifecycle: "closed"`, `closed_at`, `closed_by`, `close_reason`, `audit`, `commit` |
+
+After any conflict or an uncertain outcome, read the incident again; a
+new write is a new operator decision.
+
+- **Audit:** one event for a committed close: action `close`, incident
+  ID, UID, user, UTC time, revisions before and after, the normalized
+  reason, the lifecycle before the close and the condition at close.
+  Conflicts, duplicates and failures before the commit append nothing.
+  Diagnostics (the journal) never contain the reason.
+- **What the engine does with a closed occurrence:**
+  - While the problem lasts it keeps the same ID and closure through
+    ongoing results and severity changes. Periodic reminders stop; the
+    first alert, escalation, flapping and stable notices, the recovery
+    notice and queued deliveries follow the usual policy.
+  - It recovers as usual, and is archived to the incident history as
+    usual, closure included.
+  - It never reopens. A problem observed after its recovery starts a
+    **new incident with a new ID**, even inside the 30-minute reopen
+    window. "After" means a later second than the recovery, or the same
+    second, not delayed, and read after the recovery (input is read in
+    the order it arrived and never applied twice: see "Input order" and
+    "Saving a run" below). An older result, or a delayed one in the same
+    second, belongs to the closed occurrence and is dropped.
+- **For every incident** (closed or not): an OK, or the removal of a
+  monitored item, older than the incident's `changed_at` does not end an
+  open incident; the same second does, in applied order. When several
+  records share a key, the open one that started last is current; else
+  the one that recovered last (ties by ID).
+- **Known limit:** after a closed occurrence has been archived (about 30
+  minutes after recovery), the engine no longer knows it. A delayed
+  result from before that recovery, arriving later, then opens a new
+  incident with its old observation time. Bounded per-key retention is
+  deferred.
+- **Input order.** Observation times have 1-second resolution, so a
+  result in the same second as a recovery is placed by when it was read.
+  The receiver keeps that equal to when it arrived: a change record goes
+  to the newest day file in `diagnostics/<agent>/changes/` when the
+  Master clock is behind it (stepped back across UTC midnight), never to
+  an older one, so the files read in name order give arrival order. The
+  Agent event log is one file renamed on rotation; the rest of a rotated
+  file is read before the current one.
+  - A file is identified by what is read from the one descriptor the
+    engine opened: device, inode, and a SHA-256 of its first complete
+    line (the first 64 KiB if longer), which never changes in an
+    append-only file. A renamed file keeps its identity; a new file
+    that reuses a freed inode is another file. The cursor
+    (`alerts/cursor.json`) stores that identity with its offset, so it
+    never seeks into a replacement; a file whose first line is
+    incomplete is read in a later run.
+  - *Limits:* change records written by an earlier receiver during a
+    clock step back, and first read in the same run, keep name order.
+    After a clock that ran ahead (days or more) is corrected, records
+    gather in the newest file until the clock reaches its date. A cursor
+    entry from an earlier release (inode and offset only) is matched by
+    inode once, then rewritten with the full identity. Two files with
+    byte-identical first lines on a reused inode count as one.
+- **Saving a run.** One input line can change two incidents (end one
+  occurrence, start the next), and a run also writes notifications,
+  removes handled domain files, and moves the engine state and the
+  cursor. All of it is saved as one unit:
+  1. One commit record, `alerts/commit.json`, with the final content of
+     every changed incident, the notification files, the files to
+     remove, the state and the cursor, written and synced (file and
+     directory) before anything else.
+  2. Then those files, each atomically; each directory written, and
+     every directory above it up to `alerts/` (a channel's outbox may
+     have just been created), is synced.
+  3. Then the record is removed, and `alerts/` is synced again: only
+     then is the removal durable. Until it is, a power loss could bring
+     the record back, and the next run would overwrite whatever happened
+     in between with that older save.
+
+  A run stopped before step 1 completes saved nothing from this run, and
+  its lines are simply read again next time. A run stopped after it is
+  completed by the next run before that run reads anything; writing the
+  same content again is harmless. So an input line is never applied
+  twice, and two incidents changed by one line are never half saved. A
+  run that changes no incident, notification or file writes the state
+  and the cursor directly.
+  - *While a record waits* (at most until the next engine run, 30 s,
+    after a crash): acknowledge and close answer 503 `state_unavailable`
+    first, because the files may not show that run yet and the engine
+    would overwrite a change made now. Reads show the state before that
+    run.
+  - *A removed record is made durable before anything acts on it.* The
+    engine stops a run whose final sync fails, before delivery; every
+    run syncs `alerts/` before it reads or sends anything; and an
+    acknowledge or close syncs `alerts/` under the engine lock before it
+    writes, answering 503 `state_unavailable` if that fails. An invalid
+    record, or a sync that keeps failing, keeps writes unavailable until
+    it is fixed.
+  - *An unreadable record*, or one this release did not write (checked
+    entry by entry: every incident field the engine reads, every cursor
+    entry and outbox file; nothing is applied otherwise), stops
+    every engine run with an ERROR (`Unreadable commit.json`) and reads
+    no input: applying part of it, or ignoring it, could lose what that
+    run changed. Check it and move it aside; the heartbeat to the outside
+    monitor stops meanwhile.
 
 ### Domains
 
@@ -284,10 +418,12 @@ infraguard-operator incident INCIDENT_ID [--json]
 infraguard-operator domains [--limit N] [--cursor C] [--json]
 infraguard-operator domain DOMAIN [--json]
 infraguard-operator acknowledge INCIDENT_ID --revision REVISION [--json]
+infraguard-operator close INCIDENT_ID --revision REVISION --reason TEXT [--json]
 ```
 
-`acknowledge` needs the revision `incident INCIDENT_ID` shows. On a stale
-revision it exits 1 and names the current one; it never retries.
+`acknowledge` and `close` need the revision `incident INCIDENT_ID` shows.
+On a conflict they exit 1 and name the current revision; they never
+retry. `close` sends its body as UTF-8 JSON.
 
 `--json` prints the API's answer unchanged (tested for parity). Exit
 status: 0 success, 1 the API returned an error, 2 usage, 3 the API could
@@ -322,7 +458,9 @@ alerts are still sent.
 
 ## Not in this slice
 
-- Close (with a reason) and silence (with a bounded expiry and a
-  reason): their own slices, on the same lock, revision and audit rules
-  as acknowledge.
+- Silence (with a bounded expiry and a reason): its own slice. Today
+  `alerts/silences.json` targets Agents, and this service cannot write
+  it.
+- Per-key memory of archived closed occurrences (see the known limit of
+  close).
 - Removing the group: there is no uninstaller yet; the uninstaller will own that policy.

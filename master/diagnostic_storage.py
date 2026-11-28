@@ -18,7 +18,10 @@ Layout per Agent, under <state_dir>/diagnostics/<agent_id>/:
 
 Files are bucketed and expired by the Master's clock, not the Agent's
 timestamp, so a wrong Agent clock cannot keep data forever or have it
-deleted early. Each message is appended with one write; old files are
+deleted early. A change record goes to the newest day file when the
+Master clock is behind it (stepped back across midnight), so the change
+files, read in name order, always give the order records arrived in: the
+alerting engine relies on it. Each message is appended with one write; old files are
 deleted only when a new hour or day file is started.
 """
 
@@ -293,8 +296,7 @@ class DiagnosticStorage:
         changes_dir = agent_dir / "changes"
         changes_dir.mkdir(exist_ok=True, mode=0o750)
 
-        name = time.strftime(CHANGE_FILE_FORMAT, time.gmtime(now))
-        path = changes_dir / f"{name}.jsonl"
+        path = changes_dir / f"{self._change_file_name(changes_dir, now)}.jsonl"
         new_file = not path.exists()
 
         change = {
@@ -324,6 +326,25 @@ class DiagnosticStorage:
                 now - self.change_days * 86400,
                 bucket_seconds=86400,
             )
+
+    @staticmethod
+    def _change_file_name(changes_dir, now):
+        """Today's UTC date by the Master clock, or the newest existing day
+        file when the clock is behind it. Never an older file: a record
+        appended to one after a later file has records would be read
+        before them. Names that are not exactly the format are ignored."""
+        name = time.strftime(CHANGE_FILE_FORMAT, time.gmtime(now))
+
+        for path in changes_dir.glob("*.jsonl"):
+            stem = path.name[: -len(".jsonl")]
+            try:
+                exact = time.strftime(CHANGE_FILE_FORMAT, time.strptime(stem, CHANGE_FILE_FORMAT)) == stem
+            except ValueError:
+                continue
+            if exact and stem > name:   # a fixed-width date: text order is date order
+                name = stem
+
+        return name
 
     # ------------------------------------------------------------------
     # Helpers

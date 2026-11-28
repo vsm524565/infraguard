@@ -8,3 +8,7 @@
 | LOW | Correct 405 Allow for the acknowledgement route | Advertise POST for that resource when rejecting another method. |
 | LOW | Observe engine scheduling under acknowledgement contention | The engine currently skips a tick when its nonblocking lock acquisition fails. Measure the effect of a held lock, including a five-second operator wait, before changing engine scheduling. |
 | LOW | Validate ownership of existing custom state directories | Consider refusing directories not owned by `infraguard-master`, with a documented exception for empty root-owned paths. Cover populated system directories and linked ancestors without changing existing install policy in this release. |
+| LOW | Retain recovery order for archived closed incidents | A delayed observation can open a fresh ID with an old observation time after the closed incident moves to history. Evaluate bounded per-key retention. |
+| LOW | Decompose the alert engine | The module is 1,164 lines at close revision 2. Separate source ingestion, incident transitions and notification delivery in a dedicated refactor with behavior coverage. |
+| MEDIUM | Sync domain notification removal before retiring the alert journal | The pending directory sits outside alerts/ and is skipped by the current sync pass. A power loss can restore an already queued or delivered notification. |
+| LOW | Harden malformed alert journal diagnostics | Validate unexpected severity types and numeric timestamps before recovery so malformed entries get the normal refusal diagnostic. |

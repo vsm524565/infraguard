@@ -9,10 +9,13 @@
     infraguard-operator domains [--limit N] [--cursor C] [--json]
     infraguard-operator domain DOMAIN [--json]
     infraguard-operator acknowledge INCIDENT_ID --revision REVISION [--json]
+    infraguard-operator close INCIDENT_ID --revision REVISION --reason TEXT [--json]
 
-acknowledge needs the revision shown by `incident INCIDENT_ID`: it is
-refused (stale_revision) if the incident changed since, and is never
-retried automatically. Read the incident again and decide.
+acknowledge and close need the revision shown by `incident INCIDENT_ID`:
+they are refused (stale_revision, incident_closed) if the incident
+changed since, and are never retried automatically. Read the incident
+again and decide. A close reason is kept in the incident record and the
+operator audit log: never put credentials in it.
 
 Talks to the operator API over its Master-local socket
 (INFRAGUARD_OPERATOR_SOCKET, default /run/infraguard-operator/operator.sock),
@@ -57,7 +60,10 @@ def request(socket_path, target, body=None):
         if body is None:
             connection.request("GET", target)
         else:
-            connection.request("POST", target, body=json.dumps(body).encode("utf-8"),
+            # UTF-8 as is (not \u escapes), so a reason of 160 characters
+            # always fits the API's body limit.
+            connection.request("POST", target,
+                               body=json.dumps(body, ensure_ascii=False).encode("utf-8"),
                                headers={"Content-Type": "application/json"})
         response = connection.getresponse()
         return response.status, json.loads(response.read())
@@ -81,14 +87,18 @@ def target_for(args):
         return with_query(f"{PREFIX}/domains", limit=args.limit, cursor=args.cursor)
     if args.command == "domain":
         return f"{PREFIX}/domains/{quote(args.id, safe='')}"
-    if args.command == "acknowledge":
-        return f"{PREFIX}/incidents/{quote(args.id, safe='')}/acknowledge"
+    if args.command in ("acknowledge", "close"):
+        return f"{PREFIX}/incidents/{quote(args.id, safe='')}/{args.command}"
     return f"{PREFIX}/incidents/{quote(args.id, safe='')}"
 
 
 def body_for(args):
     """The JSON body of a write command, or None for a read."""
-    return {"revision": args.revision} if args.command == "acknowledge" else None
+    if args.command == "acknowledge":
+        return {"revision": args.revision}
+    if args.command == "close":
+        return {"revision": args.revision, "reason": args.reason}
+    return None
 
 
 # ----------------------------------------------------------------------
@@ -163,7 +173,10 @@ def show_incident(body):
         f"Condition  {i['condition']} since {cell(i['condition_since'])}"
         + (f", recovered {i['recovered_at']}" if i["recovered_at"] else ""),
         f"Lifecycle  {i['lifecycle']}"
-        + (f" by {acknowledger(i.get('acknowledged_by'))} at {i['acknowledged_at']}"
+        + (f" by {acknowledger(i.get('closed_by'))} at {i['closed_at']}: {cell(i.get('close_reason'))}"
+           if i.get("closed_at") else "")
+        + (f"{', acknowledged' if i.get('closed_at') else ''}"
+           f" by {acknowledger(i.get('acknowledged_by'))} at {i['acknowledged_at']}"
            if i.get("acknowledged_at") else "")
         + (f", silenced until {i['silenced_until']}" if i["silenced_until"] else ""),
         f"Notified   {'yes' if i['notified'] else 'no'}"
@@ -271,10 +284,26 @@ def show_acknowledge(body):
             f" (revision {body['revision']}); nothing changed.")
 
 
+def show_close(body):
+    who = acknowledger(body.get("closed_by"))
+    if body.get("changed"):
+        lines = [f"Closed {body['incident_id']} ({body.get('condition')}) as {who} at "
+                 f"{cell(body.get('closed_at'))} (revision {body['revision']})."]
+        if body.get("condition") == "active":
+            lines.append("The problem is still active on the server; it stays listed as active.")
+        if body.get("audit") != "recorded":
+            lines.append("Warning: the audit record could not be written (the closure stands).")
+        if body.get("commit") != "durable":
+            lines.append("Warning: the change may not survive a crash (directory sync failed).")
+        return "\n".join(lines)
+    return (f"Already closed by {who} at {cell(body.get('closed_at'))} with this reason"
+            f" (revision {body['revision']}); nothing changed.")
+
+
 SHOW = {"agents": show_agents, "agent": show_agent,
         "incidents": show_incidents, "incident": show_incident,
         "domains": show_domains, "domain": show_domain,
-        "acknowledge": show_acknowledge}
+        "acknowledge": show_acknowledge, "close": show_close}
 
 
 def parser():
@@ -306,8 +335,13 @@ def parser():
     acknowledge.add_argument("id", metavar="INCIDENT_ID")
     acknowledge.add_argument("--revision", required=True,
                              help="the revision shown by `incident INCIDENT_ID`")
+    close = sub.add_parser("close", help="close an incident with a reason (needs its current revision)")
+    close.add_argument("id", metavar="INCIDENT_ID")
+    close.add_argument("--revision", required=True, help="the revision shown by `incident INCIDENT_ID`")
+    close.add_argument("--reason", required=True,
+                       help="why (1-160 printable characters; kept in the record and audit log, no credentials)")
 
-    for each in (agents, agent, incidents, incident, domains, domain, acknowledge):
+    for each in (agents, agent, incidents, incident, domains, domain, acknowledge, close):
         each.add_argument("--json", action="store_true", help="print the API's JSON answer")
     return p
 

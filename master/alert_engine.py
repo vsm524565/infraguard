@@ -14,8 +14,13 @@ Each run (the infraguard-alerts timer, every 30 s):
    (docs/architecture/domain-master.md).
 4. Send the outbox with retries (alert_delivery in this file).
 
-Everything is written before the cursor moves on: a crash repeats work,
-and a repeated record or notification is recognised and ignored.
+What a run changes (incidents, notifications, removed domain files, the
+engine state and the cursor) is saved as one unit: first a single commit
+record (alerts/commit.json), then the files, then the record is removed.
+A run stopped before the record is durable changed nothing and its lines
+are read again; one stopped after it is completed by the next run before
+anything else (_recover_commit). So a line is never applied twice and a
+change to two incidents is never half saved.
 
 Runs as the infraguard-master user, never inside the receiver: a slow
 notification channel must never delay Agent messages.
@@ -23,6 +28,7 @@ notification channel must never delay Agent messages.
 
 import calendar
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -69,6 +75,16 @@ DOMAIN_MAX_AGE = 86400      # an older domain notification is dropped, not sent
 # Domains have no Agent ID: only a silence for every server ("*") covers them.
 DOMAIN_SILENCE_TARGET = "domain"
 EVENT_LOG_KEEP = 5
+
+HEAD_LIMIT = 65536          # bytes hashed when a file's first line is longer (file identity)
+
+# One commit record per run (see _commit).
+COMMIT_FILE = "commit.json"
+COMMIT_VERSION = 1
+INCIDENT_ID = re.compile(r"[0-9a-f]{32}")
+OUTBOX_NAME = re.compile(r"[0-9]{15}-[0-9]{4}-[A-Za-z0-9._-]+\.json")
+CHANNEL_NAME = re.compile(r"[a-z0-9_-]+")
+DOMAIN_PENDING_NAME = re.compile(r"[0-9][A-Za-z0-9._-]*\.json")
 
 
 def log(level, message):
@@ -128,6 +144,15 @@ def atomic_write_json(path, data):
         raise
 
 
+def sync_directory(path):
+    """Make renames and removals in a directory durable."""
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def read_json(path, default):
     try:
         return json.loads(path.read_text(encoding="utf-8"))
@@ -138,6 +163,71 @@ def read_json(path, default):
 # ----------------------------------------------------------------------
 # What a record means: conditions
 # ----------------------------------------------------------------------
+
+def closed(incident):
+    """True when an operator closed this occurrence (closed_at is set by
+    operator_actions.close; the same rule as operator_view.is_closed)."""
+    value = incident.get("closed_at")
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def is_number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def is_count(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def valid_journal_incident(incident_id, record):
+    """An incident record with every field the engine reads directly."""
+    return (isinstance(incident_id, str) and INCIDENT_ID.fullmatch(incident_id) is not None
+            and isinstance(record, dict) and record.get("id") == incident_id
+            and all(isinstance(record.get(field), str) for field in ("key", "agent_id", "kind", "text"))
+            and record.get("state") in ("open", "resolved") and record.get("severity") in RANK
+            and all(is_number(record.get(field)) for field in ("opened_at", "changed_at"))
+            and (record["state"] == "open" or is_number(record.get("resolved_at")))
+            and all(isinstance(record.get(field), bool) for field in ("notified", "flapping", "late"))
+            and isinstance(record.get("reopen_times"), list) and is_count(record.get("seq")))
+
+
+def valid_cursor(cursor):
+    files = cursor.get("files") if isinstance(cursor, dict) else None
+    return isinstance(files, dict) and all(
+        isinstance(key, str) and isinstance(entry, dict)
+        and is_count(entry.get("inode")) and is_count(entry.get("offset"))
+        and ("dev" not in entry or is_count(entry["dev"]))
+        and ("head" not in entry or entry["head"] is None or isinstance(entry["head"], str))
+        for key, entry in files.items())
+
+
+def valid_outbox_entry(entry):
+    data = entry.get("data") if isinstance(entry, dict) else None
+    return (isinstance(data, dict) and isinstance(entry.get("channel"), str)
+            and CHANNEL_NAME.fullmatch(entry["channel"]) is not None
+            and isinstance(entry.get("name"), str) and OUTBOX_NAME.fullmatch(entry["name"]) is not None
+            and all(isinstance(data.get(field), str) for field in ("id", "label", "text"))
+            and entry["name"].endswith(f"-{data['id']}.json")
+            and is_number(data.get("created")) and is_number(data.get("next_attempt"))
+            and is_count(data.get("attempts")))
+
+
+def valid_commit(commit):
+    """The shape _commit writes, down to each entry; anything else is not
+    applied (nothing of it), so a damaged record cannot overwrite good
+    state. Every record the engine writes passes this check (tests)."""
+    if not (isinstance(commit, dict) and commit.get("version") == COMMIT_VERSION
+            and isinstance(commit.get("incidents"), dict) and isinstance(commit.get("outbox"), list)
+            and isinstance(commit.get("remove"), list) and isinstance(commit.get("state"), dict)
+            and valid_cursor(commit.get("cursor"))):
+        return False
+    prefix = f"{DOMAIN_PENDING.as_posix()}/"
+    return (all(valid_journal_incident(i, r) for i, r in commit["incidents"].items())
+            and all(valid_outbox_entry(e) for e in commit["outbox"])
+            and all(isinstance(r, str) and r.startswith(prefix)
+                    and DOMAIN_PENDING_NAME.fullmatch(r[len(prefix):]) is not None
+                    for r in commit["remove"]))
+
 
 def describe(component, status, metrics):
     """Short text for a component problem, with its key metric."""
@@ -265,6 +355,9 @@ class AlertEngine:
             lock.close()
 
     def _run_locked(self):
+        if not self._recover_commit():
+            return 1
+
         state = read_json(self.root / "state.json", {})
         cursor_path = self.root / "cursor.json"
         first_run = not cursor_path.exists()
@@ -292,14 +385,10 @@ class AlertEngine:
         self._check_receiver(state)
         self._due()
         self._read_domain_notifications()
-        self._flush_pending()
-        self._remove_domain_handled()
-        self._save_incidents()
-        self._housekeeping()
 
         state["last_run"] = self.now
-        atomic_write_json(self.root / "state.json", state)
-        atomic_write_json(cursor_path, cursor)
+        self._commit(state, cursor)
+        self._housekeeping()
 
         delivery = AlertDelivery(self.root, self.settings, state, self.now)
         delivery.send_all()
@@ -308,6 +397,114 @@ class AlertEngine:
         ping_heartbeat(self.settings.heartbeat_url, state)
         atomic_write_json(self.root / "state.json", state)
         return 0
+
+    # -- saving a run as one unit ------------------------------------------
+
+    def _commit(self, state, cursor):
+        """Save everything this run changed as one unit. The commit record
+        holds the final content of every changed incident, the outbox
+        files, the domain files to remove, the engine state and the
+        cursor; it is durable (file and directory synced) before any of
+        them is written. Until then nothing from this run is saved and a
+        stopped run is simply read again; after it, the next run completes
+        it (_recover_commit). A run that changed none of these writes the
+        state and the cursor directly."""
+        commit = {
+            "version": COMMIT_VERSION,
+            "incidents": {incident_id: self.incidents[incident_id]
+                          for incident_id in sorted(self.changed) if incident_id in self.incidents},
+            "outbox": self._outbox_entries(),
+            "remove": [path.relative_to(self.state_dir).as_posix() for path in self.domain_handled],
+            "state": state,
+            "cursor": cursor,
+        }
+        self.pending, self.domain_handled = [], []
+
+        if not (commit["incidents"] or commit["outbox"] or commit["remove"]):
+            atomic_write_json(self.root / "state.json", state)
+            atomic_write_json(self.root / "cursor.json", cursor)
+            return
+
+        atomic_write_json(self.root / COMMIT_FILE, commit)
+        sync_directory(self.root)
+        self._apply_commit(commit)
+
+    def _apply_commit(self, commit):
+        """Write a commit's files, make them durable, then remove the
+        record. Writing the same content again is harmless, so a commit
+        interrupted part-way is applied again from the start."""
+        for incident_id, incident in commit["incidents"].items():
+            atomic_write_json(self.open_dir / f"{incident_id}.json", incident)
+
+        directories = {self.open_dir}
+        for entry in commit["outbox"]:
+            directory = self.outbox(entry["channel"])
+            directory.mkdir(mode=0o750, parents=True, exist_ok=True)
+            atomic_write_json(directory / entry["name"], entry["data"])   # same name: no duplicate
+            directories.add(directory)
+
+        self.domain_handled = [self.state_dir / relative for relative in commit["remove"]]
+        directories.update(path.parent for path in self.domain_handled)
+        self._remove_domain_handled()
+
+        # Each written directory, and every directory above it up to
+        # alerts/ (a channel's outbox may have just been created), deepest
+        # first, so all of it is durable before the record is retired.
+        chain = set()
+        for directory in directories:
+            while directory != self.root and self.root in directory.parents:
+                chain.add(directory)
+                directory = directory.parent
+        for directory in sorted(chain, key=lambda path: len(path.parts), reverse=True):
+            if directory.is_dir():
+                sync_directory(directory)
+
+        atomic_write_json(self.root / "state.json", commit["state"])
+        atomic_write_json(self.root / "cursor.json", commit["cursor"])
+        sync_directory(self.root)
+        self._retire_commit()
+
+    def _retire_commit(self):
+        """Remove the commit record durably. Removed but not yet synced, it
+        could come back after a power loss and overwrite what happened
+        since (an operator's close, a delivery). So the removal is synced
+        before this run goes on, and nothing that acts after a run
+        (delivery here, operator actions, the next run) proceeds until it
+        has synced alerts/ itself: a failed sync stops it."""
+        (self.root / COMMIT_FILE).unlink()
+        sync_directory(self.root)
+
+    def _remove_domain_handled(self):
+        """Remove the domain notification files a commit wrote to the
+        outbox (after the outbox files, inside _apply_commit)."""
+        for path in self.domain_handled:
+            path.unlink(missing_ok=True)
+
+        self.domain_handled = []
+
+    def _recover_commit(self):
+        """Complete the save of a run that stopped after its commit record
+        became durable, before this run reads anything. False (the run
+        stops, with an ERROR) when the record cannot be read or is not one
+        this engine wrote: applying part of it, or ignoring it, could lose
+        what that run changed. An operator moves it aside after checking."""
+        path = self.root / COMMIT_FILE
+        try:
+            commit = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            sync_directory(self.root)   # an earlier removal is durable before anything else
+            return True
+        except (OSError, ValueError):
+            commit = None
+
+        if not valid_commit(commit):
+            log("ERROR", f"Unreadable {COMMIT_FILE}: alerting stopped until it is checked "
+                         "and moved aside (docs/architecture/alerting.md).")
+            return False
+
+        log("WARN", "Completing the save of an interrupted alerting run.")
+        self._apply_commit(commit)
+        return True
 
     # -- incidents on disk ----------------------------------------------
 
@@ -318,13 +515,6 @@ class AlertEngine:
                 self.incidents[incident["id"]] = incident
             except (OSError, ValueError, KeyError) as error:
                 log("ERROR", f"Unreadable incident file {path.name}: {error}")
-
-    def _save_incidents(self):
-        for incident_id in sorted(self.changed):
-            incident = self.incidents.get(incident_id)
-
-            if incident is not None:
-                atomic_write_json(self.open_dir / f"{incident_id}.json", incident)
 
     def _housekeeping(self):
         """Move incidents resolved over 30 minutes ago (and not flapping)
@@ -357,16 +547,17 @@ class AlertEngine:
                 path.unlink(missing_ok=True)
 
     def _by_key(self, key):
-        """The incident for this key that is open, or resolved recently."""
-        found = None
+        """The current incident for this key: the open one that started
+        last, else the one that recovered last. Ties go to the greater ID,
+        so the choice never depends on the order records were loaded."""
+        same = [incident for incident in self.incidents.values() if incident["key"] == key]
+        current = [incident for incident in same if incident["state"] == "open"]
 
-        for incident in self.incidents.values():
-            if incident["key"] == key:
-                if incident["state"] == "open":
-                    return incident
-                found = incident
+        if current:
+            return max(current, key=lambda incident: (incident["opened_at"], incident["id"]))
 
-        return found
+        return max(same, key=lambda incident: (incident.get("resolved_at", 0), incident["id"]),
+                   default=None)
 
     # -- silences --------------------------------------------------------
 
@@ -399,83 +590,128 @@ class AlertEngine:
         return self.hostnames[agent_id]
 
     @staticmethod
-    def _read_from(path, offset):
+    def _open_source(path):
+        """Open a log file once. Its identity (device, inode, and a hash of
+        its first complete line, which never changes in an append-only
+        file), its size and the lines read later all come from this one
+        descriptor, so a rename or a replacement of the path in between
+        cannot mix two files. Raises FileNotFoundError."""
+        file = open(path, "rb")
+
+        try:
+            info = os.fstat(file.fileno())
+            first = file.read(HEAD_LIMIT)
+        except BaseException:
+            file.close()
+            raise
+
+        end = first.find(b"\n")
+        if end >= 0:
+            head = hashlib.sha256(first[:end + 1]).hexdigest()
+        elif len(first) == HEAD_LIMIT:
+            head = hashlib.sha256(first).hexdigest()
+        else:
+            head = None         # no complete line yet: read in a later run
+        return file, {"dev": info.st_dev, "inode": info.st_ino, "head": head}, info.st_size
+
+    @staticmethod
+    def _same_file(entry, identity):
+        """True when a cursor entry describes this opened file. A reused
+        inode has another first line, so it is another file. An entry
+        written by an earlier release has only the inode and is matched by
+        it (once: it is rewritten with the full identity)."""
+        if not isinstance(entry, dict) or entry.get("inode") != identity["inode"]:
+            return False
+        if "dev" in entry and entry["dev"] != identity["dev"]:
+            return False
+        return entry.get("head") is None or entry["head"] == identity["head"]
+
+    @staticmethod
+    def _read_from(file, offset):
         """Complete lines after `offset`; returns (lines, new offset). A
         last line still being written (no newline yet) is left for the
         next run."""
-        with open(path, "rb") as file:
-            file.seek(offset)
-            data = file.read()
+        file.seek(offset)
+        data = file.read()
 
         end = data.rfind(b"\n") + 1
-        return data[:end].splitlines(), offset + end
+        return data[:end].split(b"\n")[:-1], offset + end
 
-    def _read_file(self, cursor, path, apply):
-        key = str(path.relative_to(self.state_dir))
-
-        try:
-            stat = path.stat()
-        except FileNotFoundError:
-            cursor["files"].pop(key, None)
-            return
-
-        entry = cursor["files"].get(key)
-        offset = entry["offset"] if entry and entry.get("inode") == stat.st_ino else 0
-
-        if offset > stat.st_size:
-            offset = 0
-
-        if offset == stat.st_size:
-            cursor["files"][key] = {"inode": stat.st_ino, "offset": offset}
-            return
-
-        lines, offset = self._read_from(path, offset)
+    def _read_lines(self, file, offset, apply, key=None):
+        """Apply the complete lines after `offset`; returns the new offset."""
+        lines, end = self._read_from(file, offset)
 
         for line in lines:
             try:
                 record = json.loads(line)
             except ValueError:
-                log("ERROR", f"Skipped unreadable line in {key}.")
+                if key is not None:
+                    log("ERROR", f"Skipped unreadable line in {key}.")
                 continue
-
             if isinstance(record, dict):
                 apply(record)
+        return end
 
-        cursor["files"][key] = {"inode": stat.st_ino, "offset": offset}
+    def _read_opened(self, cursor, key, file, identity, size, apply):
+        entry = cursor["files"].get(key)
+        offset = entry["offset"] if self._same_file(entry, identity) else 0
+
+        if offset > size:
+            offset = 0
+
+        if offset < size and identity["head"] is not None:
+            offset = self._read_lines(file, offset, apply, key)
+
+        cursor["files"][key] = {**identity, "offset": offset}
+
+    def _read_file(self, cursor, path, apply):
+        key = str(path.relative_to(self.state_dir))
+
+        try:
+            file, identity, size = self._open_source(path)
+        except FileNotFoundError:
+            cursor["files"].pop(key, None)
+            return
+
+        with file:
+            self._read_opened(cursor, key, file, identity, size, apply)
 
     def _read_events(self, cursor):
         """Liveness events. The receiver rotates the log by renaming it
-        to .1, .2, ...: the rest of a renamed file is read first."""
+        to .1, .2, ...: the rest of the file the cursor was in is read
+        first (found by its identity), then the current file."""
         path = self.state_dir / EVENT_LOG
         key = str(EVENT_LOG)
         entry = cursor["files"].get(key)
 
         try:
-            current_inode = path.stat().st_ino
+            current = self._open_source(path)
         except FileNotFoundError:
-            current_inode = None
+            current = None
 
-        if entry and entry.get("inode") != current_inode:
-            for index in range(1, EVENT_LOG_KEEP + 1):
-                rotated = Path(f"{path}.{index}")
-                try:
-                    if rotated.stat().st_ino == entry["inode"]:
-                        lines, _ = self._read_from(rotated, entry["offset"])
-                        for line in lines:
-                            try:
-                                record = json.loads(line)
-                            except ValueError:
-                                continue
-                            if isinstance(record, dict):
-                                self._apply_event(record)
-                        break
-                except FileNotFoundError:
-                    continue
+        try:
+            if entry and (current is None or not self._same_file(entry, current[1])):
+                self._read_rotated(entry, path)
+                cursor["files"].pop(key, None)
 
-            cursor["files"].pop(key, None)
+            if current is not None:
+                self._read_opened(cursor, key, *current, self._apply_event)
+        finally:
+            if current is not None:
+                current[0].close()
 
-        if current_inode is not None:
-            self._read_file(cursor, path, self._apply_event)
+    def _read_rotated(self, entry, path):
+        for index in range(1, EVENT_LOG_KEEP + 1):
+            try:
+                file, identity, _ = self._open_source(Path(f"{path}.{index}"))
+            except FileNotFoundError:
+                continue
+
+            with file:
+                if self._same_file(entry, identity):
+                    if identity["head"] is not None:
+                        self._read_lines(file, entry["offset"], self._apply_event)
+                    return
 
     def _read_changes(self, cursor):
         diagnostics = self.state_dir / "diagnostics"
@@ -521,9 +757,7 @@ class AlertEngine:
 
                 changes = agent_dir / "changes"
                 for path in sorted(changes.glob("*.jsonl")) if changes.is_dir() else []:
-                    stat = path.stat()
-                    cursor["files"][str(path.relative_to(self.state_dir))] = {
-                        "inode": stat.st_ino, "offset": stat.st_size}
+                    self._start_at_end(cursor, path)
 
         registry = self.state_dir / "registry"
 
@@ -540,12 +774,17 @@ class AlertEngine:
                                  epoch(record.get("last_seen")) or self.now, False)
                     found += 1
 
-        events = self.state_dir / EVENT_LOG
-        if events.exists():
-            stat = events.stat()
-            cursor["files"][str(EVENT_LOG)] = {"inode": stat.st_ino, "offset": stat.st_size}
+        self._start_at_end(cursor, self.state_dir / EVENT_LOG)
 
         log("INFO", f"Alerting started: {found} open problem(s) found in the current state.")
+
+    def _start_at_end(self, cursor, path):
+        try:
+            file, identity, size = self._open_source(path)
+        except FileNotFoundError:
+            return
+        with file:
+            cursor["files"][str(path.relative_to(self.state_dir))] = {**identity, "offset": size}
 
     # -- applying records -------------------------------------------------
 
@@ -611,12 +850,14 @@ class AlertEngine:
             self._update(agent_id, key, level, text, when, late)
             problems += level != OK
 
-        # A monitored service removed from the list is no longer a problem.
+        # A monitored service removed from the list is no longer a problem,
+        # unless this result is older than what the incident already shows.
         if component in ITEM_PREFIXES:
             for incident in list(self.incidents.values()):
                 if (incident["agent_id"] == agent_id and incident["state"] == "open"
                         and incident["key"].startswith(f"{agent_id}/{component}/")
-                        and incident["key"][len(agent_id) + 1:] not in found):
+                        and incident["key"][len(agent_id) + 1:] not in found
+                        and when >= incident["changed_at"]):
                     self._resolve(incident, when, late, removed=True)
 
         return problems
@@ -626,7 +867,9 @@ class AlertEngine:
         incident = self._by_key(full_key)
 
         if level == OK:
-            if incident and incident["state"] == "open":
+            # An OK older than what the open incident shows (a delayed
+            # result) does not end it; an equal time does, in applied order.
+            if incident and incident["state"] == "open" and when >= incident["changed_at"]:
                 self._resolve(incident, when, late)
             return
 
@@ -657,7 +900,15 @@ class AlertEngine:
             self.changed.add(incident["id"])
             return
 
-        if incident and incident["state"] == "resolved" and when - incident["resolved_at"] <= REOPEN_WINDOW:
+        if incident and incident["state"] == "resolved" and closed(incident):
+            # A closed occurrence never reopens. Only a problem observed
+            # after its recovery starts a new incident (fresh ID, even inside
+            # the reopen window). Older results, and equal-time ones that are
+            # delayed or not after the recovery in the input, belong to the
+            # closed occurrence and are dropped.
+            if not self._after_recovery(incident, when, late):
+                return
+        elif incident and incident["state"] == "resolved" and when - incident["resolved_at"] <= REOPEN_WINDOW:
             self._reopen(incident, level, text, when, late)
             return
 
@@ -683,6 +934,18 @@ class AlertEngine:
         }
         self.incidents[incident["id"]] = incident
         self.changed.add(incident["id"])
+
+    @staticmethod
+    def _after_recovery(incident, when, late):
+        """True when a non-OK result was observed after the incident's
+        recovery: a later second, or the same second and not delayed. Lines
+        are read in the order they were written (the receiver never writes
+        to an older change file: diagnostic_storage) and never applied
+        twice (_commit), so in the same second, read after the recovery
+        means received after it."""
+        if when != incident["resolved_at"]:
+            return when > incident["resolved_at"]
+        return not late
 
     def _reopen(self, incident, level, text, when, late):
         # A new episode of the same problem: hold and durations count
@@ -835,6 +1098,7 @@ class AlertEngine:
                     self.changed.add(incident["id"])
 
             elif (self.settings.reminder_interval and not incident.get("acknowledged")
+                    and not closed(incident)
                     and self.now - (incident["last_notified_at"] or self.now)
                     >= self.settings.reminder_interval):
                 if self._notify(incident, "reminder",
@@ -872,9 +1136,9 @@ class AlertEngine:
 
         They wait in domain/notifications/pending while no channel is set
         or every server is silenced ("*"), as Agent incidents wait; the
-        backend keeps at most 200. Files are removed only after
-        _flush_pending has written them to the outbox; its check by ID
-        stops a crash in between from queuing one twice."""
+        backend keeps at most 200. Files are removed in the same commit
+        that writes them to the outbox (_commit), so a crash cannot lose
+        one or queue it twice."""
         self.domain_handled = []
 
         if not self.settings.channels or self._silenced(DOMAIN_SILENCE_TARGET):
@@ -908,23 +1172,18 @@ class AlertEngine:
                                  item["text"][:1000]))
             self.domain_handled.append(path)
 
-    def _remove_domain_handled(self):
-        for path in self.domain_handled:
-            path.unlink(missing_ok=True)
-
-        self.domain_handled = []
-
     def _notify_text(self, notification_id, text):
         if self.settings.channels:
             self.pending.append((notification_id, notification_id, text))
 
-    def _flush_pending(self):
-        """Write this run's notifications to every channel's outbox. More
-        than BURST_LIMIT become one summary (a whole fleet going offline
-        must not flood the chat). Names are fixed per notification, so a
-        run repeated after a crash cannot queue one twice."""
+    def _outbox_entries(self):
+        """This run's notifications as outbox files for every channel,
+        saved by _commit. More than BURST_LIMIT become one summary (a
+        whole fleet going offline must not flood the chat). Names are
+        fixed per notification, so one already queued is not queued
+        again."""
         if not self.pending:
-            return
+            return []
 
         if len(self.pending) > BURST_LIMIT:
             shown = [text for _, _, text in self.pending[:15]]
@@ -938,6 +1197,7 @@ class AlertEngine:
             entries = self.pending
 
         prefix = f"{self.settings.master_name} " if self.settings.master_name else ""
+        files = []
 
         for channel in self.settings.channels:
             directory = self.outbox(channel)
@@ -949,16 +1209,16 @@ class AlertEngine:
                     continue
 
                 name = f"{int(self.now * 1000):015d}-{position:04d}-{notification_id}.json"
-                atomic_write_json(directory / name, {
+                files.append({"channel": channel, "name": name, "data": {
                     "id": notification_id,
                     "label": label,
                     "text": prefix + text,
                     "created": self.now,
                     "attempts": 0,
                     "next_attempt": self.now,
-                })
+                }})
 
-        self.pending = []
+        return files
 
 
 # ----------------------------------------------------------------------

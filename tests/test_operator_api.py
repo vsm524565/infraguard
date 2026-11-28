@@ -167,11 +167,10 @@ class ContractTests(ApiTestCase):
 
     def test_other_writes_are_refused(self):
         # Only POST to an incident's acknowledge action is a write.
-        cases = [(method, f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}/acknowledge")
-                 for method in ("PUT", "PATCH", "DELETE")]
+        cases = [(method, f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}/{action}")
+                 for method in ("PUT", "PATCH", "DELETE") for action in ("acknowledge", "close")]
         cases += [("POST", target) for target in (
             "/api/v1/operator/agents", f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}",
-            f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}/close",
             f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}/silence", "/api/v1/operator/domains")]
         for method, target in cases:
             with self.subTest(method=method, target=target):
@@ -436,6 +435,101 @@ class AcknowledgeApiTests(ApiTestCase):
         status, body = self.post(self.target, json.dumps({"revision": self.current()}).encode())
         self.assertEqual((status, body["error"]["code"]), (503, "state_unavailable"))
         self.assertFalse((self.state / "alerts" / "run.lock").exists())
+
+
+class CloseApiTests(ApiTestCase):
+    """POST /incidents/{id}/close over the socket: routing, the 2 KiB close
+    body limit (acknowledge keeps 1 KiB), parsing and the answer."""
+
+    def setUp(self):
+        super().setUp()
+        (self.state / "alerts" / "run.lock").touch()
+        (self.state / "alerts" / "audit").mkdir()
+        self.record = self.state / "alerts" / "incidents" / "open" / f"{fx.INCIDENT_DISK}.json"
+        self.target = f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}/close"
+
+    def current(self):
+        return self.get(f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}")[1]["incident"]["revision"]
+
+    def post(self, target, body, content_type="application/json"):
+        headers = {"Content-Type": content_type} if content_type else {}
+        status, answer, _ = self.call("POST", target, body=body, headers=headers)
+        return status, answer
+
+    def sized(self, size, reason="x", action="close"):
+        """A valid body padded with JSON whitespace to exactly `size` bytes."""
+        fields = {"revision": self.current()}
+        if action == "close":
+            fields["reason"] = reason
+        body = json.dumps(fields).encode()
+        self.assertLessEqual(len(body), size)
+        return body + b" " * (size - len(body))
+
+    def test_close_then_read_it_back(self):
+        status, body = self.post(self.target, json.dumps({"revision": self.current(), "reason": " replaced "}).encode())
+        self.assertEqual((status, body["changed"], body["lifecycle"], body["condition"], body["close_reason"]),
+                         (200, True, "closed", "active", "replaced"))
+        self.assertEqual(body["closed_by"]["uid"], os.getuid())
+        incident = self.get(f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}")[1]["incident"]
+        self.assertEqual((incident["lifecycle"], incident["close_reason"], incident["revision"]),
+                         ("closed", "replaced", body["revision"]))
+        active = self.get("/api/v1/operator/incidents?condition=active")[1]["incidents"]
+        self.assertIn(fx.INCIDENT_DISK, [row["incident_id"] for row in active])
+        status, again = self.post(f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}/acknowledge",
+                                  json.dumps({"revision": body["revision"]}).encode())
+        self.assertEqual((status, again["error"]["code"]), (409, "incident_closed"))
+
+    def test_160_escaped_astral_characters_fit_the_close_limit(self):
+        body = json.dumps({"revision": self.current(), "reason": "\U0001F600" * 160}).encode()   # \u escapes
+        self.assertGreater(len(body), 1024)
+        self.assertLessEqual(len(body), 2048)
+        status, answer = self.post(self.target, body)
+        self.assertEqual((status, answer["close_reason"]), (200, "\U0001F600" * 160))
+
+    def test_close_body_limit_is_2048_bytes(self):
+        status, answer = self.post(self.target, self.sized(2048))
+        self.assertEqual((status, answer.get("changed")), (200, True))
+        data = self.record.read_bytes()
+        status, answer, _ = self.call(
+            "POST", f"/api/v1/operator/incidents/{fx.INCIDENT_CRON}/close",
+            headers={"Content-Length": "2049"},
+        )
+        self.assertEqual((status, answer["error"]["code"]), (413, "invalid_request"))
+        self.assertIn("2048", answer["error"]["message"])
+        self.assertEqual(self.record.read_bytes(), data)
+
+    def test_acknowledge_body_limit_stays_1024_bytes(self):
+        status, answer, _ = self.call(
+            "POST", f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}/acknowledge",
+            headers={"Content-Length": "1025"},
+        )
+        self.assertEqual((status, answer["error"]["code"]), (413, "invalid_request"))
+        self.assertIn("1024", answer["error"]["message"])
+        status, answer = self.post(f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}/acknowledge",
+                                   self.sized(1024, action="acknowledge"))
+        self.assertEqual((status, answer.get("changed")), (200, True))
+
+    def test_refusals_leave_the_record_unchanged(self):
+        data = self.record.read_bytes()
+        rev = self.current()
+        cases = [
+            ("bad id", "/api/v1/operator/incidents/NOT-AN-ID/close", {"revision": rev, "reason": "x"}, 400),
+            ("query", self.target + "?force=1", {"revision": rev, "reason": "x"}, 400),
+            ("no reason", self.target, {"revision": rev}, 400),
+            ("blank reason", self.target, {"revision": rev, "reason": "   "}, 400),
+            ("control character", self.target, {"revision": rev, "reason": "a\nb"}, 400),
+            ("161 characters", self.target, {"revision": rev, "reason": "x" * 161}, 400),
+            ("extra member", self.target, {"revision": rev, "reason": "x", "uid": 0}, 400),
+            ("stale", self.target, {"revision": "0" * 16, "reason": "x"}, 409),
+        ]
+        for name, target, body, expected in cases:
+            with self.subTest(name):
+                self.assertEqual(self.post(target, json.dumps(body).encode())[0], expected)
+        self.assertEqual(self.post(self.target, json.dumps({"revision": rev, "reason": "x"}).encode(),
+                                   "text/plain")[0], 415)
+        with patch.object(operator_api, "peer_uid", return_value=None):
+            self.assertEqual(self.post(self.target, json.dumps({"revision": rev, "reason": "x"}).encode())[0], 403)
+        self.assertEqual(self.record.read_bytes(), data)
 
 
 class SocketTests(ApiTestCase):

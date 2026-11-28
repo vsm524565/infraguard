@@ -83,12 +83,17 @@ fleet liveness ─writes─> events/*.jsonl ─┤
   was down is OK again by the time the results arrive; only the change
   log shows it happened.
 - **A cursor so each record is handled once.** For every file it reads,
-  the alerter saves the file's identity (inode) and the byte offset it
-  has reached, in `alerts/cursor.json`. A run reads only complete lines
-  past that offset, and saves the new offset only after the incidents
-  and the outbox are saved. A crash in between repeats the work, and
-  duplicates are prevented by the incident rules below. A rotated or
-  recreated file (new inode) is read from the start.
+  the alerter saves the file's identity (device, inode and a hash of its
+  first line) and the byte offset it has reached, in
+  `alerts/cursor.json`. A run reads only complete lines past that offset.
+  The incidents, the outbox, the engine state and the cursor are saved
+  as one unit through `alerts/commit.json` (operator API, "Saving a
+  run"): a crash before that record is durable repeats the work against
+  unchanged files; after it, the next run completes the save first. The
+  record's removal is synced before delivery, and every run (and every
+  operator action) syncs `alerts/` before it acts, so an unsynced
+  removal can never bring an older save back over later changes. A
+  recreated file (new identity) is read from the start.
 - **Latency.** A component change reaches Telegram within about 30 s.
   An Agent is offline 300 s after its last heartbeat, plus up to 30 s
   for fleet liveness and 30 s for alerting: about 6 minutes (D5).
@@ -134,6 +139,7 @@ Storage under `/var/lib/infraguard-master/alerts/`:
 | `incidents/history/YYYY-MM.jsonl` | resolved and closed incidents, kept 90 days |
 | `outbox/<channel>/<time>-<id>.json` | notifications waiting to be sent, per channel |
 | `cursor.json` | how far each source file has been read |
+| `commit.json` | only while a run is saving: everything that run changed, completed by the next run if it stopped (operator API, "Saving a run") |
 | `state.json` | time of the last run (Master outage report, below) |
 | `silences.json` | maintenance silences (written by the operator view) |
 
@@ -393,8 +399,9 @@ will treat tokens as write-only (showing only their last characters).
 
 Automated, before any lab run:
 
-- Each change type opens, updates or resolves the right incident; a
-  repeated record (crash before the cursor is saved) changes nothing.
+- Each change type opens, updates or resolves the right incident; power
+  lost at any step of a run's save, or of its completion, ends as if
+  nothing was lost.
 - Per-item states: a second service stopping while the first is still
   stopped opens a second incident; each recovery resolves only its own.
 - Hold times: a WARNING that resolves within 10 minutes sends nothing; a
