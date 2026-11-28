@@ -336,6 +336,55 @@ class IncidentTests(ViewTestCase):
         self.assertIn("acknowledged_by", listed[fx.INCIDENT_DISK])
         self.assertIsNone(listed[fx.INCIDENT_OFFLINE]["acknowledged_by"])
 
+    def test_closure_lifecycle_and_fields(self):
+        path = self.state / "alerts" / "incidents" / "open" / f"{fx.INCIDENT_DISK}.json"
+        base = json.loads(path.read_text())
+        actor = {"uid": 1000, "user": "vivek"}
+        cases = [
+            ("closed, not acknowledged", {"closed_at": fx.NOW, "closed_by": actor, "close_reason": "replaced"},
+             ("closed", fx.iso(fx.NOW), actor, "replaced", None)),
+            ("closed and acknowledged: closed wins, acknowledgement kept",
+             {"closed_at": fx.NOW, "closed_by": actor, "close_reason": "replaced", "acknowledged": True,
+              "acknowledged_at": fx.NOW - 60, "acknowledged_by": actor},
+             ("closed", fx.iso(fx.NOW), actor, "replaced", fx.iso(fx.NOW - 60))),
+            ("legacy record without closure", {}, ("open", None, None, None, None)),
+            ("malformed actor and reason", {"closed_at": fx.NOW, "closed_by": {"uid": "0"}, "close_reason": 7},
+             ("closed", fx.iso(fx.NOW), None, None, None)),
+            ("closed_at not a time", {"closed_at": "noon", "closed_by": actor, "close_reason": "x"},
+             ("open", None, None, None, None)),
+            ("closed_at a bool", {"closed_at": True, "closed_by": actor, "close_reason": "x"},
+             ("open", None, None, None, None)),
+        ]
+        for name, fields, expected in cases:
+            with self.subTest(name):
+                record = {k: v for k, v in base.items() if not k.startswith(("closed", "close_", "acknowledged_"))}
+                record["acknowledged"] = False
+                record.update(fields)
+                path.write_text(json.dumps(record))
+                incident = self.view.incident(fx.INCIDENT_DISK)["incident"]
+                self.assertEqual((incident["lifecycle"], incident["closed_at"], incident["closed_by"],
+                                  incident["close_reason"], incident["acknowledged_at"]), expected)
+
+    def test_a_closed_active_incident_stays_in_active_reads_and_agent_problems(self):
+        path = self.state / "alerts" / "incidents" / "open" / f"{fx.INCIDENT_DISK}.json"
+        agent_before = self.view.agent(fx.ONLINE)["agent"]["problems"]
+        record = json.loads(path.read_text())
+        record.update(closed_at=fx.NOW, closed_by={"uid": 0, "user": "root"}, close_reason="replaced")
+        path.write_text(json.dumps(record))
+        active = {row["incident_id"]: row for row in self.view.incidents()["incidents"]}
+        self.assertEqual(active[fx.INCIDENT_DISK]["lifecycle"], "closed")
+        self.assertEqual(self.view.agent(fx.ONLINE)["agent"]["problems"], agent_before)
+
+    def test_archived_closure_is_readable(self):
+        history = self.state / "alerts" / "incidents" / "history" / "2026-10.jsonl"
+        lines = [json.loads(line) for line in history.read_text().splitlines()]
+        old = next(row for row in lines if row["id"] == fx.INCIDENT_OLD)
+        old.update(closed_at=fx.NOW - 86400, closed_by={"uid": 1000, "user": None}, close_reason="archived close")
+        history.write_text("".join(json.dumps(row) + "\n" for row in lines))
+        incident = self.view.incident(fx.INCIDENT_OLD)["incident"]
+        self.assertEqual((incident["source"], incident["lifecycle"], incident["close_reason"], incident["closed_by"]),
+                         ("history", "closed", "archived close", {"uid": 1000, "user": None}))
+
     def test_incident_detail_and_timeline(self):
         cron = self.view.incident(fx.INCIDENT_CRON)["incident"]
         old = self.view.incident(fx.INCIDENT_OLD)["incident"]

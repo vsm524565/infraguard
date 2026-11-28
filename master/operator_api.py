@@ -15,6 +15,8 @@ The Agent receiver keeps its own listener; this is a separate process.
     GET /api/v1/operator/domains/<domain>
     POST /api/v1/operator/incidents/<incident-id>/acknowledge
                                                   {"revision": "..."}
+    POST /api/v1/operator/incidents/<incident-id>/close
+                                                  {"revision": "...", "reason": "..."}
 
 Every other method and target is refused (405). Contract:
 docs/architecture/operator-api.md.
@@ -68,7 +70,7 @@ QUERY_KEYS = {
     "domain": set(),
 }
 BRIDGE_ROUTES = {"domains", "domain"}
-ACKNOWLEDGE_RE = re.compile(re.escape(PREFIX) + r"/incidents/([^/]+)/acknowledge/?")
+ACTION_RE = re.compile(re.escape(PREFIX) + r"/incidents/([^/]+)/(acknowledge|close)/?")
 
 
 def peer_uid(connection):
@@ -144,20 +146,22 @@ def error(status, code, message):
 
 
 def action_target(target):
-    """For a POST target: (incident ID, None) for the acknowledge action,
-    (None, refusal) for a malformed one, (None, None) for any other path
-    (refused with 405 by the caller)."""
+    """For a POST target: (incident ID, action, None) for an incident
+    action (acknowledge or close), (None, action, refusal) for a malformed
+    one, (None, None, None) for any other path (refused with 405 by the
+    caller). An over-long target is refused before matching."""
     if len(target) > MAX_TARGET_LENGTH:
-        return None, error(414, "invalid_request", "Request target too long.")
+        return None, None, error(414, "invalid_request", "Request target too long.")
     parts = urlsplit(target)
-    match = ACKNOWLEDGE_RE.fullmatch(parts.path)
+    match = ACTION_RE.fullmatch(parts.path)
     if match is None:
-        return None, None
+        return None, None, None
+    action = match.group(2)
     if parts.query:
-        return None, error(400, "invalid_request", "This action takes no query parameters.")
+        return None, action, error(400, "invalid_request", "This action takes no query parameters.")
     if not operator_view.valid_incident_id(match.group(1)):
-        return None, error(400, "invalid_request", "Incident ID must be 32 lowercase hex digits.")
-    return match.group(1), None
+        return None, action, error(400, "invalid_request", "Incident ID must be 32 lowercase hex digits.")
+    return match.group(1), action, None
 
 
 class OperatorHandler(BaseHTTPRequestHandler):
@@ -281,18 +285,19 @@ class OperatorHandler(BaseHTTPRequestHandler):
             return
         self.close_connection = True
         self.send_body(*error(405, "method_not_allowed",
-                              "Only GET, and POST to an incident's acknowledge action, are accepted."))
+                              "Only GET, and POST to an incident's acknowledge or close action, are accepted."))
 
     def do_POST(self):
-        incident_id, refusal = action_target(self.path)
-        if incident_id is None and refusal is None:
+        incident_id, action, refusal = action_target(self.path)
+        if action is None and refusal is None:
             return self.refuse()
-        # The body is framed, bounded and read before any answer, as for
-        # every request; then the connection is closed.
+        # The body is framed, bounded (per action) and read before any
+        # answer, as for every request; then the connection is closed.
+        limit = operator_actions.MAX_BODY_BYTES.get(action, operator_actions.MAX_ACTION_BYTES)
         length, framing = self.body_framing()
         self.close_connection = True
-        if framing is None and length > operator_actions.MAX_ACTION_BYTES:
-            framing = (413, f"Request body over {operator_actions.MAX_ACTION_BYTES} bytes.")
+        if framing is None and length > limit:
+            framing = (413, f"Request body over {limit} bytes.")
         if framing is not None:
             self.send_body(*error(framing[0], "invalid_request", framing[1]))
             return
@@ -307,8 +312,17 @@ class OperatorHandler(BaseHTTPRequestHandler):
         if self.peer is None:
             self.send_body(*error(403, "forbidden", "The caller's user ID could not be verified."))
             return
-        revision, refusal = operator_actions.parse_acknowledge(
-            self.headers.get("Content-Type"), b"".join(chunks))
+        content_type, body = self.headers.get("Content-Type"), b"".join(chunks)
+        if action == "close":
+            parsed, refusal = operator_actions.parse_close(content_type, body)
+            if refusal is not None:
+                self.send_body(*refusal)
+                return
+            revision, reason = parsed
+            self.send_body(*operator_actions.close(
+                self.server.state_dir, incident_id, revision, reason, self.peer))
+            return
+        revision, refusal = operator_actions.parse_acknowledge(content_type, body)
         if refusal is not None:
             self.send_body(*refusal)
             return

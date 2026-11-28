@@ -89,13 +89,44 @@ def valid_agent_id(value):
         return False
 
 
-def acknowledged_by(raw):
-    """The recorded actor of an acknowledgement, {"uid", "user"}, or None."""
-    actor = raw.get("acknowledged_by") if raw.get("acknowledged") else None
+def _actor(actor):
+    """A recorded actor, {"uid", "user"}, or None when not well formed."""
     if not isinstance(actor, dict) or not isinstance(actor.get("uid"), int) or isinstance(actor.get("uid"), bool):
         return None
     user = actor.get("user")
     return {"uid": actor["uid"], "user": user if isinstance(user, str) else None}
+
+
+def acknowledged_by(raw):
+    """The recorded actor of an acknowledgement, {"uid", "user"}, or None."""
+    return _actor(raw.get("acknowledged_by")) if raw.get("acknowledged") else None
+
+
+def is_closed(raw):
+    """True when an operator closed this occurrence: closed_at is a time
+    (the alert engine applies the same rule)."""
+    value = raw.get("closed_at")
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def closed_by(raw):
+    return _actor(raw.get("closed_by")) if is_closed(raw) else None
+
+
+def close_reason(raw):
+    reason = raw.get("close_reason") if is_closed(raw) else None
+    return reason if isinstance(reason, str) else None
+
+
+def condition_of(raw):
+    return "active" if raw.get("state") == "open" else "recovered"
+
+
+def lifecycle_of(raw):
+    """The operator's handling: closed takes precedence over acknowledged."""
+    if is_closed(raw):
+        return "closed"
+    return "acknowledged" if raw.get("acknowledged") else "open"
 
 
 def valid_incident_id(value):
@@ -405,13 +436,17 @@ class OperatorView:
             "condition": "active" if active else "recovered",
             "condition_since": iso(raw.get("opened_at")) if isinstance(raw.get("opened_at"), (int, float)) else None,
             "recovered_at": iso(raw.get("resolved_at")) if not active and isinstance(raw.get("resolved_at"), (int, float)) else None,
-            "lifecycle": "acknowledged" if raw.get("acknowledged") else "open",
+            "lifecycle": lifecycle_of(raw),
             # Who acknowledged and when; null for records from before the acknowledge slice
             # or anything that is not a well-formed actor.
             "acknowledged_at": (iso(raw.get("acknowledged_at"))
                                 if raw.get("acknowledged") and isinstance(raw.get("acknowledged_at"), (int, float))
                                 else None),
             "acknowledged_by": acknowledged_by(raw),
+            # Closure; null when not closed or for a malformed record.
+            "closed_at": iso(raw.get("closed_at")) if is_closed(raw) else None,
+            "closed_by": closed_by(raw),
+            "close_reason": close_reason(raw),
             "silenced_until": iso(silenced),
             "notified": bool(raw.get("notified")),
             "reported_late": bool(raw.get("late")),

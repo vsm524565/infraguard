@@ -1,6 +1,8 @@
-"""Operator write actions on incidents (roadmap step 2): acknowledge.
+"""Operator write actions on incidents (roadmap step 2): acknowledge and
+close.
 
-Contract: docs/architecture/operator-api.md ("Acknowledge an incident").
+Contract: docs/architecture/operator-api.md ("Acknowledge an incident",
+"Close an incident").
 
 An action changes an incident record in alerts/incidents/open, which the
 alert engine also rewrites. Every action therefore:
@@ -17,7 +19,7 @@ alert engine also rewrites. Every action therefore:
 - takes the actor only from the kernel (the socket peer UID), never from
   the request.
 
-The incident record is the authority for the current acknowledgement.
+The incident record is the authority for its acknowledgement and closure.
 The audit log (alerts/audit/operator-actions.jsonl) is a secondary,
 append-only journal: a failure to append after the incident was
 committed is reported (audit "incomplete") and logged, not undone.
@@ -39,10 +41,17 @@ import operator_view
 
 LOCK_WAIT = 5.0          # seconds, monotonic
 LOCK_POLL = 0.05
-MAX_ACTION_BYTES = 1024  # declared request body
+# Declared request body limit per action: a close reason of 160 code
+# points still fits when every one is an escaped astral character.
+MAX_BODY_BYTES = {"acknowledge": 1024, "close": 2048}
+MAX_ACTION_BYTES = MAX_BODY_BYTES["acknowledge"]
+REASON_MAX = 160         # code points, after trimming
 MEDIA_TYPE = "application/json"
 REVISION_RE = re.compile(r"[0-9a-f]{16}")
 AUDIT_FILE = "operator-actions.jsonl"
+# Written by the alert engine while it saves a run (alert_engine.COMMIT_FILE;
+# not imported, so this module needs nothing from the engine).
+COMMIT_FILE = "commit.json"
 
 
 def api(status, **fields):
@@ -80,10 +89,10 @@ def _unique_members(pairs):
     return dict(pairs)
 
 
-def parse_acknowledge(content_type, body):
-    """The requested revision, or a (status, body) refusal. Requires JSON
-    (media type application/json, optionally with charset=utf-8) holding
-    exactly one field, "revision", of 16 lowercase hex digits."""
+def _parse_body(content_type, body, members, shape):
+    """The JSON object with exactly `members` and a valid revision, or a
+    (status, body) refusal. Requires media type application/json
+    (optionally with charset=utf-8); a member given twice is refused."""
     media, _, params = (content_type or "").partition(";")
     params = params.strip().lower()
     if media.strip().lower() != MEDIA_TYPE or params not in ("", "charset=utf-8"):
@@ -92,12 +101,46 @@ def parse_acknowledge(content_type, body):
         data = json.loads(body.decode("utf-8"), object_pairs_hook=_unique_members)
     except (UnicodeDecodeError, ValueError):
         return None, failure(400, "invalid_request", "The body is not valid JSON.")
-    if not isinstance(data, dict) or set(data) != {"revision"}:
-        return None, failure(400, "invalid_request", 'The body must be exactly {"revision": "..."}.')
+    if not isinstance(data, dict) or set(data) != members:
+        return None, failure(400, "invalid_request", f"The body must be exactly {shape}.")
     revision = data["revision"]
     if not isinstance(revision, str) or not REVISION_RE.fullmatch(revision):
         return None, failure(400, "invalid_request", "revision must be 16 lowercase hex digits.")
-    return revision, None
+    return data, None
+
+
+def parse_acknowledge(content_type, body):
+    """The requested revision, or a (status, body) refusal: exactly
+    {"revision": "<16 lowercase hex>"}."""
+    data, refusal = _parse_body(content_type, body, {"revision"}, '{"revision": "..."}')
+    return (None, refusal) if refusal else (data["revision"], None)
+
+
+def normalize_reason(value):
+    """The reason as stored, or None when it is not acceptable: a string
+    of printable characters only (str.isprintable(): no control, format,
+    separator other than the ordinary space, surrogate, private-use or
+    unassigned code point), checked before trimming; trimmed at both
+    ends only (case, internal spaces and Unicode form are kept); then 1
+    to REASON_MAX code points."""
+    if not isinstance(value, str) or not value.isprintable():
+        return None
+    value = value.strip(" ")
+    return value if 1 <= len(value) <= REASON_MAX else None
+
+
+def parse_close(content_type, body):
+    """(revision, reason) or a (status, body) refusal: exactly
+    {"revision": "<16 lowercase hex>", "reason": "<1-160 printable>"}."""
+    data, refusal = _parse_body(content_type, body, {"revision", "reason"},
+                                '{"revision": "...", "reason": "..."}')
+    if refusal:
+        return None, refusal
+    reason = normalize_reason(data["reason"])
+    if reason is None:
+        return None, failure(400, "invalid_request",
+                             f"reason must be 1 to {REASON_MAX} printable characters after trimming.")
+    return (data["revision"], reason), None
 
 
 # -------------------------------------------------------------------- lock
@@ -261,9 +304,10 @@ def iso_of(value):
 
 # ----------------------------------------------------------------- action
 
-def acknowledge(state_dir, incident_id, revision, uid, now=None):
-    """(status, body) for acknowledging one incident. `incident_id` and
-    `revision` are already validated; `uid` is the kernel peer UID."""
+def _run(state_dir, uid, locked, *args, now=None):
+    """Run `locked(alerts, *args, uid, now)` holding the engine lock: 403
+    without a verified UID, 503 when the lock cannot be opened, is busy
+    past LOCK_WAIT, or state cannot be read or written."""
     if uid is None:
         return failure(403, "forbidden", "The caller's user ID could not be verified.")
     alerts = Path(state_dir) / "alerts"
@@ -274,27 +318,65 @@ def acknowledge(state_dir, incident_id, revision, uid, now=None):
     try:
         if not take_lock(lock):
             return failure(503, "busy", "The alert engine is running; try again shortly.")
-        return _acknowledge_locked(alerts, incident_id, revision, uid,
-                                   time.time() if now is None else now)
+        return locked(alerts, *args, uid, time.time() if now is None else now)
     except OSError:
         return failure(503, "state_unavailable", "Incident state cannot be read or written.")
     finally:
         os.close(lock)  # releases the lock
 
 
-def _acknowledge_locked(alerts, incident_id, revision, uid, now):
+def _current(alerts, incident_id):
+    """(path, bytes, record, None) for an incident in open storage, or
+    (None, None, None, refusal): 503 first while the engine's last save is
+    not complete (a commit record waits: the files may not show it yet,
+    and the engine would overwrite a change made now) or its removal
+    cannot be made durable, 404 when absent
+    (including archived-only), 503 when it cannot be read as this incident
+    or its state is neither "open" nor "resolved"."""
+    try:
+        os.lstat(alerts / COMMIT_FILE)
+        return None, None, None, failure(503, "state_unavailable",
+                                         "The alert engine is completing a save; try again shortly.")
+    except FileNotFoundError:
+        pass
+    # The record may be gone from view but its removal not yet durable: it
+    # could come back after a power loss and overwrite this change. Syncing
+    # alerts/ makes the removal durable first; a failure is 503 (_run).
+    fsync_directory(alerts)
     path = alerts / "incidents" / "open" / f"{incident_id}.json"
     try:
         found = read_record(path)
     except (OSError, ValueError):
-        return failure(503, "state_unavailable", "The incident record cannot be read.")
+        return None, None, None, failure(503, "state_unavailable", "The incident record cannot be read.")
     if found is None:
-        return failure(404, "not_found", "Incident not found among open incidents.")
+        return None, None, None, failure(404, "not_found", "Incident not found among open incidents.")
     data, record = found
-    if not isinstance(record, dict) or record.get("id") != incident_id:
-        return failure(503, "state_unavailable", "The incident record cannot be read.")
+    if (not isinstance(record, dict) or record.get("id") != incident_id
+            or record.get("state") not in ("open", "resolved")):
+        # Only the engine's two states are eligible: a record with another
+        # or no state is unreadable state, never treated as recovered.
+        return None, None, None, failure(503, "state_unavailable", "The incident record cannot be read.")
+    return path, data, record, None
+
+
+def _closed_conflict(record, current):
+    return failure(409, "incident_closed", "The incident is closed; read it again.", revision=current)
+
+
+def acknowledge(state_dir, incident_id, revision, uid, now=None):
+    """(status, body) for acknowledging one incident. `incident_id` and
+    `revision` are already validated; `uid` is the kernel peer UID."""
+    return _run(state_dir, uid, _acknowledge_locked, incident_id, revision, now=now)
+
+
+def _acknowledge_locked(alerts, incident_id, revision, uid, now):
+    path, data, record, refusal = _current(alerts, incident_id)
+    if refusal:
+        return refusal
 
     current = revision_of(data)
+    if operator_view.is_closed(record):
+        return _closed_conflict(record, current)
     if record.get("state") != "open":
         return failure(409, "incident_recovered",
                        "The incident has recovered; there is nothing to acknowledge.",
@@ -324,3 +406,54 @@ def _acknowledge_locked(alerts, incident_id, revision, uid, now):
     return api(200, changed=True, incident_id=incident_id, revision=new_revision,
                acknowledged_at=operator_view.iso(now), acknowledged_by=actor,
                audit=audit, commit=commit)
+
+
+def close(state_dir, incident_id, revision, reason, uid, now=None):
+    """(status, body) for closing one incident with a normalized reason
+    (parse_close). Active and recovered records still in open storage are
+    eligible, acknowledged or not."""
+    return _run(state_dir, uid, _close_locked, incident_id, revision, reason, now=now)
+
+
+def _closure(record):
+    return {"closed_at": iso_of(record.get("closed_at")),
+            "closed_by": operator_view.closed_by(record),
+            "close_reason": operator_view.close_reason(record)}
+
+
+def _close_locked(alerts, incident_id, revision, reason, uid, now):
+    path, data, record, refusal = _current(alerts, incident_id)
+    if refusal:
+        return refusal
+
+    current = revision_of(data)
+    condition = operator_view.condition_of(record)
+    if operator_view.is_closed(record):
+        if operator_view.close_reason(record) == reason:
+            return api(200, changed=False, incident_id=incident_id, revision=current,
+                       condition=condition, lifecycle="closed", audit="not_written",
+                       **_closure(record))
+        return _closed_conflict(record, current)
+    if revision != current:
+        return failure(409, "stale_revision",
+                       "The incident changed since it was read; read it again.",
+                       revision=current)
+
+    prior = operator_view.lifecycle_of(record)
+    actor = {"uid": uid, "user": username(uid)}
+    record["closed_at"] = now
+    record["closed_by"] = actor
+    record["close_reason"] = reason
+    new_data = json.dumps(record, separators=(",", ":")).encode("utf-8")
+    commit = replace_record(path, new_data)     # OSError before the replace: 503, unchanged
+    new_revision = revision_of(new_data)
+
+    audit = append_audit(alerts, {
+        "action": "close", "incident_id": incident_id,
+        "uid": uid, "user": actor["user"], "at": operator_view.iso(now),
+        "revision_before": current, "revision_after": new_revision,
+        "reason": reason, "prior_lifecycle": prior, "condition": condition,
+    })
+    return api(200, changed=True, incident_id=incident_id, revision=new_revision,
+               condition=condition, lifecycle="closed", audit=audit, commit=commit,
+               **_closure(record))

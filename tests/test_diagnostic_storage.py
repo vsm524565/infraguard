@@ -186,6 +186,53 @@ class DiagnosticStorageTests(unittest.TestCase):
         self.assertFalse(expired.exists())
         self.assertTrue(kept.exists())
 
+    def store_status(self, status):
+        self.storage.store(self.agent_a, self.make_message(self.agent_a, status=status))
+
+    def day_lines(self, name):
+        path = self.agent_dir(self.agent_a) / "changes" / f"{name}.jsonl"
+        return [json.loads(line)["new_status"] for line in path.read_text().splitlines()] if path.exists() else []
+
+    def test_changes_after_a_clock_step_back_go_to_the_newest_day_file(self):
+        """The files, read in name order, keep the order records arrived in."""
+        self.store_status("OK")
+        self.store_status("WARNING")                 # 16 Nov
+        self.now += 86400
+        self.store_status("OK")                      # 17 Nov
+        self.now -= 86400 + 60                       # the Master clock steps back to 16 Nov
+        self.store_status("CRITICAL")
+        self.assertEqual(self.day_lines("2026-11-16"), ["WARNING"])
+        self.assertEqual(self.day_lines("2026-11-17"), ["OK", "CRITICAL"])
+        self.assertEqual([json.loads(line)["new_status"] for line in self.change_lines(self.agent_a)],
+                         ["WARNING", "OK", "CRITICAL"])
+
+    def test_only_exact_day_names_count_as_newer(self):
+        changes = self.agent_dir(self.agent_a) / "changes"
+        changes.mkdir(parents=True)
+        for name in ("2026-12-1.jsonl", "notes.jsonl", "9999-99-99.jsonl", "2026-11-30-x.jsonl"):
+            (changes / name).write_text("{}\n")
+        self.store_status("OK")
+        self.store_status("CRITICAL")
+        self.assertEqual(self.day_lines("2026-11-16"), ["CRITICAL"])
+
+    def test_expiry_after_a_clock_step_back(self):
+        """A newer-named file is kept and appended to; expiry still runs
+        by the clock when the next new day file is started."""
+        changes = self.agent_dir(self.agent_a) / "changes"
+        changes.mkdir(parents=True)
+        newer, old = changes / "2026-11-20.jsonl", changes / "2026-11-08.jsonl"
+        for path in (newer, old):
+            path.write_text("{}\n")
+        self.store_status("OK")
+        self.store_status("CRITICAL")                # clock 16 Nov: goes to 20 Nov, no new file
+        self.assertEqual(len(newer.read_text().splitlines()), 2)
+        self.assertTrue(old.exists())
+        self.now = calendar.timegm((2026, 11, 21, 0, 0, 0))
+        self.store_status("OK")                      # a new file (21 Nov): expiry runs
+        self.assertTrue((changes / "2026-11-21.jsonl").exists())
+        self.assertFalse(old.exists())
+        self.assertTrue(newer.exists())
+
     def test_duplicate_in_previous_hour_is_detected(self):
         """A retry across an hour boundary is not stored twice."""
         message = self.make_message(self.agent_a)
