@@ -43,6 +43,8 @@ MASTER_ALERTS_TIMER_UNIT="$WORK_DIR/infraguard-alerts.timer"
 MASTER_ALERTS_COMMAND="$WORK_DIR/infraguard-alerts"
 MASTER_OPERATOR_SERVICE_UNIT="$WORK_DIR/infraguard-operator.service"
 MASTER_OPERATOR_COMMAND="$WORK_DIR/infraguard-operator"
+# Written only for a custom state directory (acknowledge slice).
+MASTER_OPERATOR_STATE_DROPIN="$WORK_DIR/infraguard-operator.service.d/state-paths.conf"
 PACKAGE_MANAGER="dnf"
 TIME_SYNC_INSTALL_DIR="$WORK_DIR/infraguard-time-sync"
 MASTER_TIME_SYNC_UNIT="$WORK_DIR/infraguard-time-sync.service"
@@ -252,11 +254,25 @@ if apply_selinux_labels &&
    grep -Fq "semanage fcontext --add --type bin_t $LIVENESS_SELINUX_ENTRYPOINT_PATTERN" "$SEL_LOG" &&
    grep -Fq "restorecon -R -F -- $MASTER_INSTALL_DIR $MASTER_SYSTEMD_UNIT" "$SEL_LOG" &&
    grep -Fq "$MASTER_LIVENESS_TIMER_UNIT" "$SEL_LOG" &&
-   grep -Fq "$MASTER_ALERTS_TIMER_UNIT $MASTER_ALERTS_COMMAND $MASTER_OPERATOR_SERVICE_UNIT $MASTER_OPERATOR_COMMAND $TIME_SYNC_INSTALL_DIR $MASTER_TIME_SYNC_UNIT" "$SEL_LOG"; then
-    pass "Liveness rule added and installed files relabeled"
+   grep -Fq "$MASTER_ALERTS_TIMER_UNIT $MASTER_ALERTS_COMMAND $MASTER_OPERATOR_SERVICE_UNIT $MASTER_OPERATOR_COMMAND $TIME_SYNC_INSTALL_DIR $MASTER_TIME_SYNC_UNIT" "$SEL_LOG" &&
+   ! grep -Fq "state-paths.conf" "$SEL_LOG"; then
+    pass "Liveness rule added and installed files relabeled (no drop-in: none passed)"
 else
     fail "Liveness rule added and installed files relabeled"
 fi
+
+# 8a — A custom state directory's operator drop-in is relabeled too.
+reset_selinux_mock
+mkdir -p "$(dirname "$MASTER_OPERATOR_STATE_DROPIN")"
+touch "$MASTER_OPERATOR_STATE_DROPIN"
+
+if apply_selinux_labels &&
+   grep -Fq "$MASTER_OPERATOR_COMMAND $MASTER_OPERATOR_STATE_DROPIN" "$SEL_LOG"; then
+    pass "Operator state-paths drop-in relabeled when present"
+else
+    fail "Operator state-paths drop-in relabeled when present: $(cat "$SEL_LOG")"
+fi
+rm -rf -- "$(dirname "$MASTER_OPERATOR_STATE_DROPIN")"
 
 # 8b — TIME_SYNC_MODE=existing: the installer has just removed the
 # time-sync files, so they are not passed to restorecon, which fails on a

@@ -24,6 +24,8 @@ MASTER_ALERTS_COMMAND="$TEST_ROOT/sbin/infraguard-alerts"
 # Absent before the first install of the operator API (Master 0.4.5).
 MASTER_OPERATOR_SERVICE_UNIT="$TEST_ROOT/systemd/operator.service"
 MASTER_OPERATOR_COMMAND="$TEST_ROOT/bin/infraguard-operator"
+# Written only for a custom state directory (acknowledge slice).
+MASTER_OPERATOR_STATE_DROPIN="$TEST_ROOT/systemd/operator.service.d/state-paths.conf"
 
 EXTERNAL_BACKUP_DIR=""
 EXTERNAL_BACKUP_READY="false"
@@ -130,6 +132,9 @@ for alerting_file in "$MASTER_ALERTS_SERVICE_UNIT" "$MASTER_ALERTS_TIMER_UNIT" "
     grep -Fxq "ABSENT $alerting_file" "$EXTERNAL_BACKUP_DIR/files.manifest"
 done
 
+# A default-state Master has no operator drop-in: recorded absent.
+grep -Fxq "ABSENT $MASTER_OPERATOR_STATE_DROPIN" "$EXTERNAL_BACKUP_DIR/files.manifest"
+
 cmp "$MASTER_TIME_SYNC_SCRIPT" \
     "$EXTERNAL_BACKUP_DIR$MASTER_TIME_SYNC_SCRIPT"
 
@@ -157,6 +162,10 @@ mkdir -p "$(dirname "$MASTER_ALERTS_COMMAND")"
 printf 'new alerts service\n' > "$MASTER_ALERTS_SERVICE_UNIT"
 printf 'new alerts timer\n' > "$MASTER_ALERTS_TIMER_UNIT"
 printf 'new alerts command\n' > "$MASTER_ALERTS_COMMAND"
+
+# And this run's operator drop-in (a custom state directory).
+mkdir -p "$(dirname "$MASTER_OPERATOR_STATE_DROPIN")"
+printf 'new state-paths drop-in\n' > "$MASTER_OPERATOR_STATE_DROPIN"
 
 # Confirm the files actually changed.
 if cmp -s "$MASTER_TIME_SYNC_SCRIPT" \
@@ -196,8 +205,9 @@ cmp "$MASTER_SYSTEMD_UNIT" \
 [[ ! -e "$MASTER_ALERTS_SERVICE_UNIT" ]]
 [[ ! -e "$MASTER_ALERTS_TIMER_UNIT" ]]
 [[ ! -e "$MASTER_ALERTS_COMMAND" ]]
+[[ ! -e "$MASTER_OPERATOR_STATE_DROPIN" ]]
 
-echo "PASS: All modified runtime files restored correctly."
+echo "PASS: All modified runtime files restored correctly (this run's drop-in removed)."
 echo
 echo "=== TEST 3: RESTORE ORIGINALLY ABSENT FILES ==="
 
@@ -580,5 +590,25 @@ unset SHARED_STAT_DEFINITION
 
 echo "PASS: Recovery ownership, group, permissions and symlink validation."
 echo
+echo "=== TEST 13: RESTORE AN EARLIER OPERATOR DROP-IN ==="
+
+# A custom-state Master already had a drop-in; the failed upgrade
+# rewrote it. Rollback restores the earlier one, byte for byte.
+mkdir -p "$(dirname "$MASTER_OPERATOR_STATE_DROPIN")"
+printf '[Service]\nReadWritePaths=\nReadWritePaths=/srv/state/alerts/incidents/open\n' \
+    > "$MASTER_OPERATOR_STATE_DROPIN"
+cp "$MASTER_OPERATOR_STATE_DROPIN" "$TEST_ROOT/dropin.before"
+
+EXTERNAL_BACKUP_READY="false"
+EXTERNAL_BACKUP_DIR=""
+backup_external_runtime > /dev/null
+grep -Fxq "PRESENT $MASTER_OPERATOR_STATE_DROPIN" "$EXTERNAL_BACKUP_DIR/files.manifest"
+
+printf 'rewritten by the failed upgrade\n' > "$MASTER_OPERATOR_STATE_DROPIN"
+restore_external_runtime > /dev/null
+cmp "$TEST_ROOT/dropin.before" "$MASTER_OPERATOR_STATE_DROPIN"
+
+echo "PASS: An earlier operator drop-in restored on rollback."
+echo
 echo "=== RESULTS ==="
-echo "12 external recovery tests passed."
+echo "13 external recovery tests passed."

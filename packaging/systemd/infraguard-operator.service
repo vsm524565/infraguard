@@ -32,9 +32,16 @@ ExecStart=/usr/bin/python3 /usr/local/lib/infraguard-master/master/operator_api.
 Restart=on-failure
 RestartSec=5
 
-# Read-only slice: the whole file system is read-only for this service
-# except its runtime directory. The write slice will add the alerting
-# state directory explicitly. Only Unix sockets are allowed.
+# The whole file system is read-only for this service except its
+# runtime directory and the two directories an acknowledgement writes:
+# the open incident records and the audit log. History, outbox,
+# configuration and all other state stay read-only. The engine lock
+# (alerts/run.lock) is only opened read-only and locked. The installer
+# provisions these paths, and replaces them with a drop-in
+# (infraguard-operator.service.d/state-paths.conf) for a state directory
+# other than this default. Only Unix sockets are allowed.
+ReadWritePaths=/var/lib/infraguard-master/alerts/incidents/open
+ReadWritePaths=/var/lib/infraguard-master/alerts/audit
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true

@@ -100,5 +100,53 @@ class CliTests(ApiTestCase):
         self.assertEqual(json.loads(out)["error"]["code"], "invalid_request")
 
 
+
+class AcknowledgeCliTests(ApiTestCase):
+
+    run_cli = CliTests.run_cli
+
+    def setUp(self):
+        super().setUp()
+        (self.state / "alerts" / "run.lock").touch()
+        (self.state / "alerts" / "audit").mkdir()
+
+    def revision(self):
+        return self.get(f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}")[1]["incident"]["revision"]
+
+    def test_acknowledge_json_is_the_api_answer(self):
+        code, out, _ = self.run_cli("acknowledge", fx.INCIDENT_DISK, "--revision", self.revision(), "--json")
+        body = json.loads(out)
+        self.assertEqual(code, 0)
+        self.assertEqual((body["changed"], body["audit"]), (True, "recorded"))
+        self.assertEqual(body["revision"], self.revision())
+        # Repeat: same JSON fields the API gives for a duplicate, exit 0.
+        code, out, _ = self.run_cli("acknowledge", fx.INCIDENT_DISK, "--revision", "0" * 16, "--json")
+        self.assertEqual((code, json.loads(out)["changed"]), (0, False))
+
+    def test_readable_acknowledge_repeat_and_incident(self):
+        code, out, _ = self.run_cli("acknowledge", fx.INCIDENT_DISK, "--revision", self.revision())
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith(f"Acknowledged {fx.INCIDENT_DISK} as "), out)
+        _, again, _ = self.run_cli("acknowledge", fx.INCIDENT_DISK, "--revision", self.revision())
+        self.assertIn("Already acknowledged by", again)
+        _, incident, _ = self.run_cli("incident", fx.INCIDENT_DISK)
+        self.assertIn("Lifecycle  acknowledged by ", incident)
+
+    def test_stale_revision_exit_1_names_the_current_revision(self):
+        current = self.revision()
+        code, out, err = self.run_cli("acknowledge", fx.INCIDENT_DISK, "--revision", "0" * 16)
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn(f"(current revision {current})", err)
+
+    def test_revision_is_required(self):
+        with contextlib.redirect_stderr(io.StringIO()):
+            code, _, _ = self.run_cli("acknowledge", fx.INCIDENT_DISK)
+        self.assertEqual(code, 2)
+
+    def test_id_cannot_escape_the_action_route(self):
+        code, out, _ = self.run_cli("acknowledge", "../agents", "--revision", "0" * 16, "--json")
+        self.assertEqual((code, json.loads(out)["error"]["code"]), (1, "invalid_request"))
+
+
 if __name__ == "__main__":
     unittest.main()

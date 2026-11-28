@@ -74,10 +74,12 @@ for line in 'ProtectSystem=strict' 'ProtectHome=true' 'PrivateTmp=true' 'Private
             'NoNewPrivileges=true' 'RestrictAddressFamilies=AF_UNIX' 'UMask=0077'; do
     unit_has "$line" || missing+=" $line"
 done
-if [[ -z "$missing" ]] && ! grep -q '^ReadWritePaths=' "$UNIT"; then
-    pass "Unit: read-only file system, Unix sockets only, no write paths"
+write_paths="$(grep '^ReadWritePaths=' "$UNIT" | paste -sd'|')"
+if [[ -z "$missing" ]] &&
+   [[ "$write_paths" == "ReadWritePaths=/var/lib/infraguard-master/alerts/incidents/open|ReadWritePaths=/var/lib/infraguard-master/alerts/audit" ]]; then
+    pass "Unit: read-only file system except the open incidents and audit directories, Unix sockets only"
 else
-    fail "Unit sandbox missing:$missing"
+    fail "Unit sandbox missing:$missing; write paths: $write_paths"
 fi
 
 # 4 — Started through python3 (bin_t on SELinux) from the installed path.
@@ -177,6 +179,11 @@ eval "$(
     for function in \
         create_master_account \
         install_operator_units \
+        install_operator_state_dropin \
+        provision_operator_state \
+        resolve_master_state_dir \
+        valid_state_dir \
+        state_dir_target_safe \
         enable_operator_service \
         stop_operator_service \
         restore_operator_service_state \
@@ -201,6 +208,8 @@ MASTER_STATE_DIR="$WORK_DIR/state"
 MASTER_INSTALL_DIR="$WORK_DIR/lib"
 MASTER_OPERATOR_SERVICE_UNIT="$WORK_DIR/systemd/infraguard-operator.service"
 MASTER_OPERATOR_COMMAND="$WORK_DIR/bin/infraguard-operator"
+MASTER_OPERATOR_STATE_DROPIN="$WORK_DIR/systemd/infraguard-operator.service.d/state-paths.conf"
+DEFAULT_MASTER_STATE_DIR="/var/lib/infraguard-master"
 OPERATOR_SOCKET="$WORK_DIR/run/operator.sock"
 OPERATOR_START_SECONDS=3
 mkdir -p "$WORK_DIR/systemd" "$WORK_DIR/bin" "$WORK_DIR/run"
@@ -295,6 +304,222 @@ if ! install_operator_units 2>/dev/null; then
 else
     fail "Symlinked packaged command refused"
 fi
+
+echo
+echo "=== OPERATOR WRITE PATHS ==="
+
+# 15 — A custom state directory gets a drop-in that resets the write
+#      paths to that directory's two; the default one has none.
+mkdir -p "$MASTER_INSTALL_DIR/systemd" "$MASTER_INSTALL_DIR/bin"
+rm -f "$MASTER_INSTALL_DIR/bin/infraguard-operator"
+cp "$LAUNCHER" "$MASTER_INSTALL_DIR/bin/"
+expected_dropin="$(printf '%s\n' \
+    "# Written by the InfraGuard Master installer for the state directory" \
+    "# $MASTER_STATE_DIR: the operator API may write only these directories." \
+    "[Service]" "ReadWritePaths=" \
+    "ReadWritePaths=$MASTER_STATE_DIR/alerts/incidents/open" \
+    "ReadWritePaths=$MASTER_STATE_DIR/alerts/audit")"
+if install_operator_units &&
+   [[ "$(cat "$MASTER_OPERATOR_STATE_DROPIN")" == "$expected_dropin" ]] &&
+   [[ "$(stat -c %a "$MASTER_OPERATOR_STATE_DROPIN")" == "644" ]] &&
+   cmp -s "$UNIT" "$MASTER_OPERATOR_SERVICE_UNIT"; then
+    pass "Custom state directory: drop-in resets the write paths; unit unchanged"
+else
+    fail "Custom state directory drop-in: $(cat "$MASTER_OPERATOR_STATE_DROPIN" 2>&1)"
+fi
+
+saved_state="$MASTER_STATE_DIR"
+MASTER_STATE_DIR="$DEFAULT_MASTER_STATE_DIR"
+if install_operator_units && [[ ! -e "$MASTER_OPERATOR_STATE_DROPIN" ]]; then
+    pass "Default state directory: no drop-in (an earlier one removed)"
+else
+    fail "Default state directory: no drop-in (an earlier one removed)"
+fi
+
+# 16 — Paths a unit file cannot hold safely, and a link at the drop-in,
+#      stop the installation.
+refused=""
+for bad in "/var/lib/infra guard" '/var/lib/x%n' '/var/lib/a"b' "relative/state" "/var/lib/../etc"; do
+    MASTER_STATE_DIR="$bad"
+    install_operator_state_dropin 2>/dev/null && refused+=" accepted:$bad"
+done
+MASTER_STATE_DIR="$saved_state"
+mkdir -p "$(dirname "$MASTER_OPERATOR_STATE_DROPIN")"
+rm -f "$MASTER_OPERATOR_STATE_DROPIN"   # whatever an accepted bad path above wrote
+ln -s "$WORK_DIR/elsewhere.conf" "$MASTER_OPERATOR_STATE_DROPIN"
+install_operator_state_dropin 2>/dev/null && refused+=" accepted:symlink"
+[[ -e "$WORK_DIR/elsewhere.conf" ]] && refused+=" wrote-through-link"
+rm -f "$MASTER_OPERATOR_STATE_DROPIN"
+if [[ -z "$refused" ]]; then
+    pass "Unsafe state paths and a linked drop-in refused"
+else
+    fail "Unsafe state paths and a linked drop-in:$refused"
+fi
+
+# 17 — The alert state is provisioned as the Master account (runuser),
+#      and an existing engine lock keeps its inode.
+RUNUSER_LOG="$WORK_DIR/runuser.log"
+runuser() {  # runuser -u USER -- CMD...: run CMD as the current user, recorded
+    printf '%s\n' "$2" >> "$RUNUSER_LOG"
+    shift 3
+    "$@"
+}
+alerts="$MASTER_STATE_DIR/alerts"
+mkdir -p "$alerts"
+: > "$alerts/run.lock"
+lock_inode="$(stat -c %i "$alerts/run.lock")"
+: > "$RUNUSER_LOG"
+if provision_operator_state &&
+   [[ -d "$alerts/incidents/open" && -d "$alerts/audit" ]] &&
+   [[ "$(stat -c %a "$alerts/incidents/open") $(stat -c %a "$alerts/audit")" == "750 750" ]] &&
+   [[ "$(stat -c %i "$alerts/run.lock")" == "$lock_inode" ]] &&
+   [[ "$(cat "$RUNUSER_LOG")" == "infraguard-master" ]]; then
+    pass "Alert state provisioned as infraguard-master; existing lock inode kept"
+else
+    fail "Alert state provisioning: $(cat "$RUNUSER_LOG")"
+fi
+
+rm -f "$alerts/run.lock"
+if provision_operator_state && [[ -f "$alerts/run.lock" ]]; then
+    pass "Missing engine lock created"
+else
+    fail "Missing engine lock created"
+fi
+
+# 18 — A link where a directory or the lock belongs stops it.
+linked=""
+for target in "$alerts/audit" "$alerts/run.lock"; do
+    mv "$target" "$target.real"
+    ln -s "$target.real" "$target"
+    provision_operator_state 2>/dev/null && linked+=" accepted:${target##*/}"
+    rm "$target"; mv "$target.real" "$target"
+done
+if [[ -z "$linked" ]]; then
+    pass "A link at the alert directories or the lock refused"
+else
+    fail "Links in the alert state:$linked"
+fi
+
+echo
+echo "=== STATE DIRECTORY ON UPGRADE ==="
+
+# 19 — The state directory is the one the installed services use. An
+#      upgrade of a custom-state Master without the override keeps its
+#      directory (and its drop-in); a conflicting override is refused.
+MASTER_CONFIG_DIR="$WORK_DIR/etc"
+mkdir -p "$MASTER_CONFIG_DIR"
+conf="$MASTER_CONFIG_DIR/master.conf"
+custom="$WORK_DIR/custom-state"
+resolve_with() {  # resolve_with OVERRIDE -> "<status> <MASTER_STATE_DIR>"
+    MASTER_STATE_DIR="$DEFAULT_MASTER_STATE_DIR"   # as the installer starts without the variable
+    MASTER_STATE_DIR_OVERRIDE="$1"
+    : > "$INSTALL_LOG"
+    if resolve_master_state_dir; then echo "ok $MASTER_STATE_DIR"; else echo "refused $MASTER_STATE_DIR"; fi
+}
+results=""
+printf 'MASTER_BIND_ADDRESS=0.0.0.0\nMASTER_STATE_DIR=%s\n' "$custom" > "$conf"
+[[ "$(resolve_with "")" == "ok $custom" ]] || results+=" saved-custom"
+[[ "$(resolve_with "$custom")" == "ok $custom" ]] || results+=" matching-override"
+[[ "$(resolve_with "/srv/elsewhere")" == "refused $DEFAULT_MASTER_STATE_DIR" ]] || results+=" conflicting-override"
+grep -q "differs from the state directory" "$INSTALL_LOG" || results+=" conflict-message"
+printf '#MASTER_STATE_DIR=/commented\n  MASTER_STATE_DIR = /first\n\tMASTER_STATE_DIR=%s  \n' "$custom" > "$conf"
+[[ "$(resolve_with "")" == "ok $custom" ]] || results+=" last-line-trimmed"
+printf 'MASTER_PORT=8080\n' > "$conf"
+[[ "$(resolve_with "")" == "ok $DEFAULT_MASTER_STATE_DIR" ]] || results+=" no-key-default"
+[[ "$(resolve_with "$custom")" == "refused $DEFAULT_MASTER_STATE_DIR" ]] || results+=" no-key-override"
+# A key that is present keeps its value, even empty (receiver.py does):
+# refused, never replaced by the default.
+for empty in 'MASTER_STATE_DIR=' 'MASTER_STATE_DIR =   ' "MASTER_STATE_DIR=$custom\nMASTER_STATE_DIR="; do
+    printf "$empty\\n" > "$conf"
+    [[ "$(resolve_with "")" == "refused $DEFAULT_MASTER_STATE_DIR" ]] || results+=" empty:$empty"
+    [[ "$(resolve_with "$DEFAULT_MASTER_STATE_DIR")" == "refused $DEFAULT_MASTER_STATE_DIR" ]] || results+=" empty-with-override:$empty"
+done
+grep -q "MASTER_STATE_DIR is empty" "$INSTALL_LOG" || results+=" empty-message"
+# Saved values the services or the unit cannot use as written.
+for bad in 'relative/state' '/var/lib/infra guard' '/var/lib/x%n' '/var/lib/a"b' '/var/lib/../etc' '/' '/srv/state/..'; do
+    printf 'MASTER_STATE_DIR=%s\n' "$bad" > "$conf"
+    [[ "$(resolve_with "")" == "refused $DEFAULT_MASTER_STATE_DIR" ]] || results+=" saved:$bad"
+done
+grep -q "Unsupported Master state directory" "$INSTALL_LOG" || results+=" invalid-message"
+# The same rules for an explicit value on a fresh install.
+rm -f "$conf"
+for bad in 'relative/state' '/var/lib/infra guard' '/var/lib/../etc'; do
+    [[ "$(resolve_with "$bad")" == "refused $DEFAULT_MASTER_STATE_DIR" ]] || results+=" override:$bad"
+done
+printf 'MASTER_STATE_DIR=/srv/a..b/state\n' > "$conf"
+[[ "$(resolve_with "")" == "ok /srv/a..b/state" ]] || results+=" dots-inside-a-name"
+mkdir -p "$WORK_DIR/conf-dir"; rm -f "$conf"; mkdir "$conf"
+[[ "$(resolve_with "")" == refused* ]] || results+=" config-is-a-directory"
+rmdir "$conf"
+rm -f "$conf"; ln -s "$WORK_DIR/other.conf" "$conf"
+[[ "$(resolve_with "")" == refused* ]] || results+=" symlinked-config"
+rm -f "$conf"
+[[ "$(resolve_with "")" == "ok $DEFAULT_MASTER_STATE_DIR" ]] || results+=" fresh-default"
+[[ "$(resolve_with "$custom")" == "ok $custom" ]] || results+=" fresh-override"
+if [[ -z "$results" ]]; then
+    pass "State directory: saved value or default for an absent key; empty, invalid or conflicting refused"
+else
+    fail "State directory resolution:$results"
+fi
+
+# 19b — [HIGH] Nothing that is, or leads to, the filesystem root. Only
+#       the resolver runs here, never install -d: a root alias is refused
+#       before any setup step could change ownership or mode.
+results=""
+for alias in '/.' '/./' '//' '///' '/a/..' '/a/../..' '/a/.' '/a//b' '/a/' "$custom/" "$custom/."; do
+    printf 'MASTER_STATE_DIR=%s\n' "$alias" > "$conf"
+    [[ "$(resolve_with "")" == "refused $DEFAULT_MASTER_STATE_DIR" ]] || results+=" saved:$alias"
+    rm -f "$conf"
+    [[ "$(resolve_with "$alias")" == "refused $DEFAULT_MASTER_STATE_DIR" ]] || results+=" override:$alias"
+done
+# A disposable symbolic link to / (it is only resolved, never written).
+ln -s / "$WORK_DIR/root-alias"
+printf 'MASTER_STATE_DIR=%s\n' "$WORK_DIR/root-alias" > "$conf"
+[[ "$(resolve_with "")" == "refused $DEFAULT_MASTER_STATE_DIR" ]] || results+=" saved-link-to-root"
+grep -q "is a symbolic link" "$INSTALL_LOG" || results+=" link-message"
+rm -f "$conf"
+[[ "$(resolve_with "$WORK_DIR/root-alias")" == "refused $DEFAULT_MASTER_STATE_DIR" ]] || results+=" override-link-to-root"
+# A link to an ordinary directory is refused as well (install -d would act on its target).
+mkdir -p "$WORK_DIR/real-state"; ln -s "$WORK_DIR/real-state" "$WORK_DIR/state-link"
+[[ "$(resolve_with "$WORK_DIR/state-link")" == "refused $DEFAULT_MASTER_STATE_DIR" ]] || results+=" link-to-directory"
+# Resolution through ancestors: a mocked realpath that lands on /.
+realpath() { [[ "${*: -1}" == "/srv/resolves-to-root" ]] && { echo /; return 0; }; command realpath "$@"; }
+[[ "$(resolve_with "/srv/resolves-to-root")" == "refused $DEFAULT_MASTER_STATE_DIR" ]] || results+=" resolves-to-root"
+grep -q "resolves to the filesystem root" "$INSTALL_LOG" || results+=" root-message"
+realpath() { return 1; }
+[[ "$(resolve_with "/srv/state")" == "refused $DEFAULT_MASTER_STATE_DIR" ]] || results+=" unresolvable"
+unset -f realpath
+# Legitimate paths still work: the default, a custom directory (existing
+# or not), one under a linked ancestor, names with dots.
+[[ "$(resolve_with "")" == "ok $DEFAULT_MASTER_STATE_DIR" ]] || results+=" default"
+[[ "$(resolve_with "$custom")" == "ok $custom" ]] || results+=" custom"
+[[ "$(resolve_with "/srv/not-yet-created/state")" == "ok /srv/not-yet-created/state" ]] || results+=" missing-custom"
+ln -s "$WORK_DIR/real-state" "$WORK_DIR/ancestor-link"
+[[ "$(resolve_with "$WORK_DIR/ancestor-link/state")" == "ok $WORK_DIR/ancestor-link/state" ]] || results+=" linked-ancestor"
+[[ "$(resolve_with "/srv/.hidden/a..b...")" == "ok /srv/.hidden/a..b..." ]] || results+=" dotted-names"
+if [[ -z "$results" ]]; then
+    pass "Root aliases (dot, repeated slash, ..), links to / or any directory refused; legitimate paths kept"
+else
+    fail "Root aliases:$results"
+fi
+
+# 20 — The upgrade regression end to end: a custom-state Master upgraded
+#      without the override provisions its own directory and keeps its
+#      drop-in (revision 1 provisioned the default and removed it).
+printf 'MASTER_STATE_DIR=%s\n' "$custom" > "$conf"
+rm -rf "$custom"; mkdir -p "$custom"
+rm -f "$MASTER_OPERATOR_STATE_DROPIN"
+: > "$RUNUSER_LOG"
+MASTER_STATE_DIR="$DEFAULT_MASTER_STATE_DIR"; MASTER_STATE_DIR_OVERRIDE=""
+if resolve_master_state_dir && provision_operator_state && install_operator_units &&
+   [[ -d "$custom/alerts/incidents/open" && -d "$custom/alerts/audit" && -f "$custom/alerts/run.lock" ]] &&
+   grep -qx "ReadWritePaths=$custom/alerts/incidents/open" "$MASTER_OPERATOR_STATE_DROPIN" &&
+   grep -qx "ReadWritePaths=$custom/alerts/audit" "$MASTER_OPERATOR_STATE_DROPIN"; then
+    pass "Custom-state upgrade without the override: its directory provisioned, drop-in kept"
+else
+    fail "Custom-state upgrade without the override: $(cat "$MASTER_OPERATOR_STATE_DROPIN" 2>&1)"
+fi
+MASTER_STATE_DIR="$saved_state"
 
 echo
 echo "=== OPERATOR SERVICE ==="
@@ -467,15 +692,26 @@ has rollback_master_transaction 'restore_operator_service_state || result=1' || 
 has install_systemd_unit 'install_operator_units || return 1' || wiring_ok="false:install"
 for function in backup_external_runtime restore_external_runtime apply_selinux_labels; do
     has "$function" '"$MASTER_OPERATOR_SERVICE_UNIT"' &&
-        has "$function" '"$MASTER_OPERATOR_COMMAND"' || wiring_ok="false:$function"
+        has "$function" '"$MASTER_OPERATOR_COMMAND"' &&
+        has "$function" '"$MASTER_OPERATOR_STATE_DROPIN"' || wiring_ok="false:$function"
 done
+has create_directories 'provision_operator_state || return 1' || wiring_ok="false:provision"
+grep -Fq 'resolve_master_state_dir || return $?' <<< "$(body main)" || wiring_ok="false:resolve"
+# The state directory is resolved first: before the prerequisite check
+# (which can install packages) and every other step.
+resolve_before="$(grep -o 'run_step "[^"]*"' <<< "$(body main)" | head -2 | tr '\n' '|')"
+[[ "$resolve_before" == 'run_step "Resolving the Master state directory"|run_step "Checking prerequisites"|' ]] ||
+    wiring_ok="false:resolve-order($resolve_before)"
+before_resolve="$(sed -n '/^main() {/,/resolve_master_state_dir/p' "$INSTALLER" | grep -vE '^\s*(#|$)|^main\(\) \{|trap cleanup EXIT|require_root|create_log_directory|log_info|run_step "Resolving|resolve_master_state_dir' || true)"
+[[ -z "$before_resolve" ]] || wiring_ok="false:before-resolve($before_resolve)"
+has install_operator_units 'install_operator_state_dropin || return 1' || wiring_ok="false:dropin"
 main_body="$(body main)"
 main_steps="$(grep -o 'run_step "[^"]*"' <<< "$main_body" | tail -3 | tr '\n' '|')"
 [[ "$main_steps" == 'run_step "Enabling alerting timer"|run_step "Enabling operator API"|run_step "Opening the firewall for Agents"|' ]] ||
     wiring_ok="false:order($main_steps)"
 
 if [[ "$wiring_ok" == "true" ]]; then
-    pass "Operator API wired into record, backup, labels, install, rollback and the step order"
+    pass "Operator API wired into record, backup (drop-in too), labels, provisioning, install, rollback and the step order"
 else
     fail "Operator API wiring: $wiring_ok"
 fi

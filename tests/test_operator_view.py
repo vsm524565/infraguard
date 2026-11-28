@@ -307,6 +307,35 @@ class IncidentTests(ViewTestCase):
         self.assertNotEqual(before, after["revision"])
         self.assertEqual(after["lifecycle"], "acknowledged")
 
+    def test_acknowledgement_actor_and_time(self):
+        path = self.state / "alerts" / "incidents" / "open" / f"{fx.INCIDENT_DISK}.json"
+        base = json.loads(path.read_text())
+        cases = [
+            ("written by the acknowledge action", {"acknowledged": True, "acknowledged_at": fx.NOW,
+                                                    "acknowledged_by": {"uid": 1000, "user": "vivek"}},
+             fx.iso(fx.NOW), {"uid": 1000, "user": "vivek"}),
+            ("user unknown", {"acknowledged": True, "acknowledged_at": fx.NOW,
+                              "acknowledged_by": {"uid": 1000, "user": None}},
+             fx.iso(fx.NOW), {"uid": 1000, "user": None}),
+            ("older record without an actor", {"acknowledged": True}, None, None),
+            ("malformed actor", {"acknowledged": True, "acknowledged_at": "noon",
+                                 "acknowledged_by": {"uid": "0", "user": 7}}, None, None),
+            ("bool is not a UID", {"acknowledged": True, "acknowledged_by": {"uid": True}}, None, None),
+            ("actor left on an unacknowledged record", {"acknowledged": False, "acknowledged_at": fx.NOW,
+                                                         "acknowledged_by": {"uid": 1000}}, None, None),
+        ]
+        for name, fields, at, actor in cases:
+            with self.subTest(name):
+                record = {key: value for key, value in base.items()
+                          if key not in ("acknowledged_at", "acknowledged_by")}
+                record.update(fields)
+                path.write_text(json.dumps(record))
+                incident = self.view.incident(fx.INCIDENT_DISK)["incident"]
+                self.assertEqual((incident["acknowledged_at"], incident["acknowledged_by"]), (at, actor))
+        listed = {row["incident_id"]: row for row in self.view.incidents()["incidents"]}
+        self.assertIn("acknowledged_by", listed[fx.INCIDENT_DISK])
+        self.assertIsNone(listed[fx.INCIDENT_OFFLINE]["acknowledged_by"])
+
     def test_incident_detail_and_timeline(self):
         cron = self.view.incident(fx.INCIDENT_CRON)["incident"]
         old = self.view.incident(fx.INCIDENT_OLD)["incident"]

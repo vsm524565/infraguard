@@ -13,8 +13,10 @@ The Agent receiver keeps its own listener; this is a separate process.
     GET /api/v1/operator/incidents/<incident-id>
     GET /api/v1/operator/domains                 ?limit=&cursor=
     GET /api/v1/operator/domains/<domain>
+    POST /api/v1/operator/incidents/<incident-id>/acknowledge
+                                                  {"revision": "..."}
 
-Read-only: every other method is refused. Contract:
+Every other method and target is refused (405). Contract:
 docs/architecture/operator-api.md.
 """
 
@@ -37,6 +39,7 @@ from urllib.parse import parse_qs, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import domain_bridge  # noqa: E402
+import operator_actions  # noqa: E402
 import operator_view  # noqa: E402
 from operator_view import OperatorView, ViewError  # noqa: E402
 
@@ -65,6 +68,7 @@ QUERY_KEYS = {
     "domain": set(),
 }
 BRIDGE_ROUTES = {"domains", "domain"}
+ACKNOWLEDGE_RE = re.compile(re.escape(PREFIX) + r"/incidents/([^/]+)/acknowledge/?")
 
 
 def peer_uid(connection):
@@ -139,6 +143,23 @@ def error(status, code, message):
                     "error": {"code": code, "message": message}}
 
 
+def action_target(target):
+    """For a POST target: (incident ID, None) for the acknowledge action,
+    (None, refusal) for a malformed one, (None, None) for any other path
+    (refused with 405 by the caller)."""
+    if len(target) > MAX_TARGET_LENGTH:
+        return None, error(414, "invalid_request", "Request target too long.")
+    parts = urlsplit(target)
+    match = ACKNOWLEDGE_RE.fullmatch(parts.path)
+    if match is None:
+        return None, None
+    if parts.query:
+        return None, error(400, "invalid_request", "This action takes no query parameters.")
+    if not operator_view.valid_incident_id(match.group(1)):
+        return None, error(400, "invalid_request", "Incident ID must be 32 lowercase hex digits.")
+    return match.group(1), None
+
+
 class OperatorHandler(BaseHTTPRequestHandler):
 
     timeout = REQUEST_TIMEOUT
@@ -201,12 +222,13 @@ class OperatorHandler(BaseHTTPRequestHandler):
             return None, (413, f"Request body over {MAX_DISCARD_BYTES} bytes.")
         return int(value), None
 
-    def drain_body(self, length):
-        """Read and drop `length` body bytes within BODY_DEADLINE seconds
-        in total. Returns None when the whole body arrived, otherwise why
-        not ("ended early", "too slow"). Each read is a read1(), at most
-        one receive on the socket, and waits no longer than the budget
-        left, so a client trickling bytes cannot extend the deadline."""
+    def drain_body(self, length, keep=None):
+        """Read `length` body bytes within BODY_DEADLINE seconds in total,
+        dropping them, or appending them to the list `keep`. Returns None
+        when the whole body arrived, otherwise why not ("ended early",
+        "too slow"). Each read is a read1(), at most one receive on the
+        socket, and waits no longer than the budget left, so a client
+        trickling bytes cannot extend the deadline."""
         deadline = time.monotonic() + BODY_DEADLINE
         remaining = length
         try:
@@ -218,6 +240,8 @@ class OperatorHandler(BaseHTTPRequestHandler):
                 chunk = self.rfile.read1(min(remaining, 8192))
                 if not chunk:
                     return "ended early"
+                if keep is not None:
+                    keep.append(chunk)
                 remaining -= len(chunk)
         except (socket.timeout, TimeoutError):
             return "too slow"
@@ -256,9 +280,42 @@ class OperatorHandler(BaseHTTPRequestHandler):
         if not self.accept_body():
             return
         self.close_connection = True
-        self.send_body(*error(405, "method_not_allowed", "The operator API is read-only in this version."))
+        self.send_body(*error(405, "method_not_allowed",
+                              "Only GET, and POST to an incident's acknowledge action, are accepted."))
 
-    do_POST = do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = refuse
+    def do_POST(self):
+        incident_id, refusal = action_target(self.path)
+        if incident_id is None and refusal is None:
+            return self.refuse()
+        # The body is framed, bounded and read before any answer, as for
+        # every request; then the connection is closed.
+        length, framing = self.body_framing()
+        self.close_connection = True
+        if framing is None and length > operator_actions.MAX_ACTION_BYTES:
+            framing = (413, f"Request body over {operator_actions.MAX_ACTION_BYTES} bytes.")
+        if framing is not None:
+            self.send_body(*error(framing[0], "invalid_request", framing[1]))
+            return
+        chunks = []
+        problem = self.drain_body(length, keep=chunks) if length else None
+        if problem is not None:
+            self.log_error("request body %s; connection closed without an answer", problem)
+            return
+        if refusal is not None:
+            self.send_body(*refusal)
+            return
+        if self.peer is None:
+            self.send_body(*error(403, "forbidden", "The caller's user ID could not be verified."))
+            return
+        revision, refusal = operator_actions.parse_acknowledge(
+            self.headers.get("Content-Type"), b"".join(chunks))
+        if refusal is not None:
+            self.send_body(*refusal)
+            return
+        self.send_body(*operator_actions.acknowledge(
+            self.server.state_dir, incident_id, revision, self.peer))
+
+    do_PUT = do_PATCH = do_DELETE = do_HEAD = do_OPTIONS = refuse
 
 
 class OperatorServer(socketserver.UnixStreamServer):
