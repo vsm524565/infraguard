@@ -88,7 +88,7 @@ channel; the reference build's email channel is ready to bring in),
 Ansible playbooks (after the owner's Ansible course).
 
 Releases so far in this plan:
-- [ ] Master 0.4.8 (roadmap step 2, close): lab-verified, release pending owner approval. The operator API and CLI close an active or recovered incident with a reason (1–160 printable characters, kept in the record and the audit), under the alert-engine lock with a revision check; a retry with the same reason changes nothing and another reason is refused. A closed occurrence keeps its ID while active, gets no reminders, never reopens, and a newer problem after its recovery opens a new incident. The alert engine now saves each run as one unit through a durable commit record (`alerts/commit.json`), completed by the next run if interrupted, and operator writes wait (503) while one is pending; the receiver keeps change files in arrival order after a clock step back. Silence remains open.
+- [x] Master 0.4.8 (roadmap step 2, close; silence still open): released and tagged (`master-v0.4.8`, PR #38). The operator API and CLI close an active or recovered incident with a reason (1–160 printable characters, kept in the record and the audit), under the alert-engine lock with a revision check; a retry with the same reason changes nothing and another reason is refused. A closed occurrence keeps its ID while active, gets no reminders, never reopens, and a newer problem after its recovery opens a new incident. The alert engine now saves each run as one unit through a durable commit record (`alerts/commit.json`), completed by the next run if interrupted, and operator writes wait (503) while one is pending; the receiver keeps change files in arrival order after a clock step back. Silence remains open.
   - **Verified November 28, 2026** on Ubuntu 24.04.4 (.105, ext4) and AlmaLinux 10.2 (.118, XFS, SELinux Enforcing), archive SHA-256 `ae9127b9b96381d1cc5fad0cb7c1e6b09a30dbb2f44fc0c1282ae371a65c43c8`. All 23 installed-file pins matched. The operator regression and the close lab passed on both, including the installed sandbox's sync of its read-only `alerts/` directory, close outcomes (stale revision, same-reason retry, another reason, acknowledge after close, recovered close), actor and audit, the pending-save fence and its completion, and restart persistence. .118 showed zero AVC denials. Agent liveness stayed at baseline and no Telegram messages arrived. The first .118 run expected ext4 and stopped before any request; the XFS rerun passed.
   - **Verified offline:** power loss at every step of a save and of its completion, durable retirement of the commit record, change-file order after a clock step back, and malformed commit records (full offline suite, 439 tests). Open: the domain pending-directory sync (GAPS). Controlled signed ingestion and the .118 active-Agent check remain in the final end-to-end plan.
 - [x] Master 0.4.7 (roadmap step 2, acknowledgement; close and silence still open): released and tagged (`master-v0.4.7`, PR #36). The operator API and CLI acknowledge active incidents with a revision check under the alert-engine lock, persist the actor and time, and record an audit event. Close and silence remain open.
@@ -125,11 +125,11 @@ Releases so far in this plan:
 
 ## Current Milestone
 
-Step 2 of the 1.0 plan: the operator view. Acknowledgement is released; close is lab-verified (Master 0.4.8). Silence is pending.
+Step 2 of the 1.0 plan: the operator view. Acknowledgement (Master 0.4.7) and close (Master 0.4.8) are released. Silence is pending.
 
 Status: pilot, not production-ready (plain HTTP between Agent and
 Master). Released and tagged: Agent 0.3.13 (`agent-v0.3.13`), Master
-0.4.7 (`master-v0.4.7`). Findings 1–24 of the November 15 lab test are
+0.4.8 (`master-v0.4.8`). Findings 1–24 of the November 15 lab test are
 resolved or closed (14 without a code change, 17 lab-only); finding 25
 (installer cannot return a server to the default service list) is open
 with a documented workaround.
