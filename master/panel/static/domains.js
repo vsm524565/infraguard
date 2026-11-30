@@ -1,14 +1,38 @@
-// Read-only Domains list & detail views.
-// Depends strictly on the Operator API v1 client adapter (GET-only, opaque cursors).
-// "Add domain" opens the draft wizard (domain-setup.js), which only previews.
+// Domains list & detail views.
+// Observations come from the Operator API v1 client adapter (GET-only, opaque cursors).
+// "Add domain" opens the wizard (domain-setup.js). When the authenticated panel can read
+// the saved configuration (saveClient.state), configured domains that have no observation
+// yet are listed as "Awaiting first observation" rows. That overlay comes from the saved
+// configuration file, so it survives a reload; a row disappears once observations exist.
 
-export function createDomainsController({ client, el, pill, fmtTime, announce, screen, getLastDomainsHash, setLastDomainsHash, hasSetupDraft = () => false }) {
+export function createDomainsController({ client, saveClient = null, el, pill, fmtTime, announce, screen, getLastDomainsHash, setLastDomainsHash, hasSetupDraft = () => false }) {
   // Maps `${limitStr}\0${opaqueCursor}` -> previous opaque cursor (null for page 1).
   // Populated only when stepping forward via server-returned next_cursor, so a cold
   // cursor link knows its previous cursor is unknown and offers "First page" instead.
   const prevCursorMap = new Map();
   let domainSearchTerm = '';
   let pendingTabFocusId = null;
+  let savedNotice = null;      // { domain, revision, kind } shown once after a save
+
+  // Called by the wizard after saved/duplicate: the next list shows a notice and is
+  // filtered to the new domain.
+  function noteSaved({ domain, revision, kind }) {
+    savedNotice = { domain, revision, kind };
+    domainSearchTerm = domain;
+  }
+
+  function renderConfiguredRow(name, revision) {
+    return el('tr', { role: 'row', class: 'configured-row' },
+      el('td', { role: 'cell', 'data-label': 'Domain' },
+        el('strong', {}, name),
+        el('span', { class: 'subline' }, `Configured (revision ${revision}); no probe report yet`)),
+      el('td', { role: 'cell', 'data-label': 'Primary HTTPS & Freshness' },
+        el('div', { class: 'pill-row' }, pill('Awaiting first observation', 'awaiting')),
+        el('span', { class: 'subline' }, 'No HTTPS observation received yet')),
+      el('td', { role: 'cell', 'data-label': 'Endpoint issues & Open incidents' }, el('span', { class: 'muted' }, 'None')),
+      el('td', { role: 'cell', 'data-label': 'Last observation', class: 'tabular' }, el('span', { class: 'muted' }, 'Awaiting first observation'))
+    );
+  }
 
   function fmtConfigRev(rev) {
     return rev === null || rev === undefined ? 'rev unknown' : `rev ${rev}`;
@@ -128,11 +152,16 @@ export function createDomainsController({ client, el, pill, fmtTime, announce, s
 
   async function renderList(rawQuery, signal) {
     const queryDisplay = `GET /api/v1/operator/domains${rawQuery ? `?${rawQuery}` : ''}`;
-    const res = await client.getDomains({ rawQuery, signal });
+    const [res, configured] = await Promise.all([
+      client.getDomains({ rawQuery, signal }),
+      saveClient ? saveClient.state(signal) : Promise.resolve(null)
+    ]);
     if (res.status !== 200) {
       renderDomainError('Domains', queryDisplay, res.status, res.body.error, false);
       return { focusTarget: 'heading' };
     }
+    const notice = savedNotice;
+    savedNotice = null;
 
     const sp = new URLSearchParams(rawQuery);
     const limitStr = sp.has('limit') ? sp.get('limit') : (client.isFixtureMode ? '3' : '100');
@@ -150,6 +179,33 @@ export function createDomainsController({ client, el, pill, fmtTime, announce, s
     const prevCursor = hasKnownPrev ? prevCursorMap.get(cursorKey) : null;
     const isColdCursor = currentCursor !== null && !hasKnownPrev;
 
+    // Configured domains with no observation on this page. Only a complete list (first
+    // page, no next page) proves a domain has no observation at all; on a paged list it
+    // may be on another page, so it is counted instead of shown.
+    const observed = new Set(pageDomains.map(d => d.domain));
+    const config = configured && configured.kind === 'state' && configured.saving ? configured : null;
+    const unobserved = config ? config.domains.filter(name => !observed.has(name)) : [];
+    const completeList = currentCursor === null && !nextCursor;
+    const overlay = completeList ? unobserved : [];
+    const configNote = (() => {
+      if (!completeList && unobserved.length) {
+        return el('p', { class: 'muted', role: 'note' },
+          `${unobserved.length} configured domain${unobserved.length === 1 ? ' is' : 's are'} not on this page. Domains awaiting their first observation are listed when the whole list fits on one page. `,
+          el('a', { class: 'link', href: buildDomainsHash('100', null) }, 'Show 100 per page'));
+      }
+      if (configured && configured.kind !== 'state' && configured.status !== 404 && configured.code !== 'fixture') {
+        return el('p', { class: 'muted', role: 'note' }, configured.kind === 'network'
+          ? 'The saved domain configuration could not be read; only observed domains are shown.'
+          : `The saved domain configuration could not be read (HTTP ${configured.status} · ${configured.code}); only observed domains are shown.`);
+      }
+      return null;
+    })();
+    const noticeBanner = notice ? el('section', { class: 'banner info', role: 'status' }, el('div', {},
+      el('strong', {}, notice.kind === 'duplicate'
+        ? `${notice.domain} was already saved by this request (configuration revision ${notice.revision}). `
+        : `${notice.domain} saved (configuration revision ${notice.revision}). `),
+      'It is listed as Awaiting first observation until a probe reports. No crontab was changed and no notification was sent.')) : null;
+
     const heading = el('div', { class: 'heading' },
       el('div', {},
         el('p', { class: 'muted mono' }, queryDisplay),
@@ -163,14 +219,14 @@ export function createDomainsController({ client, el, pill, fmtTime, announce, s
 
     screen.removeAttribute('aria-busy');
 
-    if (pageDomains.length === 0) {
+    if (pageDomains.length === 0 && overlay.length === 0) {
       const emptyBox = el('section', { class: 'card', role: 'status' },
         el('div', { class: 'pill-row', style: 'margin-bottom:8px' }, pill('200 OK · Empty', 'open')),
         el('h2', {}, 'No domains monitored yet'),
         el('p', { class: 'muted' }, 'No domain probe observations have been published to this Master yet.'),
         currentCursor !== null ? el('a', { class: 'btn primary', href: buildDomainsHash(limitStr, null) }, 'First page') : null
       );
-      screen.replaceChildren(heading, emptyBox);
+      screen.replaceChildren(heading, noticeBanner || '', emptyBox, configNote || '');
       announce('No domains monitored yet.');
       return { focusTarget: 'heading' };
     }
@@ -195,11 +251,15 @@ export function createDomainsController({ client, el, pill, fmtTime, announce, s
     function updateVisibleRows() {
       const q = domainSearchTerm.trim().toLowerCase();
       const visible = q ? pageDomains.filter(d => d.domain.includes(q)) : pageDomains;
-      tbody.replaceChildren(...visible.map(renderDomainRow));
-      tableWrap.hidden = visible.length === 0;
-      emptyFilterNote.hidden = visible.length !== 0;
+      const visibleConfigured = q ? overlay.filter(name => name.includes(q)) : overlay;
+      tbody.replaceChildren(...visible.map(renderDomainRow),
+        ...visibleConfigured.map(name => renderConfiguredRow(name, config.revision)));
+      const shown = visible.length + visibleConfigured.length;
+      tableWrap.hidden = shown === 0;
+      emptyFilterNote.hidden = shown !== 0;
       pagerSummary.textContent =
-        `Showing ${visible.length} of ${pageDomains.length} on this page` +
+        `Showing ${shown} of ${pageDomains.length + overlay.length} on this page` +
+        (overlay.length ? ` (${overlay.length} awaiting first observation)` : '') +
         (nextCursor ? ' · More pages available' : ' · End of list');
     }
 
@@ -241,8 +301,10 @@ export function createDomainsController({ client, el, pill, fmtTime, announce, s
     updateVisibleRows();
 
     const container = el('div', { class: 'card', style: 'padding:0;overflow:hidden' }, tableWrap, emptyFilterNote, pager);
-    screen.replaceChildren(heading, controls, container);
-    announce(`Domains list loaded with ${pageDomains.length} rows.`);
+    screen.replaceChildren(heading, noticeBanner || '', controls, container, configNote || '');
+    announce(notice
+      ? `${notice.domain} saved. Domains list loaded, filtered to it.`
+      : `Domains list loaded with ${pageDomains.length + overlay.length} rows.`);
     return { focusTarget: 'heading' };
   }
 
@@ -565,5 +627,5 @@ export function createDomainsController({ client, el, pill, fmtTime, announce, s
     return { focusTarget: focusId ? { id: focusId } : 'heading' };
   }
 
-  return { renderList, renderDetail, resetPaginationMemory };
+  return { renderList, renderDetail, resetPaginationMemory, noteSaved };
 }

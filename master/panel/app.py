@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""InfraGuard Master panel web process: sign-in, the static panel and the
-operator API gateway (reads plus the domain setup preview) behind an
-authenticated server-side session. Standard library only.
+"""InfraGuard Master panel web process: sign-in, the static panel, the
+operator API gateway (reads plus the domain setup preview) and, when
+enabled, the panel-local domain setup save, behind an authenticated
+server-side session. Standard library only.
 
     app.py hash-password --credentials PATH [--username admin]
     app.py serve --config PATH
 
-Design and threat model: docs/architecture/panel-authenticated-preview.md.
+Design and threat model: docs/architecture/panel-authenticated-preview.md
+and, for the save, docs/architecture/panel-domain-save.md.
 The gateway (master/panel_gateway.py) is reached only after the session,
 origin and, for the preview, the session CSRF token have been checked.
 This module is not packaged or installed yet.
@@ -32,6 +34,7 @@ sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 
 import auth  # noqa: E402
+import domain_writes  # noqa: E402
 import panel_gateway  # noqa: E402
 
 STATIC = HERE / "static"
@@ -64,7 +67,9 @@ SECURITY_HEADERS = [
 CONFIG_KEYS = {"origin", "credentials", "tls_cert", "tls_key"}
 OPTIONAL_KEYS = {"listen": "127.0.0.1", "port": 8443,
                  "operator_socket": panel_gateway.DEFAULT_SOCKET,
-                 "idle_timeout": 1800, "session_lifetime": 12 * 3600}
+                 "idle_timeout": 1800, "session_lifetime": 12 * 3600,
+                 # Saving is off unless both trusted absolute paths are set.
+                 "domain_config": None, "domain_state_dir": None}
 
 
 class Timeout(TimeoutError):
@@ -124,6 +129,10 @@ def load_config(path):
     for key in ("idle_timeout", "session_lifetime"):
         if not isinstance(config[key], int) or config[key] < 60:
             raise ValueError(f"{path}: {key} must be a whole number of seconds, at least 60")
+    try:
+        domain_writes.check_paths(config["domain_config"], config["domain_state_dir"])
+    except ValueError as error:
+        raise ValueError(f"{path}: {error}") from None
     return config
 
 
@@ -156,7 +165,8 @@ class PanelApp:
     """Everything a request handler needs; no sockets of its own."""
 
     def __init__(self, origin, username, password_hash, gateway, sessions=None,
-                 throttle=None, allow_http_origin=False, body_deadline=BODY_DEADLINE):
+                 throttle=None, allow_http_origin=False, body_deadline=BODY_DEADLINE,
+                 writer=None):
         self.origin, self.host = parse_origin(origin, allow_http=allow_http_origin)
         self.username = username
         self.password_hash = password_hash
@@ -167,6 +177,8 @@ class PanelApp:
         self.sessions = auth.SessionStore() if sessions is None else sessions
         self.throttle = auth.LoginThrottle() if throttle is None else throttle
         self.body_deadline = body_deadline
+        # Saving stays disabled unless a configured writer is passed.
+        self.writer = domain_writes.DomainWriter() if writer is None else writer
         self.static, self.index = load_static()
 
     def check_login(self, username, password):
@@ -408,6 +420,8 @@ class PanelHandler(BaseHTTPRequestHandler):
 
         token = self.cookie_token()
         session = self.app.sessions.get(token)
+        if domain_writes.is_panel_route(path):
+            return self.panel_api(session)
         if path.startswith("/api/"):
             return self.api(session)
         if self.command not in ("GET", "HEAD"):
@@ -470,6 +484,56 @@ class PanelHandler(BaseHTTPRequestHandler):
                 return self.respond(403, b"Invalid form token.\n", "text/plain; charset=utf-8")
             self.app.sessions.revoke(token)
         self.redirect("/login", self.cleared_cookie())
+
+    # -- panel-local domain routes -----------------------------------------
+
+    def send_json(self, status, body, headers=()):
+        data = (json.dumps(body, separators=(",", ":"), sort_keys=True) + "\n").encode("utf-8")
+        self.respond(status, data, "application/json", headers)
+
+    def panel_api(self, session):
+        """GET state and POST save (domain_writes.py). The save gets the
+        preview's checks in the preview's order, all on headers: session,
+        exact Origin and Sec-Fetch-Site, the session CSRF token, then path,
+        framing, size and media type. Only then is the body read, through
+        the deadline reader. The actor is the session's user."""
+        if session is None:
+            return self.json_error(401, "unauthenticated", "Sign in to use the panel.")
+        writer = self.app.writer
+        route = self.path.split("?", 1)[0]
+        grouped = {}
+        for name, value in self.headers.items():
+            grouped.setdefault(name.lower(), []).append(value)
+        state = {"expired": False}
+        try:
+            if route == domain_writes.STATE_PATH:
+                domain_writes.check_state(self.command, self.path, grouped)
+                return self.send_json(*writer.state())
+            if route != domain_writes.SAVE_PATH:
+                raise panel_gateway.Refusal(404, "not_found", "No such panel endpoint.")
+            if self.command == "POST":
+                if not self.same_origin():
+                    return self.json_error(403, "forbidden", "The request did not come from the panel.")
+                tokens = self.header_list(CSRF_HEADER)
+                if len(tokens) != 1 or not session.csrf_matches(tokens[0]):
+                    return self.json_error(403, "csrf_failed", "The panel form token is not valid.")
+                if not writer.enabled:
+                    return self.json_error(403, "saving_disabled",
+                                           "Saving is not enabled on this Master.")
+            length = domain_writes.check_save(self.command, self.path, grouped,
+                                              frozenset({self.app.origin}))
+            read, state = self.deadline_reader()
+            raw = panel_gateway.read_request_body(read, length)
+            status, body, headers = writer.save(raw, session.username)
+        except panel_gateway.Refusal as refusal:
+            if state["expired"]:
+                return self.json_error(408, "request_timeout", "The request body did not arrive in time.")
+            allow = [("Allow", refusal.allow)] if refusal.status == 405 else []
+            return self.json_error(refusal.status, refusal.code, refusal.message, allow)
+        result = body.get("save") or {}
+        self.log_message("domain save %s for %s by %s", result.get("status", status),
+                         result.get("domain"), session.username)
+        self.send_json(status, body, headers)
 
     # -- operator API ------------------------------------------------------
 
@@ -559,7 +623,9 @@ def build_server(config, ssl_context, gateway=None, credentials=None):
     app = PanelApp(config["origin"], username, password_hash, gateway,
                    sessions=auth.SessionStore(idle_timeout=config["idle_timeout"],
                                               lifetime=config["session_lifetime"]),
-                   allow_http_origin=ssl_context is None)
+                   allow_http_origin=ssl_context is None,
+                   writer=domain_writes.DomainWriter(config["domain_config"],
+                                                     config["domain_state_dir"]))
     return PanelServer((config["listen"], config["port"]), app, ssl_context)
 
 

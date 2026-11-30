@@ -1,9 +1,23 @@
-// Add domain wizard: Domain → Check schedules → Notifications → Review (preview only).
+// Add domain wizard: Domain → Check schedules → Notifications → Review → Save.
 // The draft lives in memory for the page's lifetime, so leaving the wizard, a failed
-// preview or an error never loses edits. Nothing here saves configuration, changes a
-// crontab or sends a notification; the Review step only asks the Master to check.
+// preview or an error never loses edits. Review asks the Master to check the draft and
+// reads the configuration revision it is based on. Save is offered only for a current,
+// valid review on a panel with saving enabled; it sends that base revision, and one
+// request ID and body that are reused unchanged for every retry of an uncertain save.
+// Nothing here changes a crontab or sends a notification.
 
 import { CHECKS, PRESETS, STEPS, STEP_LABELS, draftJson, newDraft, safeText } from './domain-setup-client.js';
+import { newRequestId, saveBody } from './domain-save-client.js';
+
+// Refusals that the same request can never turn into a save. Anything else (pending,
+// busy, unavailable, a lost answer) is uncertain: Retry save resends the same request,
+// also after a new review of the same draft reads a later revision.
+const FINAL_STATUSES = [400, 401, 403, 409, 413, 415, 422];
+// Of those, the refusals the save backend itself gives. The others (sign-in, origin,
+// CSRF, saving disabled, size, media type) are the panel's, before the backend sees the
+// request, so they say nothing about an earlier try of the same request.
+const BACKEND_STATUSES = [409, 422];
+const CHECK_DOMAINS = 'An earlier try of this save was not confirmed and may have saved the domain; check Domains.';
 
 // Field paths as the preview names them in its messages ("checks.tls.schedule: ...").
 function messagesFor(errors, path) {
@@ -11,16 +25,29 @@ function messagesFor(errors, path) {
   return errors.filter(m => m.startsWith(`${path}:`) || m.startsWith(`${path}.`));
 }
 
-export function createDomainSetupController({ previewClient, el, pill, announce, screen, getLastDomainsHash }) {
+export function createDomainSetupController({ previewClient, saveClient, onSaved, el, pill, announce, screen, getLastDomainsHash }) {
   let draft = null;
   let step = 0;
-  let outcome = null;          // last preview outcome, with the draft JSON it answered
+  let outcome = null;          // last preview outcome, with the draft JSON it answered and `base` (state read)
   let pending = null;          // { controller, json } while a preview runs
   let requestSeq = 0;
+  // { requestId, json, baseRevision, body, result, final, unresolved } of the last save.
+  // `unresolved`: some try got an uncertain answer, so the domain may already be saved.
+  let attempt = null;
+  let saving = false;          // a save request is in flight (never aborted)
+  let active = false;          // the wizard route is on screen
 
   const hasDraft = () => draft !== null;
   const stepErrors = key => (outcome && outcome.kind === 'result' ? outcome.result.errors[key] : []);
   const outcomeIsCurrent = () => outcome !== null && draft !== null && outcome.json === draftJson(draft);
+  const savingEnabled = () => outcome && outcome.base && outcome.base.kind === 'state' && outcome.base.saving;
+  const canSave = () => outcomeIsCurrent() && outcome.kind === 'result' && outcome.result.valid && savingEnabled();
+  // The save attempt for the current review: same draft and same base revision. An
+  // unresolved attempt stays bound to its draft even when a new review reads a later
+  // revision (possibly its own save): Retry resends its original body and request ID,
+  // so the Master answers duplicate rather than a new ID saving the draft again.
+  const attemptForReview = () => (attempt && outcome && attempt.json === outcome.json && outcome.base
+    && (attempt.unresolved || attempt.baseRevision === outcome.base.revision) ? attempt : null);
 
   function fieldId(path) {
     return `setup-${path.replace(/[^a-z0-9_]/gi, '-')}`;
@@ -249,6 +276,106 @@ export function createDomainSetupController({ previewClient, el, pill, announce,
       el('strong', {}, o.message), el('p', {}, hint), el('p', { class: 'muted' }, 'Your draft is kept.')));
   }
 
+  // Why Save is not offered, when the review cannot base a save on the configuration.
+  function saveUnavailableNote(base) {
+    let text;
+    if (!base || base.kind === 'network') text = 'Saving is unavailable: the panel could not read the saved domain configuration. Run the preview again.';
+    else if (base.kind === 'state') text = 'Saving is not enabled on this Master. An administrator enables it in the panel configuration.';
+    else if (base.code === 'fixture') text = base.message;
+    else if (base.status === 404) text = 'Saving is not available from this page (read-only harness). Nothing can be saved here.';
+    else text = `Saving is unavailable (HTTP ${base.status} · ${base.code}): ${base.message}`;
+    return el('p', { class: 'muted setup-save-note' }, text);
+  }
+
+  function saveResultView(a) {
+    const r = a.result;
+    if (!r) return null;
+    const retry = 'Retry save resends the same request, so the Master can never save it twice.';
+    // Once a try was uncertain, a later refusal never proves that nothing was saved.
+    const nothing = a.unresolved ? CHECK_DOMAINS : 'Nothing was saved.';
+    let title; let detail; let cls = 'err';
+    if (r.kind === 'network') {
+      title = 'The panel did not receive an answer to the save.';
+      detail = `It may or may not have been saved. ${retry}`;
+    } else if (r.kind === 'invalid') {
+      title = `The panel received a save answer it does not understand (HTTP ${r.status}).`;
+      detail = `It may or may not have been saved. ${retry}`;
+    } else if (r.status === 202) {
+      cls = 'warn';
+      title = 'The Master may have saved this domain but has not confirmed it yet.';
+      detail = `${r.message} ${retry}`;
+    } else if (r.code === 'busy') {
+      cls = 'warn';
+      title = 'Another save is in progress.';
+      detail = `Try again in a moment. ${retry}`;
+    } else if (r.code === 'stale_revision') {
+      cls = 'warn';
+      title = 'The domain configuration changed since this review.';
+      detail = `This save was prepared at revision ${a.baseRevision}${r.currentRevision !== null ? `; it is now revision ${r.currentRevision}` : ''}. Review again before saving. ${nothing}`;
+    } else if (r.code === 'domain_exists') {
+      cls = 'warn';
+      title = r.message;
+      detail = 'If an earlier save of this draft went through, the domain is already listed on Domains. Nothing new was saved.';
+    } else if (r.code === 'request_reused') {
+      title = r.message;
+      detail = `Review again to start a new save. ${nothing}`;
+    } else if (r.status === 401) {
+      title = 'Your panel session has ended.';
+      detail = a.unresolved
+        ? 'An earlier try of this save was not confirmed and may have saved the domain. Sign in again (reloading this page loses the draft), then check Domains for the earlier save before starting a new one.'
+        : 'Sign in again. Reloading the panel loses this draft, so note its values first. Nothing was saved.';
+    } else if (r.status === 403) {
+      title = r.message;
+      detail = r.code === 'saving_disabled' ? nothing
+        : a.unresolved ? `Reloading the panel loses this draft and its request. ${nothing}`
+          : 'Reload the panel and try again. Nothing was saved.';
+    } else if (FINAL_STATUSES.includes(r.status)) {
+      title = r.message;
+      detail = `The request was refused. ${nothing}`;
+    } else if (r.status === 503) {
+      title = r.message;
+      detail = `Retry when the Master is available. ${retry}`;
+    } else {
+      title = r.message;
+      detail = `It may or may not have been saved. ${retry}`;
+    }
+    return el('div', { class: `banner ${cls}`, role: 'alert' }, el('div', {},
+      r.status ? el('div', { class: 'pill-row', style: 'margin-bottom:6px' }, pill(`HTTP ${r.status} · ${r.code}`, cls === 'err' ? 'critical' : 'warning')) : null,
+      el('strong', {}, title), el('p', {}, detail),
+      r.code === 'domain_exists' || (a.unresolved && r.kind === 'refused')
+        ? el('a', { class: 'btn', href: '#/domains?limit=100' }, 'Open Domains') : null));
+  }
+
+  function saveSection() {
+    if (pending || !outcomeIsCurrent() || outcome.kind !== 'result') return null;
+    if (!savingEnabled()) return saveUnavailableNote(outcome.base);
+    const a = attemptForReview();
+    if (!outcome.result.valid && !(a && a.result)) return null;
+    const base = outcome.base.revision;
+    const name = outcome.result.target ? outcome.result.target.hostnames[0] : draft.domain.trim();
+    // An unresolved retry resends the body prepared at its original revision.
+    const intro = a && a.unresolved
+      ? `Retry save resends the save of ${name} prepared at revision ${a.baseRevision}, with the same request.${a.baseRevision !== base ? ` The configuration is now revision ${base}, possibly because that save went through.` : ''} If it was saved, the Master answers that it is already saved; it is never saved twice. `
+      : `Save adds ${name} to the domain configuration reviewed at revision ${base} (it becomes revision ${base + 1}). `;
+    const n = outcome.result.notifications;
+    // A final refusal needs a new review (which clears it); an uncertain one is retried as is.
+    const button = !canSave() ? null
+      : a && a.final ? el('button', { type: 'button', class: 'primary', onClick: () => runPreview() }, 'Review again')
+        : el('button', { type: 'button', class: 'primary', disabled: saving || null, onClick: runSave },
+          saving ? 'Saving…' : (a && a.result ? 'Retry save' : 'Save domain'));
+    return el('section', { class: 'card stack-tight setup-save', 'aria-labelledby': 'setup-save-title', 'aria-busy': saving ? 'true' : null },
+      el('h2', { id: 'setup-save-title' }, 'Save'),
+      el('p', {}, intro,
+        'It changes no crontab and sends no notification. The domain shows as Awaiting first observation until a probe reports.'),
+      n && n.channel === 'telegram' ? el('div', { class: 'banner warn', role: 'note' }, el('div', {},
+        el('strong', {}, 'Telegram notifications cannot be saved yet. '),
+        'The Master refuses this save rather than dropping the notification setting. Choose "No bot" to save without notifications.',
+        el('p', {}, el('button', { type: 'button', onClick: () => go(STEPS.indexOf('notifications')) }, 'Edit notifications')))) : null,
+      saving ? el('div', { class: 'banner info', role: 'status' }, 'Saving… Keep this page open; the answer can take up to 30 seconds.') : saveResultView(a || { result: null }),
+      button ? el('div', { class: 'actions' }, button) : null
+    );
+  }
+
   function reviewStep() {
     const status = el('div', { class: 'setup-preview', 'aria-live': 'polite' });
     if (pending) {
@@ -260,11 +387,64 @@ export function createDomainSetupController({ previewClient, el, pill, announce,
     return el('div', { class: 'stack-tight' },
       el('div', { class: 'card' }, el('h2', {}, 'Draft sent for preview'), draftSummary()),
       status,
-      el('p', { class: 'muted' }, 'Preview only. Saving, scheduling and notifications are not available in this panel yet; this check changes nothing on the Master.')
+      saveSection(),
+      el('p', { class: 'muted' }, 'The preview changes nothing on the Master. Save, when offered, only adds this domain to the configuration.')
     );
   }
 
+  function focusRegion(selector) {
+    const region = screen.querySelector(selector);
+    if (region && (!document.activeElement || document.activeElement === document.body)) {
+      region.tabIndex = -1;
+      region.focus();
+    }
+  }
+
+  async function runSave() {
+    if (saving || !canSave()) return;
+    let a = attemptForReview();
+    if (a && a.final) return;          // settled: Review again first
+    if (!a) {
+      const requestId = newRequestId();
+      a = attempt = {
+        requestId, json: outcome.json, baseRevision: outcome.base.revision,
+        body: saveBody(requestId, outcome.base.revision, outcome.json), result: null, final: false, unresolved: false
+      };
+    }
+    saving = true;
+    if (active) draw(false);
+    announce('Saving the domain.');
+    let result;
+    try {
+      result = await saveClient.save(a.body);
+    } catch {
+      result = { kind: 'network' };
+    }
+    saving = false;
+    if (result.kind === 'saved' || result.kind === 'duplicate') {
+      draft = null; outcome = null; attempt = null; step = 0;
+      onSaved(result, active);
+      return;
+    }
+    a.result = result;
+    const refusal = result.kind === 'refused' && FINAL_STATUSES.includes(result.status);
+    // A panel refusal of a retry (sign-in, origin, CSRF…) never reached the backend: the
+    // earlier try stays unresolved and Retry stays, with the same request.
+    a.final = refusal && (!a.unresolved || BACKEND_STATUSES.includes(result.status));
+    if (!refusal) a.unresolved = true;
+    if (result.kind === 'refused' && result.status === 422 && outcome && outcome.json === a.json && outcome.kind === 'result') {
+      // Show the save's refusals on their steps, as a preview's would be.
+      outcome = { ...outcome, result: { ...outcome.result, valid: false, errors: { ...result.errors } } };
+    }
+    if (!active || STEPS[step] !== 'review') { announce('The save did not complete. Open Add domain to see why.'); return; }
+    draw(false);
+    focusRegion('.setup-save');
+    announce(a.unresolved && refusal ? `The save was refused. ${CHECK_DOMAINS}`
+      : a.final ? 'The save was refused. Nothing was saved.' : 'The save is not confirmed. Retry save reuses the same request.');
+  }
+
   async function runPreview() {
+    if (saving) return;
     if (pending) pending.controller.abort();
     const json = draftJson(draft);
     const controller = new AbortController();
@@ -273,26 +453,32 @@ export function createDomainSetupController({ previewClient, el, pill, announce,
     draw(false);
     announce('Checking the draft with the Master.');
     let result;
+    let base;
     try {
-      result = await previewClient.preview(draft, controller.signal);
+      // The configuration revision this review is based on is read alongside it.
+      [result, base] = await Promise.all([
+        previewClient.preview(draft, controller.signal),
+        saveClient.state(controller.signal)
+      ]);
     } catch (err) {
       if (seq === requestSeq) pending = null;
       if (err && err.name === 'AbortError') return;
       result = { kind: 'network' };
+      base = { kind: 'network' };
     }
     if (seq !== requestSeq) return;          // a newer preview or a step change won
     pending = null;
-    outcome = { ...result, json };
+    outcome = { ...result, json, base };
+    // A refused save is settled; an uncertain one is kept so a retry reuses its request.
+    if (attempt && attempt.final) attempt = null;
     if (STEPS[step] !== 'review') return;
     draw(false);
     // The pressed button was replaced; keep keyboard focus on the new answer.
-    const region = screen.querySelector('.setup-preview');
-    if (region && (!document.activeElement || document.activeElement === document.body)) {
-      region.tabIndex = -1;
-      region.focus();
-    }
+    focusRegion('.setup-preview');
     announce(result.kind === 'result'
-      ? (result.result.valid ? 'Preview finished: the draft is valid. Nothing was saved.' : 'Preview finished with problems. Nothing was saved.')
+      ? (result.result.valid
+        ? `Preview finished: the draft is valid. Nothing was saved yet.${canSave() ? ' Save is available.' : ''}`
+        : 'Preview finished with problems. Nothing was saved.')
       : 'The preview failed. Your draft is kept.');
   }
 
@@ -305,7 +491,7 @@ export function createDomainSetupController({ previewClient, el, pill, announce,
   }
 
   function go(index) {
-    if (index === step) return;
+    if (index === step || saving) return;
     if (STEPS[step] === 'review') cancelPending();
     step = index;
     draw(true);
@@ -320,10 +506,10 @@ export function createDomainSetupController({ previewClient, el, pill, announce,
       step > 0 ? el('button', { type: 'button', onClick: () => go(step - 1) }, 'Back') : null,
       key !== 'review'
         ? el('button', { type: 'submit', class: 'primary' }, step === STEPS.length - 2 ? 'Review' : 'Continue')
-        : el('button', { type: 'button', class: 'primary', disabled: pending ? true : null, onClick: () => runPreview() },
+        : el('button', { type: 'button', disabled: pending || saving ? true : null, onClick: () => runPreview() },
             outcome ? 'Run preview again' : 'Run preview'),
       el('a', { class: 'btn', href: getLastDomainsHash() }, 'Back to Domains (keep draft)'),
-      el('button', { type: 'button', class: 'danger-quiet', onClick: discard }, 'Discard draft')
+      el('button', { type: 'button', class: 'danger-quiet', disabled: saving || null, onClick: discard }, 'Discard draft')
     );
     const form = el('form', { class: 'setup-form', novalidate: 'novalidate', onSubmit: ev => { ev.preventDefault(); go(step + 1); } },
       stepSummary(key), body, actions);
@@ -332,7 +518,7 @@ export function createDomainSetupController({ previewClient, el, pill, announce,
       el('p', {}, el('a', { class: 'link', href: getLastDomainsHash() }, '← Back to Domains')),
       el('div', { class: 'heading' },
         el('div', {}, el('h1', { id: 'page-title' }, key === 'review' ? 'Review draft' : 'Add a domain'),
-          el('p', { class: 'muted mono' }, key === 'review' ? 'POST /api/v1/operator/domains/setup/preview · saves nothing' : `Step ${step + 1} of ${STEPS.length} · ${STEP_LABELS[key]}`)),
+          el('p', { class: 'muted mono' }, key === 'review' ? 'POST /api/v1/operator/domains/setup/preview · then optional Save' : `Step ${step + 1} of ${STEPS.length} · ${STEP_LABELS[key]}`)),
         previewClient.isFixtureMode ? pill('Fixture preview · synthetic answers', 'awaiting') : null),
       stepper(),
       form
@@ -346,19 +532,31 @@ export function createDomainSetupController({ previewClient, el, pill, announce,
   }
 
   function discard() {
-    if (!window.confirm('Discard this domain draft? Nothing has been saved.')) return;
+    if (saving) return;
+    const uncertain = attempt && attempt.unresolved;
+    if (!window.confirm(uncertain
+      ? 'Discard this domain draft? An earlier save was not confirmed and may still have been saved; check Domains.'
+      : 'Discard this domain draft? Nothing has been saved.')) return;
     cancelPending();
     draft = null;
     outcome = null;
+    attempt = null;
     step = 0;
     window.location.hash = getLastDomainsHash();
   }
 
   // Route entry. The route's signal is aborted when the user navigates away; a
   // running preview is then cancelled, while the draft and last answer are kept.
+  // A running save is never cancelled: its answer is still handled.
   function render(signal) {
-    if (!draft) { draft = newDraft(); step = 0; outcome = null; }
-    if (signal) signal.addEventListener('abort', () => { if (STEPS[step] === 'review') cancelPending(); }, { once: true });
+    if (!draft) { draft = newDraft(); step = 0; outcome = null; attempt = null; }
+    active = true;
+    if (signal) {
+      signal.addEventListener('abort', () => {
+        active = false;
+        if (STEPS[step] === 'review') cancelPending();
+      }, { once: true });
+    }
     draw(false);
     if (STEPS[step] === 'review' && !pending && !outcomeIsCurrent()) runPreview();
     return { focusTarget: 'heading' };

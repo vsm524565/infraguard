@@ -20,3 +20,5 @@
 | LOW | Persist panel sign-in audit records | The panel currently logs sign-in outcomes to stderr. Define structured retention and access before adding configuration writes. |
 | LOW | Define domain save journal retention and replay bounds | The backend recognizes request IDs in the last 1 MiB. Document and verify the retention policy before exposing Save in the panel. |
 | LOW | Reclaim orphaned domain configuration staging files | Recovery avoids deleting staging files it does not own. Define a bounded cleanup procedure for files left by process termination. |
+| LOW | Preserve uncertain Save Domain requests across reload | The wizard retains the exact request while the page is open. After reload, verify the domain in the list before starting another save. |
+| LOW | Show configured domains across paginated observation results | The local list overlays unobserved domains when all observations fit on one page. A paginated view needs a server-side way to distinguish unseen observations from pending domains. |

@@ -123,7 +123,8 @@ function classify(status, body) {
 // The authenticated web layer (master/panel/app.py) puts the session's CSRF token
 // in <meta name="infraguard-csrf">; the preview POST must echo it. The
 // unauthenticated local harness has no such tag and does not check it.
-function csrfHeaders() {
+// Also used by the Save client (domain-save-client.js).
+export function csrfHeaders() {
   const meta = typeof document === 'undefined' ? null : document.querySelector('meta[name="infraguard-csrf"]');
   const token = meta ? meta.getAttribute('content') : '';
   return token ? { 'X-CSRF-Token': token } : {};

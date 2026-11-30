@@ -5,6 +5,7 @@ import { createOperatorClient, REFERENCE_NOW_UTC } from './operator-client.js';
 import { createDomainsController } from './domains.js';
 import { createDomainSetupController } from './domain-setup.js';
 import { createSetupPreviewClient } from './domain-setup-client.js';
+import { createSetupSaveClient } from './domain-save-client.js';
 
 const AGENTS_PAGE_SIZE = 4;
 const INCIDENTS_PAGE_SIZE = 3;
@@ -415,16 +416,32 @@ async function renderIncidentDetail(incidentId, signal) {
 // ---------------------------------------------------------------------------
 // Domains integration & main navigation loop (with AbortController)
 // ---------------------------------------------------------------------------
+// Save and the configured-domains read exist only on the authenticated panel; in the
+// ?fixture preview and the read-only harness they answer "not available".
+const saveClient = createSetupSaveClient({ fixture: client.isFixtureMode });
+
 const domainSetup = createDomainSetupController({
   previewClient: createSetupPreviewClient({
     fixture: client.isFixtureMode, getScenario: () => client.getScenario(), nowIso: REFERENCE_NOW_UTC
   }),
+  saveClient,
+  // saved or duplicate: back to the searchable Domains list (100 per page, so the new
+  // configured row fits on one page), filtered to the new domain.
+  onSaved: (result, onWizard) => {
+    domains.noteSaved(result);
+    if (onWizard) {
+      lastDomainsHash = '#/domains?limit=100';
+      window.location.hash = lastDomainsHash;
+    } else {
+      announce(`${result.domain} saved. It is listed on Domains.`);
+    }
+  },
   el, pill, announce, screen,
   getLastDomainsHash: () => lastDomainsHash
 });
 
 const domains = createDomainsController({
-  client, el, pill, fmtTime, announce, screen,
+  client, saveClient, el, pill, fmtTime, announce, screen,
   getLastDomainsHash: () => lastDomainsHash,
   setLastDomainsHash: h => { lastDomainsHash = h; },
   hasSetupDraft: () => domainSetup.hasDraft()
