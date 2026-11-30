@@ -1,0 +1,1660 @@
+{
+ "applies": [
+  {
+   "document": {
+    "checks": [
+     "dns",
+     "https",
+     "tls"
+    ],
+    "config_revision": 1,
+    "domain": "vivekshyamm.com",
+    "endpoints": [
+     "vivekshyamm.com",
+     "www.vivekshyamm.com"
+    ],
+    "finished_at": "2026-11-25T11:50:05Z",
+    "next_slots": {
+     "dns": [
+      "2026-11-25T11:51:00Z",
+      "2026-11-25T11:52:00Z",
+      "2026-11-25T11:53:00Z"
+     ],
+     "https": [
+      "2026-11-25T11:51:00Z",
+      "2026-11-25T11:52:00Z",
+      "2026-11-25T11:53:00Z"
+     ],
+     "tls": [
+      "2026-11-25T12:50:00Z",
+      "2026-11-25T13:50:00Z",
+      "2026-11-25T14:50:00Z"
+     ]
+    },
+    "observations": [
+     {
+      "check": "dns",
+      "endpoint": "vivekshyamm.com",
+      "evidence": {
+       "addresses": [
+        "194.163.139.103"
+       ],
+       "records": {
+        "A": {
+         "answers": [
+          "194.163.139.103"
+         ],
+         "elapsed_ms": 11.2,
+         "status": "NOERROR"
+        },
+        "AAAA": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        },
+        "CNAME": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        }
+       }
+      },
+      "observed_at": "2026-11-25T11:50:05Z",
+      "outcome": "PASS",
+      "reason": "1 IPv4 and 0 IPv6 addresses",
+      "target": null
+     },
+     {
+      "check": "dns",
+      "endpoint": "www.vivekshyamm.com",
+      "evidence": {
+       "addresses": [
+        "194.163.139.103"
+       ],
+       "records": {
+        "A": {
+         "answers": [
+          "194.163.139.103"
+         ],
+         "elapsed_ms": 11.2,
+         "status": "NOERROR"
+        },
+        "AAAA": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        },
+        "CNAME": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        }
+       }
+      },
+      "observed_at": "2026-11-25T11:50:05Z",
+      "outcome": "PASS",
+      "reason": "1 IPv4 and 0 IPv6 addresses",
+      "target": null
+     },
+     {
+      "check": "https",
+      "endpoint": "vivekshyamm.com",
+      "evidence": {
+       "code": 503,
+       "expected_code": 200,
+       "expected_redirect": null,
+       "marker_found": null,
+       "redirect": null,
+       "stage": "http",
+       "timing_ms": {
+        "total": 120.5
+       },
+       "url": "https://vivekshyamm.com/"
+      },
+      "observed_at": "2026-11-25T11:50:05Z",
+      "outcome": "FAIL",
+      "reason": "Expected HTTP 200, got HTTP 503",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "https",
+      "endpoint": "www.vivekshyamm.com",
+      "evidence": {
+       "code": null,
+       "error": "curl: (60) SSL: no alternative certificate subject name matches target host name",
+       "expected_code": null,
+       "expected_redirect": null,
+       "marker_found": null,
+       "redirect": null,
+       "stage": "tls",
+       "timing_ms": {
+        "total": 120.5
+       },
+       "url": "https://www.vivekshyamm.com/"
+      },
+      "observed_at": "2026-11-25T11:50:05Z",
+      "outcome": "BLOCKED",
+      "reason": "TLS validation failed",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "tls",
+      "endpoint": "vivekshyamm.com",
+      "evidence": {
+       "days_remaining": 78,
+       "expires_at": "2027-02-11T12:50:00Z",
+       "protocol": "TLSv1.3"
+      },
+      "observed_at": "2026-11-25T11:50:05Z",
+      "outcome": "PASS",
+      "reason": "Certificate valid for 78 days",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "tls",
+      "endpoint": "www.vivekshyamm.com",
+      "evidence": {
+       "days_remaining": null,
+       "error": "verify error:num=62:hostname mismatch",
+       "expires_at": null,
+       "protocol": null
+      },
+      "observed_at": "2026-11-25T11:50:05Z",
+      "outcome": "FAIL",
+      "reason": "TLS handshake or certificate validation failed",
+      "target": "194.163.139.103"
+     }
+    ],
+    "primary_endpoint": "vivekshyamm.com",
+    "probe_label": "local",
+    "producer": {
+     "name": "infraguard-domain-probe",
+     "version": "0.2.0"
+    },
+    "schema": "infraguard.domain-observations",
+    "schema_version": 1,
+    "slot": "2026-11-25T11:50:00Z",
+    "started_at": "2026-11-25T11:50:00Z"
+   },
+   "probe_id": "local-1",
+   "received_at": 1795607420
+  },
+  {
+   "document": {
+    "checks": [
+     "dns",
+     "https",
+     "tls"
+    ],
+    "config_revision": 1,
+    "domain": "vivekshyamm.com",
+    "endpoints": [
+     "vivekshyamm.com",
+     "www.vivekshyamm.com"
+    ],
+    "finished_at": "2026-11-25T11:51:05Z",
+    "next_slots": {
+     "dns": [
+      "2026-11-25T11:52:00Z",
+      "2026-11-25T11:53:00Z",
+      "2026-11-25T11:54:00Z"
+     ],
+     "https": [
+      "2026-11-25T11:52:00Z",
+      "2026-11-25T11:53:00Z",
+      "2026-11-25T11:54:00Z"
+     ],
+     "tls": [
+      "2026-11-25T12:51:00Z",
+      "2026-11-25T13:51:00Z",
+      "2026-11-25T14:51:00Z"
+     ]
+    },
+    "observations": [
+     {
+      "check": "dns",
+      "endpoint": "vivekshyamm.com",
+      "evidence": {
+       "addresses": [
+        "194.163.139.103"
+       ],
+       "records": {
+        "A": {
+         "answers": [
+          "194.163.139.103"
+         ],
+         "elapsed_ms": 11.2,
+         "status": "NOERROR"
+        },
+        "AAAA": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        },
+        "CNAME": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        }
+       }
+      },
+      "observed_at": "2026-11-25T11:51:05Z",
+      "outcome": "PASS",
+      "reason": "1 IPv4 and 0 IPv6 addresses",
+      "target": null
+     },
+     {
+      "check": "dns",
+      "endpoint": "www.vivekshyamm.com",
+      "evidence": {
+       "addresses": [
+        "194.163.139.103"
+       ],
+       "records": {
+        "A": {
+         "answers": [
+          "194.163.139.103"
+         ],
+         "elapsed_ms": 11.2,
+         "status": "NOERROR"
+        },
+        "AAAA": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        },
+        "CNAME": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        }
+       }
+      },
+      "observed_at": "2026-11-25T11:51:05Z",
+      "outcome": "PASS",
+      "reason": "1 IPv4 and 0 IPv6 addresses",
+      "target": null
+     },
+     {
+      "check": "https",
+      "endpoint": "vivekshyamm.com",
+      "evidence": {
+       "code": 503,
+       "expected_code": 200,
+       "expected_redirect": null,
+       "marker_found": null,
+       "redirect": null,
+       "stage": "http",
+       "timing_ms": {
+        "total": 120.5
+       },
+       "url": "https://vivekshyamm.com/"
+      },
+      "observed_at": "2026-11-25T11:51:05Z",
+      "outcome": "FAIL",
+      "reason": "Expected HTTP 200, got HTTP 503",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "https",
+      "endpoint": "www.vivekshyamm.com",
+      "evidence": {
+       "code": null,
+       "error": "curl: (60) SSL: no alternative certificate subject name matches target host name",
+       "expected_code": null,
+       "expected_redirect": null,
+       "marker_found": null,
+       "redirect": null,
+       "stage": "tls",
+       "timing_ms": {
+        "total": 120.5
+       },
+       "url": "https://www.vivekshyamm.com/"
+      },
+      "observed_at": "2026-11-25T11:51:05Z",
+      "outcome": "BLOCKED",
+      "reason": "TLS validation failed",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "tls",
+      "endpoint": "vivekshyamm.com",
+      "evidence": {
+       "days_remaining": 78,
+       "expires_at": "2027-02-11T12:51:00Z",
+       "protocol": "TLSv1.3"
+      },
+      "observed_at": "2026-11-25T11:51:05Z",
+      "outcome": "PASS",
+      "reason": "Certificate valid for 78 days",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "tls",
+      "endpoint": "www.vivekshyamm.com",
+      "evidence": {
+       "days_remaining": null,
+       "error": "verify error:num=62:hostname mismatch",
+       "expires_at": null,
+       "protocol": null
+      },
+      "observed_at": "2026-11-25T11:51:05Z",
+      "outcome": "FAIL",
+      "reason": "TLS handshake or certificate validation failed",
+      "target": "194.163.139.103"
+     }
+    ],
+    "primary_endpoint": "vivekshyamm.com",
+    "probe_label": "local",
+    "producer": {
+     "name": "infraguard-domain-probe",
+     "version": "0.2.0"
+    },
+    "schema": "infraguard.domain-observations",
+    "schema_version": 1,
+    "slot": "2026-11-25T11:51:00Z",
+    "started_at": "2026-11-25T11:51:00Z"
+   },
+   "probe_id": "local-1",
+   "received_at": 1795607480
+  },
+  {
+   "document": {
+    "checks": [
+     "dns",
+     "https",
+     "tls"
+    ],
+    "config_revision": 1,
+    "domain": "vivekshyamm.com",
+    "endpoints": [
+     "vivekshyamm.com",
+     "www.vivekshyamm.com"
+    ],
+    "finished_at": "2026-11-25T11:52:05Z",
+    "next_slots": {
+     "dns": [
+      "2026-11-25T11:53:00Z",
+      "2026-11-25T11:54:00Z",
+      "2026-11-25T11:55:00Z"
+     ],
+     "https": [
+      "2026-11-25T11:53:00Z",
+      "2026-11-25T11:54:00Z",
+      "2026-11-25T11:55:00Z"
+     ],
+     "tls": [
+      "2026-11-25T12:52:00Z",
+      "2026-11-25T13:52:00Z",
+      "2026-11-25T14:52:00Z"
+     ]
+    },
+    "observations": [
+     {
+      "check": "dns",
+      "endpoint": "vivekshyamm.com",
+      "evidence": {
+       "addresses": [
+        "194.163.139.103"
+       ],
+       "records": {
+        "A": {
+         "answers": [
+          "194.163.139.103"
+         ],
+         "elapsed_ms": 11.2,
+         "status": "NOERROR"
+        },
+        "AAAA": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        },
+        "CNAME": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        }
+       }
+      },
+      "observed_at": "2026-11-25T11:52:05Z",
+      "outcome": "PASS",
+      "reason": "1 IPv4 and 0 IPv6 addresses",
+      "target": null
+     },
+     {
+      "check": "dns",
+      "endpoint": "www.vivekshyamm.com",
+      "evidence": {
+       "addresses": [
+        "194.163.139.103"
+       ],
+       "records": {
+        "A": {
+         "answers": [
+          "194.163.139.103"
+         ],
+         "elapsed_ms": 11.2,
+         "status": "NOERROR"
+        },
+        "AAAA": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        },
+        "CNAME": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        }
+       }
+      },
+      "observed_at": "2026-11-25T11:52:05Z",
+      "outcome": "PASS",
+      "reason": "1 IPv4 and 0 IPv6 addresses",
+      "target": null
+     },
+     {
+      "check": "https",
+      "endpoint": "vivekshyamm.com",
+      "evidence": {
+       "code": 503,
+       "expected_code": 200,
+       "expected_redirect": null,
+       "marker_found": null,
+       "redirect": null,
+       "stage": "http",
+       "timing_ms": {
+        "total": 120.5
+       },
+       "url": "https://vivekshyamm.com/"
+      },
+      "observed_at": "2026-11-25T11:52:05Z",
+      "outcome": "FAIL",
+      "reason": "Expected HTTP 200, got HTTP 503",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "https",
+      "endpoint": "www.vivekshyamm.com",
+      "evidence": {
+       "code": null,
+       "error": "curl: (60) SSL: no alternative certificate subject name matches target host name",
+       "expected_code": null,
+       "expected_redirect": null,
+       "marker_found": null,
+       "redirect": null,
+       "stage": "tls",
+       "timing_ms": {
+        "total": 120.5
+       },
+       "url": "https://www.vivekshyamm.com/"
+      },
+      "observed_at": "2026-11-25T11:52:05Z",
+      "outcome": "BLOCKED",
+      "reason": "TLS validation failed",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "tls",
+      "endpoint": "vivekshyamm.com",
+      "evidence": {
+       "days_remaining": 78,
+       "expires_at": "2027-02-11T12:52:00Z",
+       "protocol": "TLSv1.3"
+      },
+      "observed_at": "2026-11-25T11:52:05Z",
+      "outcome": "PASS",
+      "reason": "Certificate valid for 78 days",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "tls",
+      "endpoint": "www.vivekshyamm.com",
+      "evidence": {
+       "days_remaining": null,
+       "error": "verify error:num=62:hostname mismatch",
+       "expires_at": null,
+       "protocol": null
+      },
+      "observed_at": "2026-11-25T11:52:05Z",
+      "outcome": "FAIL",
+      "reason": "TLS handshake or certificate validation failed",
+      "target": "194.163.139.103"
+     }
+    ],
+    "primary_endpoint": "vivekshyamm.com",
+    "probe_label": "local",
+    "producer": {
+     "name": "infraguard-domain-probe",
+     "version": "0.2.0"
+    },
+    "schema": "infraguard.domain-observations",
+    "schema_version": 1,
+    "slot": "2026-11-25T11:52:00Z",
+    "started_at": "2026-11-25T11:52:00Z"
+   },
+   "probe_id": "local-1",
+   "received_at": 1795607540
+  },
+  {
+   "document": {
+    "checks": [
+     "dns",
+     "https",
+     "tls"
+    ],
+    "config_revision": 1,
+    "domain": "vivekshyamm.com",
+    "endpoints": [
+     "vivekshyamm.com",
+     "www.vivekshyamm.com"
+    ],
+    "finished_at": "2026-11-25T11:55:05Z",
+    "next_slots": {
+     "dns": [
+      "2026-11-25T11:56:00Z",
+      "2026-11-25T11:57:00Z",
+      "2026-11-25T11:58:00Z"
+     ],
+     "https": [
+      "2026-11-25T11:56:00Z",
+      "2026-11-25T11:57:00Z",
+      "2026-11-25T11:58:00Z"
+     ],
+     "tls": [
+      "2026-11-25T12:55:00Z",
+      "2026-11-25T13:55:00Z",
+      "2026-11-25T14:55:00Z"
+     ]
+    },
+    "observations": [
+     {
+      "check": "dns",
+      "endpoint": "vivekshyamm.com",
+      "evidence": {
+       "addresses": [
+        "194.163.139.103"
+       ],
+       "records": {
+        "A": {
+         "answers": [
+          "194.163.139.103"
+         ],
+         "elapsed_ms": 11.2,
+         "status": "NOERROR"
+        },
+        "AAAA": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        },
+        "CNAME": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        }
+       }
+      },
+      "observed_at": "2026-11-25T11:55:05Z",
+      "outcome": "PASS",
+      "reason": "1 IPv4 and 0 IPv6 addresses",
+      "target": null
+     },
+     {
+      "check": "dns",
+      "endpoint": "www.vivekshyamm.com",
+      "evidence": {
+       "addresses": [
+        "194.163.139.103"
+       ],
+       "records": {
+        "A": {
+         "answers": [
+          "194.163.139.103"
+         ],
+         "elapsed_ms": 11.2,
+         "status": "NOERROR"
+        },
+        "AAAA": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        },
+        "CNAME": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        }
+       }
+      },
+      "observed_at": "2026-11-25T11:55:05Z",
+      "outcome": "PASS",
+      "reason": "1 IPv4 and 0 IPv6 addresses",
+      "target": null
+     },
+     {
+      "check": "https",
+      "endpoint": "vivekshyamm.com",
+      "evidence": {
+       "code": 200,
+       "expected_code": 200,
+       "expected_redirect": null,
+       "marker_found": true,
+       "redirect": null,
+       "stage": "http",
+       "timing_ms": {
+        "total": 120.5
+       },
+       "url": "https://vivekshyamm.com/"
+      },
+      "observed_at": "2026-11-25T11:55:05Z",
+      "outcome": "PASS",
+      "reason": "HTTP 200 with the expected marker",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "https",
+      "endpoint": "www.vivekshyamm.com",
+      "evidence": {
+       "code": null,
+       "error": "curl: (60) SSL: no alternative certificate subject name matches target host name",
+       "expected_code": null,
+       "expected_redirect": null,
+       "marker_found": null,
+       "redirect": null,
+       "stage": "tls",
+       "timing_ms": {
+        "total": 120.5
+       },
+       "url": "https://www.vivekshyamm.com/"
+      },
+      "observed_at": "2026-11-25T11:55:05Z",
+      "outcome": "BLOCKED",
+      "reason": "TLS validation failed",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "tls",
+      "endpoint": "vivekshyamm.com",
+      "evidence": {
+       "days_remaining": 78,
+       "expires_at": "2027-02-11T12:55:00Z",
+       "protocol": "TLSv1.3"
+      },
+      "observed_at": "2026-11-25T11:55:05Z",
+      "outcome": "PASS",
+      "reason": "Certificate valid for 78 days",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "tls",
+      "endpoint": "www.vivekshyamm.com",
+      "evidence": {
+       "days_remaining": null,
+       "error": "verify error:num=62:hostname mismatch",
+       "expires_at": null,
+       "protocol": null
+      },
+      "observed_at": "2026-11-25T11:55:05Z",
+      "outcome": "FAIL",
+      "reason": "TLS handshake or certificate validation failed",
+      "target": "194.163.139.103"
+     }
+    ],
+    "primary_endpoint": "vivekshyamm.com",
+    "probe_label": "local",
+    "producer": {
+     "name": "infraguard-domain-probe",
+     "version": "0.2.0"
+    },
+    "schema": "infraguard.domain-observations",
+    "schema_version": 1,
+    "slot": "2026-11-25T11:55:00Z",
+    "started_at": "2026-11-25T11:55:00Z"
+   },
+   "probe_id": "local-1",
+   "received_at": 1795607720
+  },
+  {
+   "document": {
+    "checks": [
+     "dns",
+     "https",
+     "tls",
+     "registration"
+    ],
+    "config_revision": 1,
+    "domain": "vivekshyamm.com",
+    "endpoints": [
+     "vivekshyamm.com",
+     "www.vivekshyamm.com"
+    ],
+    "finished_at": "2026-11-25T11:59:05Z",
+    "next_slots": {
+     "dns": [
+      "2026-11-25T12:00:00Z",
+      "2026-11-25T12:01:00Z",
+      "2026-11-25T12:02:00Z"
+     ],
+     "https": [
+      "2026-11-25T12:00:00Z",
+      "2026-11-25T12:01:00Z",
+      "2026-11-25T12:02:00Z"
+     ],
+     "registration": [
+      "2026-11-26T11:59:00Z",
+      "2026-11-27T11:59:00Z",
+      "2026-11-28T11:59:00Z"
+     ],
+     "tls": [
+      "2026-11-25T12:59:00Z",
+      "2026-11-25T13:59:00Z",
+      "2026-11-25T14:59:00Z"
+     ]
+    },
+    "observations": [
+     {
+      "check": "dns",
+      "endpoint": "vivekshyamm.com",
+      "evidence": {
+       "addresses": [
+        "194.163.139.103"
+       ],
+       "records": {
+        "A": {
+         "answers": [
+          "194.163.139.103"
+         ],
+         "elapsed_ms": 11.2,
+         "status": "NOERROR"
+        },
+        "AAAA": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        },
+        "CNAME": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        }
+       }
+      },
+      "observed_at": "2026-11-25T11:59:05Z",
+      "outcome": "PASS",
+      "reason": "1 IPv4 and 0 IPv6 addresses",
+      "target": null
+     },
+     {
+      "check": "dns",
+      "endpoint": "www.vivekshyamm.com",
+      "evidence": {
+       "addresses": [
+        "194.163.139.103"
+       ],
+       "records": {
+        "A": {
+         "answers": [
+          "194.163.139.103"
+         ],
+         "elapsed_ms": 11.2,
+         "status": "NOERROR"
+        },
+        "AAAA": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        },
+        "CNAME": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        }
+       }
+      },
+      "observed_at": "2026-11-25T11:59:05Z",
+      "outcome": "PASS",
+      "reason": "1 IPv4 and 0 IPv6 addresses",
+      "target": null
+     },
+     {
+      "check": "https",
+      "endpoint": "vivekshyamm.com",
+      "evidence": {
+       "code": 200,
+       "expected_code": 200,
+       "expected_redirect": null,
+       "marker_found": true,
+       "redirect": null,
+       "stage": "http",
+       "timing_ms": {
+        "total": 120.5
+       },
+       "url": "https://vivekshyamm.com/"
+      },
+      "observed_at": "2026-11-25T11:59:05Z",
+      "outcome": "PASS",
+      "reason": "HTTP 200 with the expected marker",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "https",
+      "endpoint": "www.vivekshyamm.com",
+      "evidence": {
+       "code": null,
+       "error": "curl: (60) SSL: no alternative certificate subject name matches target host name",
+       "expected_code": null,
+       "expected_redirect": null,
+       "marker_found": null,
+       "redirect": null,
+       "stage": "tls",
+       "timing_ms": {
+        "total": 120.5
+       },
+       "url": "https://www.vivekshyamm.com/"
+      },
+      "observed_at": "2026-11-25T11:59:05Z",
+      "outcome": "BLOCKED",
+      "reason": "TLS validation failed",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "tls",
+      "endpoint": "vivekshyamm.com",
+      "evidence": {
+       "days_remaining": 20,
+       "expires_at": "2026-12-15T12:59:00Z",
+       "protocol": "TLSv1.3"
+      },
+      "observed_at": "2026-11-25T11:59:05Z",
+      "outcome": "WARNING",
+      "reason": "Certificate expires in 20 days",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "tls",
+      "endpoint": "www.vivekshyamm.com",
+      "evidence": {
+       "days_remaining": null,
+       "error": "verify error:num=62:hostname mismatch",
+       "expires_at": null,
+       "protocol": null
+      },
+      "observed_at": "2026-11-25T11:59:05Z",
+      "outcome": "FAIL",
+      "reason": "TLS handshake or certificate validation failed",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "registration",
+      "endpoint": "vivekshyamm.com",
+      "evidence": {
+       "days_remaining": 334,
+       "expires_at": "2027-10-26T08:31:31Z",
+       "registry_status": [
+        "client transfer prohibited"
+       ],
+       "source": "https://rdap.verisign.com/com/v1/domain/vivekshyamm.com"
+      },
+      "observed_at": "2026-11-25T11:59:05Z",
+      "outcome": "PASS",
+      "reason": "Registration valid for 334 days",
+      "target": null
+     }
+    ],
+    "primary_endpoint": "vivekshyamm.com",
+    "probe_label": "local",
+    "producer": {
+     "name": "infraguard-domain-probe",
+     "version": "0.2.0"
+    },
+    "schema": "infraguard.domain-observations",
+    "schema_version": 1,
+    "slot": "2026-11-25T11:59:00Z",
+    "started_at": "2026-11-25T11:59:00Z"
+   },
+   "probe_id": "local-1",
+   "received_at": 1795607960
+  },
+  {
+   "document": {
+    "checks": [
+     "dns",
+     "https",
+     "tls"
+    ],
+    "config_revision": 1,
+    "domain": "example.com",
+    "endpoints": [
+     "example.com",
+     "www.example.com"
+    ],
+    "finished_at": "2026-11-25T11:59:05Z",
+    "next_slots": {
+     "dns": [
+      "2026-11-25T12:00:00Z",
+      "2026-11-25T12:01:00Z",
+      "2026-11-25T12:02:00Z"
+     ],
+     "https": [
+      "2026-11-25T12:00:00Z",
+      "2026-11-25T12:01:00Z",
+      "2026-11-25T12:02:00Z"
+     ],
+     "tls": [
+      "2026-11-25T12:59:00Z",
+      "2026-11-25T13:59:00Z",
+      "2026-11-25T14:59:00Z"
+     ]
+    },
+    "observations": [
+     {
+      "check": "dns",
+      "endpoint": "example.com",
+      "evidence": {
+       "addresses": [
+        "194.163.139.103"
+       ],
+       "records": {
+        "A": {
+         "answers": [
+          "194.163.139.103"
+         ],
+         "elapsed_ms": 11.2,
+         "status": "NOERROR"
+        },
+        "AAAA": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        },
+        "CNAME": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        }
+       }
+      },
+      "observed_at": "2026-11-25T11:59:05Z",
+      "outcome": "PASS",
+      "reason": "1 IPv4 and 0 IPv6 addresses",
+      "target": null
+     },
+     {
+      "check": "dns",
+      "endpoint": "www.example.com",
+      "evidence": {
+       "addresses": [
+        "194.163.139.103"
+       ],
+       "records": {
+        "A": {
+         "answers": [
+          "194.163.139.103"
+         ],
+         "elapsed_ms": 11.2,
+         "status": "NOERROR"
+        },
+        "AAAA": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        },
+        "CNAME": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        }
+       }
+      },
+      "observed_at": "2026-11-25T11:59:05Z",
+      "outcome": "PASS",
+      "reason": "1 IPv4 and 0 IPv6 addresses",
+      "target": null
+     },
+     {
+      "check": "https",
+      "endpoint": "example.com",
+      "evidence": {
+       "code": 200,
+       "expected_code": 200,
+       "expected_redirect": null,
+       "marker_found": true,
+       "redirect": null,
+       "stage": "http",
+       "timing_ms": {
+        "total": 120.5
+       },
+       "url": "https://example.com/"
+      },
+      "observed_at": "2026-11-25T11:59:05Z",
+      "outcome": "PASS",
+      "reason": "HTTP 200 with the expected marker",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "https",
+      "endpoint": "www.example.com",
+      "evidence": {
+       "code": null,
+       "error": "curl: (60) SSL: no alternative certificate subject name matches target host name",
+       "expected_code": null,
+       "expected_redirect": null,
+       "marker_found": null,
+       "redirect": null,
+       "stage": "tls",
+       "timing_ms": {
+        "total": 120.5
+       },
+       "url": "https://www.example.com/"
+      },
+      "observed_at": "2026-11-25T11:59:05Z",
+      "outcome": "BLOCKED",
+      "reason": "TLS validation failed",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "tls",
+      "endpoint": "example.com",
+      "evidence": {
+       "days_remaining": 78,
+       "expires_at": "2027-02-11T12:59:00Z",
+       "protocol": "TLSv1.3"
+      },
+      "observed_at": "2026-11-25T11:59:05Z",
+      "outcome": "PASS",
+      "reason": "Certificate valid for 78 days",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "tls",
+      "endpoint": "www.example.com",
+      "evidence": {
+       "days_remaining": null,
+       "error": "verify error:num=62:hostname mismatch",
+       "expires_at": null,
+       "protocol": null
+      },
+      "observed_at": "2026-11-25T11:59:05Z",
+      "outcome": "FAIL",
+      "reason": "TLS handshake or certificate validation failed",
+      "target": "194.163.139.103"
+     }
+    ],
+    "primary_endpoint": "example.com",
+    "probe_label": "local",
+    "producer": {
+     "name": "infraguard-domain-probe",
+     "version": "0.2.0"
+    },
+    "schema": "infraguard.domain-observations",
+    "schema_version": 1,
+    "slot": "2026-11-25T11:59:00Z",
+    "started_at": "2026-11-25T11:59:00Z"
+   },
+   "probe_id": "local-1",
+   "received_at": 1795607960
+  },
+  {
+   "document": {
+    "checks": [
+     "dns",
+     "https",
+     "tls"
+    ],
+    "config_revision": 1,
+    "domain": "shop-down.com",
+    "endpoints": [
+     "shop-down.com",
+     "www.shop-down.com"
+    ],
+    "finished_at": "2026-11-25T11:57:05Z",
+    "next_slots": {
+     "dns": [
+      "2026-11-25T11:58:00Z",
+      "2026-11-25T11:59:00Z",
+      "2026-11-25T12:00:00Z"
+     ],
+     "https": [
+      "2026-11-25T11:58:00Z",
+      "2026-11-25T11:59:00Z",
+      "2026-11-25T12:00:00Z"
+     ],
+     "tls": [
+      "2026-11-25T12:57:00Z",
+      "2026-11-25T13:57:00Z",
+      "2026-11-25T14:57:00Z"
+     ]
+    },
+    "observations": [
+     {
+      "check": "dns",
+      "endpoint": "shop-down.com",
+      "evidence": {
+       "addresses": [
+        "194.163.139.103"
+       ],
+       "records": {
+        "A": {
+         "answers": [
+          "194.163.139.103"
+         ],
+         "elapsed_ms": 11.2,
+         "status": "NOERROR"
+        },
+        "AAAA": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        },
+        "CNAME": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        }
+       }
+      },
+      "observed_at": "2026-11-25T11:57:05Z",
+      "outcome": "PASS",
+      "reason": "1 IPv4 and 0 IPv6 addresses",
+      "target": null
+     },
+     {
+      "check": "dns",
+      "endpoint": "www.shop-down.com",
+      "evidence": {
+       "addresses": [
+        "194.163.139.103"
+       ],
+       "records": {
+        "A": {
+         "answers": [
+          "194.163.139.103"
+         ],
+         "elapsed_ms": 11.2,
+         "status": "NOERROR"
+        },
+        "AAAA": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        },
+        "CNAME": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        }
+       }
+      },
+      "observed_at": "2026-11-25T11:57:05Z",
+      "outcome": "PASS",
+      "reason": "1 IPv4 and 0 IPv6 addresses",
+      "target": null
+     },
+     {
+      "check": "https",
+      "endpoint": "shop-down.com",
+      "evidence": {
+       "code": 503,
+       "expected_code": 200,
+       "expected_redirect": null,
+       "marker_found": null,
+       "redirect": null,
+       "stage": "http",
+       "timing_ms": {
+        "total": 120.5
+       },
+       "url": "https://shop-down.com/"
+      },
+      "observed_at": "2026-11-25T11:57:05Z",
+      "outcome": "FAIL",
+      "reason": "Expected HTTP 200, got HTTP 503",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "https",
+      "endpoint": "www.shop-down.com",
+      "evidence": {
+       "code": null,
+       "error": "curl: (60) SSL: no alternative certificate subject name matches target host name",
+       "expected_code": null,
+       "expected_redirect": null,
+       "marker_found": null,
+       "redirect": null,
+       "stage": "tls",
+       "timing_ms": {
+        "total": 120.5
+       },
+       "url": "https://www.shop-down.com/"
+      },
+      "observed_at": "2026-11-25T11:57:05Z",
+      "outcome": "BLOCKED",
+      "reason": "TLS validation failed",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "tls",
+      "endpoint": "shop-down.com",
+      "evidence": {
+       "days_remaining": 78,
+       "expires_at": "2027-02-11T12:57:00Z",
+       "protocol": "TLSv1.3"
+      },
+      "observed_at": "2026-11-25T11:57:05Z",
+      "outcome": "PASS",
+      "reason": "Certificate valid for 78 days",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "tls",
+      "endpoint": "www.shop-down.com",
+      "evidence": {
+       "days_remaining": null,
+       "error": "verify error:num=62:hostname mismatch",
+       "expires_at": null,
+       "protocol": null
+      },
+      "observed_at": "2026-11-25T11:57:05Z",
+      "outcome": "FAIL",
+      "reason": "TLS handshake or certificate validation failed",
+      "target": "194.163.139.103"
+     }
+    ],
+    "primary_endpoint": "shop-down.com",
+    "probe_label": "local",
+    "producer": {
+     "name": "infraguard-domain-probe",
+     "version": "0.2.0"
+    },
+    "schema": "infraguard.domain-observations",
+    "schema_version": 1,
+    "slot": "2026-11-25T11:57:00Z",
+    "started_at": "2026-11-25T11:57:00Z"
+   },
+   "probe_id": "local-1",
+   "received_at": 1795607840
+  },
+  {
+   "document": {
+    "checks": [
+     "dns",
+     "https",
+     "tls"
+    ],
+    "config_revision": 1,
+    "domain": "shop-down.com",
+    "endpoints": [
+     "shop-down.com",
+     "www.shop-down.com"
+    ],
+    "finished_at": "2026-11-25T11:58:05Z",
+    "next_slots": {
+     "dns": [
+      "2026-11-25T11:59:00Z",
+      "2026-11-25T12:00:00Z",
+      "2026-11-25T12:01:00Z"
+     ],
+     "https": [
+      "2026-11-25T11:59:00Z",
+      "2026-11-25T12:00:00Z",
+      "2026-11-25T12:01:00Z"
+     ],
+     "tls": [
+      "2026-11-25T12:58:00Z",
+      "2026-11-25T13:58:00Z",
+      "2026-11-25T14:58:00Z"
+     ]
+    },
+    "observations": [
+     {
+      "check": "dns",
+      "endpoint": "shop-down.com",
+      "evidence": {
+       "addresses": [
+        "194.163.139.103"
+       ],
+       "records": {
+        "A": {
+         "answers": [
+          "194.163.139.103"
+         ],
+         "elapsed_ms": 11.2,
+         "status": "NOERROR"
+        },
+        "AAAA": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        },
+        "CNAME": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        }
+       }
+      },
+      "observed_at": "2026-11-25T11:58:05Z",
+      "outcome": "PASS",
+      "reason": "1 IPv4 and 0 IPv6 addresses",
+      "target": null
+     },
+     {
+      "check": "dns",
+      "endpoint": "www.shop-down.com",
+      "evidence": {
+       "addresses": [
+        "194.163.139.103"
+       ],
+       "records": {
+        "A": {
+         "answers": [
+          "194.163.139.103"
+         ],
+         "elapsed_ms": 11.2,
+         "status": "NOERROR"
+        },
+        "AAAA": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        },
+        "CNAME": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        }
+       }
+      },
+      "observed_at": "2026-11-25T11:58:05Z",
+      "outcome": "PASS",
+      "reason": "1 IPv4 and 0 IPv6 addresses",
+      "target": null
+     },
+     {
+      "check": "https",
+      "endpoint": "shop-down.com",
+      "evidence": {
+       "code": 503,
+       "expected_code": 200,
+       "expected_redirect": null,
+       "marker_found": null,
+       "redirect": null,
+       "stage": "http",
+       "timing_ms": {
+        "total": 120.5
+       },
+       "url": "https://shop-down.com/"
+      },
+      "observed_at": "2026-11-25T11:58:05Z",
+      "outcome": "FAIL",
+      "reason": "Expected HTTP 200, got HTTP 503",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "https",
+      "endpoint": "www.shop-down.com",
+      "evidence": {
+       "code": null,
+       "error": "curl: (60) SSL: no alternative certificate subject name matches target host name",
+       "expected_code": null,
+       "expected_redirect": null,
+       "marker_found": null,
+       "redirect": null,
+       "stage": "tls",
+       "timing_ms": {
+        "total": 120.5
+       },
+       "url": "https://www.shop-down.com/"
+      },
+      "observed_at": "2026-11-25T11:58:05Z",
+      "outcome": "BLOCKED",
+      "reason": "TLS validation failed",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "tls",
+      "endpoint": "shop-down.com",
+      "evidence": {
+       "days_remaining": 78,
+       "expires_at": "2027-02-11T12:58:00Z",
+       "protocol": "TLSv1.3"
+      },
+      "observed_at": "2026-11-25T11:58:05Z",
+      "outcome": "PASS",
+      "reason": "Certificate valid for 78 days",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "tls",
+      "endpoint": "www.shop-down.com",
+      "evidence": {
+       "days_remaining": null,
+       "error": "verify error:num=62:hostname mismatch",
+       "expires_at": null,
+       "protocol": null
+      },
+      "observed_at": "2026-11-25T11:58:05Z",
+      "outcome": "FAIL",
+      "reason": "TLS handshake or certificate validation failed",
+      "target": "194.163.139.103"
+     }
+    ],
+    "primary_endpoint": "shop-down.com",
+    "probe_label": "local",
+    "producer": {
+     "name": "infraguard-domain-probe",
+     "version": "0.2.0"
+    },
+    "schema": "infraguard.domain-observations",
+    "schema_version": 1,
+    "slot": "2026-11-25T11:58:00Z",
+    "started_at": "2026-11-25T11:58:00Z"
+   },
+   "probe_id": "local-1",
+   "received_at": 1795607900
+  },
+  {
+   "document": {
+    "checks": [
+     "dns",
+     "https",
+     "tls"
+    ],
+    "config_revision": 1,
+    "domain": "shop-down.com",
+    "endpoints": [
+     "shop-down.com",
+     "www.shop-down.com"
+    ],
+    "finished_at": "2026-11-25T11:59:05Z",
+    "next_slots": {
+     "dns": [
+      "2026-11-25T12:00:00Z",
+      "2026-11-25T12:01:00Z",
+      "2026-11-25T12:02:00Z"
+     ],
+     "https": [
+      "2026-11-25T12:00:00Z",
+      "2026-11-25T12:01:00Z",
+      "2026-11-25T12:02:00Z"
+     ],
+     "tls": [
+      "2026-11-25T12:59:00Z",
+      "2026-11-25T13:59:00Z",
+      "2026-11-25T14:59:00Z"
+     ]
+    },
+    "observations": [
+     {
+      "check": "dns",
+      "endpoint": "shop-down.com",
+      "evidence": {
+       "addresses": [
+        "194.163.139.103"
+       ],
+       "records": {
+        "A": {
+         "answers": [
+          "194.163.139.103"
+         ],
+         "elapsed_ms": 11.2,
+         "status": "NOERROR"
+        },
+        "AAAA": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        },
+        "CNAME": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        }
+       }
+      },
+      "observed_at": "2026-11-25T11:59:05Z",
+      "outcome": "PASS",
+      "reason": "1 IPv4 and 0 IPv6 addresses",
+      "target": null
+     },
+     {
+      "check": "dns",
+      "endpoint": "www.shop-down.com",
+      "evidence": {
+       "addresses": [
+        "194.163.139.103"
+       ],
+       "records": {
+        "A": {
+         "answers": [
+          "194.163.139.103"
+         ],
+         "elapsed_ms": 11.2,
+         "status": "NOERROR"
+        },
+        "AAAA": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        },
+        "CNAME": {
+         "answers": [],
+         "elapsed_ms": 9.8,
+         "status": "NOERROR"
+        }
+       }
+      },
+      "observed_at": "2026-11-25T11:59:05Z",
+      "outcome": "PASS",
+      "reason": "1 IPv4 and 0 IPv6 addresses",
+      "target": null
+     },
+     {
+      "check": "https",
+      "endpoint": "shop-down.com",
+      "evidence": {
+       "code": 503,
+       "expected_code": 200,
+       "expected_redirect": null,
+       "marker_found": null,
+       "redirect": null,
+       "stage": "http",
+       "timing_ms": {
+        "total": 120.5
+       },
+       "url": "https://shop-down.com/"
+      },
+      "observed_at": "2026-11-25T11:59:05Z",
+      "outcome": "FAIL",
+      "reason": "Expected HTTP 200, got HTTP 503",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "https",
+      "endpoint": "www.shop-down.com",
+      "evidence": {
+       "code": null,
+       "error": "curl: (60) SSL: no alternative certificate subject name matches target host name",
+       "expected_code": null,
+       "expected_redirect": null,
+       "marker_found": null,
+       "redirect": null,
+       "stage": "tls",
+       "timing_ms": {
+        "total": 120.5
+       },
+       "url": "https://www.shop-down.com/"
+      },
+      "observed_at": "2026-11-25T11:59:05Z",
+      "outcome": "BLOCKED",
+      "reason": "TLS validation failed",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "tls",
+      "endpoint": "shop-down.com",
+      "evidence": {
+       "days_remaining": 78,
+       "expires_at": "2027-02-11T12:59:00Z",
+       "protocol": "TLSv1.3"
+      },
+      "observed_at": "2026-11-25T11:59:05Z",
+      "outcome": "PASS",
+      "reason": "Certificate valid for 78 days",
+      "target": "194.163.139.103"
+     },
+     {
+      "check": "tls",
+      "endpoint": "www.shop-down.com",
+      "evidence": {
+       "days_remaining": null,
+       "error": "verify error:num=62:hostname mismatch",
+       "expires_at": null,
+       "protocol": null
+      },
+      "observed_at": "2026-11-25T11:59:05Z",
+      "outcome": "FAIL",
+      "reason": "TLS handshake or certificate validation failed",
+      "target": "194.163.139.103"
+     }
+    ],
+    "primary_endpoint": "shop-down.com",
+    "probe_label": "local",
+    "producer": {
+     "name": "infraguard-domain-probe",
+     "version": "0.2.0"
+    },
+    "schema": "infraguard.domain-observations",
+    "schema_version": 1,
+    "slot": "2026-11-25T11:59:00Z",
+    "started_at": "2026-11-25T11:59:00Z"
+   },
+   "probe_id": "local-1",
+   "received_at": 1795607960
+  }
+ ],
+ "description": "Probe submissions for the panel gateway tests, applied in order with master/domain-backend.sh apply. Generated from tests/domain_documents.py; the operator fixtures' clock is 2026-11-25T12:00:00Z.",
+ "expect": {
+  "example.com": {
+   "open_incidents": [],
+   "primary": "UP"
+  },
+  "shop-down.com": {
+   "open_incidents": [
+    "availability"
+   ],
+   "primary": "DOWN"
+  },
+  "vivekshyamm.com": {
+   "open_incidents": [
+    "certificate"
+   ],
+   "primary": "DEGRADED",
+   "recent_incidents": [
+    "availability"
+   ]
+  }
+ },
+ "now": "2026-11-25T12:00:00Z"
+}
