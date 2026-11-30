@@ -18,3 +18,5 @@
 | LOW | Measure operator latency during schedule previews | The operator service handles one request at a time. A preview can occupy the service for up to its dispatcher time budget. |
 | LOW | Bound total panel header-read time | The web service bounds each header receive and the complete request body. Add an overall header deadline before exposing the service beyond the local deployment. |
 | LOW | Persist panel sign-in audit records | The panel currently logs sign-in outcomes to stderr. Define structured retention and access before adding configuration writes. |
+| LOW | Define domain save journal retention and replay bounds | The backend recognizes request IDs in the last 1 MiB. Document and verify the retention policy before exposing Save in the panel. |
+| LOW | Reclaim orphaned domain configuration staging files | Recovery avoids deleting staging files it does not own. Define a bounded cleanup procedure for files left by process termination. |
