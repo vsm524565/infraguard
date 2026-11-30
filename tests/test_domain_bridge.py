@@ -399,8 +399,13 @@ class Chain(unittest.TestCase):
         stand_in.write_text(STAND_IN_PROBE)
         stand_in.chmod(0o755)
         config = probe.dir / "domains.json"
+        # http (:15) and mail_dns (:30) are off: the stand-in document has no
+        # rows for them, and the dispatcher's 10-minute grace window would
+        # otherwise schedule them at some wall-clock minutes.
         config.write_text(json.dumps({"schema": "infraguard.domain-config", "schema_version": 1,
-                                      "domains": [{"domain": DOMAIN}]}))
+                                      "domains": [{"domain": DOMAIN, "checks": {
+                                          "http": {"enabled": False},
+                                          "mail_dns": {"enabled": False}}}]}))
         env = {**probe.env, "INFRAGUARD_STATE_DIR": str(probe.dir / "state"),
                "INFRAGUARD_DOMAIN_PROBE": str(stand_in),
                "INFRAGUARD_DOMAIN_SUBMITTER": str(SUBMIT)}
