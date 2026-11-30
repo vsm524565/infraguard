@@ -120,6 +120,15 @@ function classify(status, body) {
   return { kind: 'invalid', status };
 }
 
+// The authenticated web layer (master/panel/app.py) puts the session's CSRF token
+// in <meta name="infraguard-csrf">; the preview POST must echo it. The
+// unauthenticated local harness has no such tag and does not check it.
+function csrfHeaders() {
+  const meta = typeof document === 'undefined' ? null : document.querySelector('meta[name="infraguard-csrf"]');
+  const token = meta ? meta.getAttribute('content') : '';
+  return token ? { 'X-CSRF-Token': token } : {};
+}
+
 function liveClient(baseUrl) {
   return {
     async preview(json, signal) {
@@ -131,7 +140,7 @@ function liveClient(baseUrl) {
           credentials: 'same-origin',
           cache: 'no-store',
           redirect: 'error',
-          headers: { Accept: 'application/json', 'Content-Type': 'application/json' },
+          headers: { Accept: 'application/json', 'Content-Type': 'application/json', ...csrfHeaders() },
           body: json,
           signal
         });

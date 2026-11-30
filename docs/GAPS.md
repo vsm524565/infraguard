@@ -16,5 +16,5 @@
 | LOW | Check timezone data for the setup preview | Minimal hosts without system zoneinfo cannot preview schedules. Decide whether to add an installer dependency or report a specific prerequisite error. |
 | LOW | Reject duplicate domain setup draft keys | JSON currently keeps the last value for duplicate fields. Align draft parsing with incident actions before exposing persistent setup. |
 | LOW | Measure operator latency during schedule previews | The operator service handles one request at a time. A preview can occupy the service for up to its dispatcher time budget. |
-| LOW | Bind preview POSTs to authenticated panel sessions | The panel gateway requires an exact configured Origin. The production web layer must authenticate sessions and apply its CSRF policy before forwarding a preview. |
-| LOW | Enforce the panel preview body deadline in the web layer | Require an overall read deadline at the HTTP server boundary as well as the gateway's Content-Length limit. The loopback harness is for development. |
+| LOW | Bound total panel header-read time | The web service bounds each header receive and the complete request body. Add an overall header deadline before exposing the service beyond the local deployment. |
+| LOW | Persist panel sign-in audit records | The panel currently logs sign-in outcomes to stderr. Define structured retention and access before adding configuration writes. |
