@@ -11,6 +11,10 @@ Inside the namespace:
 - /etc/hosts is replaced so rdap.verisign.com is 127.0.0.1;
 - a fixture CA signs every certificate and is the only trusted root;
 - `dig` is tests/fixtures/domain/bin/dig, answering from scenario data.
+
+A scenario runs the probe (and watch.py) directly, the dispatcher once
+on an inline config ("dispatch_config"), or the dispatcher several times
+on a saved config file ("dispatch_config_file" + "dispatch_runs").
 """
 
 import http.server
@@ -197,6 +201,28 @@ def run_dispatcher(scenario, tmp, env):
             "documents": [json.loads(p.read_text()) for p in spool]}
 
 
+def run_dispatch_sequence(scenario, tmp, env):
+    """Dispatcher runs, in order, on one saved configuration file (used
+    in place, read only) with one state directory, so claims carry over
+    between runs. A run may replace the web responses for its minute.
+    Returns, per run, the documents that run added to the spool."""
+    state = tmp / f"state-{scenario['name']}"
+    spool_dir, seen, runs = state / "domain" / "spool", set(), []
+    for step in scenario["dispatch_runs"]:
+        STATE["scenario"] = dict(scenario, responses=step.get("responses", {}))
+        result = subprocess.run([str(DISPATCH), "run", "-v",
+                                 "--config", scenario["dispatch_config_file"],
+                                 "--now", step["now"]],
+                                capture_output=True, text=True, timeout=300, check=False,
+                                env=dict(env, INFRAGUARD_STATE_DIR=str(state)))
+        added = [p for p in sorted(spool_dir.glob("[0-9]*.json")) if p.name not in seen]
+        seen.update(p.name for p in added)
+        runs.append({"now": step["now"], "rc": result.returncode, "stderr": result.stderr,
+                     "documents": [json.loads(p.read_text()) for p in added]})
+    STATE["scenario"] = scenario
+    return runs
+
+
 def main(scenarios_path, out_path):
     if not isolated():
         sys.exit("refusing to run: not inside a private network namespace")
@@ -229,6 +255,9 @@ def main(scenarios_path, out_path):
             STATE["contexts"]["default"] = cert
             STATE["contexts"][DOMAIN] = cert
             write_zone(zone, scenario)
+            if "dispatch_runs" in scenario:
+                results[scenario["name"]] = {"runs": run_dispatch_sequence(scenario, tmp, env)}
+                continue
             if "dispatch_config" in scenario:
                 results[scenario["name"]] = {"dispatch": run_dispatcher(scenario, tmp, env)}
                 continue

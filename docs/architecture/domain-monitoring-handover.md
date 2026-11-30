@@ -1,5 +1,7 @@
 # InfraGuard domain monitoring handover
 
+Complete the current local setup first. The Node.js frontend transition is deferred to deployment preparation. See the [frontend transition handover](node-frontend-handover.md) for the current baseline and Claude assignment.
+
 ## Scope
 
 Deliver public-domain monitoring for `vivekshyamm.com` and `www.vivekshyamm.com` from one local machine. Use the InfraGuard **Bash backend → Python bridge → Web UI** architecture. The apex HTTPS check drives availability. A www TLS failure, redirect observation, or registration warning is reported separately.
