@@ -17,9 +17,10 @@ The Agent receiver keeps its own listener; this is a separate process.
                                                   {"revision": "..."}
     POST /api/v1/operator/incidents/<incident-id>/close
                                                   {"revision": "...", "reason": "..."}
+    POST /api/v1/operator/domains/setup/preview  {wizard draft}; saves nothing
 
 Every other method and target is refused (405). Contract:
-docs/architecture/operator-api.md.
+docs/architecture/operator-api.md; the preview: domain-setup-api.md.
 """
 
 import errno
@@ -41,6 +42,7 @@ from urllib.parse import parse_qs, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import domain_bridge  # noqa: E402
+import domain_setup  # noqa: E402
 import operator_actions  # noqa: E402
 import operator_view  # noqa: E402
 from operator_view import OperatorView, ViewError  # noqa: E402
@@ -71,6 +73,8 @@ QUERY_KEYS = {
 }
 BRIDGE_ROUTES = {"domains", "domain"}
 ACTION_RE = re.compile(re.escape(PREFIX) + r"/incidents/([^/]+)/(acknowledge|close)/?")
+PREVIEW_RE = re.compile(re.escape(PREFIX) + r"/domains/setup/preview/?")
+PREVIEW = "preview"
 
 
 def peer_uid(connection):
@@ -140,6 +144,24 @@ def route(view, target):
         return error(failure.status, failure.code, failure.message)
 
 
+def json_media(content_type):
+    """True for application/json, optionally with charset=utf-8: the
+    rule operator_actions applies to incident actions."""
+    media, _, params = (content_type or "").partition(";")
+    return (media.strip().lower() == operator_actions.MEDIA_TYPE
+            and params.strip().lower() in ("", "charset=utf-8"))
+
+
+def preview(content_type, body):
+    """(status, body) for a domain setup preview request body. A preview
+    that ran answers 200 whether or not the draft is valid; its problems
+    are in "errors", keyed by wizard step. Nothing is saved, no crontab
+    is changed and nothing is sent (see domain_setup.preview)."""
+    if not json_media(content_type):
+        return error(415, "unsupported_media_type", "Send the body as application/json.")
+    return 200, {"api_version": operator_view.API_VERSION, **domain_setup.preview_body(body)}
+
+
 def error(status, code, message):
     return status, {"api_version": operator_view.API_VERSION,
                     "error": {"code": code, "message": message}}
@@ -147,12 +169,17 @@ def error(status, code, message):
 
 def action_target(target):
     """For a POST target: (incident ID, action, None) for an incident
-    action (acknowledge or close), (None, action, refusal) for a malformed
-    one, (None, None, None) for any other path (refused with 405 by the
-    caller). An over-long target is refused before matching."""
+    action (acknowledge or close), (None, PREVIEW, None) for the domain
+    setup preview, (None, action, refusal) for a malformed one, (None,
+    None, None) for any other path (refused with 405 by the caller). An
+    over-long target is refused before matching."""
     if len(target) > MAX_TARGET_LENGTH:
         return None, None, error(414, "invalid_request", "Request target too long.")
     parts = urlsplit(target)
+    if PREVIEW_RE.fullmatch(parts.path):
+        if parts.query:
+            return None, PREVIEW, error(400, "invalid_request", "The preview takes no query parameters.")
+        return None, PREVIEW, None
     match = ACTION_RE.fullmatch(parts.path)
     if match is None:
         return None, None, None
@@ -285,7 +312,8 @@ class OperatorHandler(BaseHTTPRequestHandler):
             return
         self.close_connection = True
         self.send_body(*error(405, "method_not_allowed",
-                              "Only GET, and POST to an incident's acknowledge or close action, are accepted."))
+                              "Only GET, and POST to an incident's acknowledge or close action "
+                              "or to the domain setup preview, are accepted."))
 
     def do_POST(self):
         incident_id, action, refusal = action_target(self.path)
@@ -293,7 +321,10 @@ class OperatorHandler(BaseHTTPRequestHandler):
             return self.refuse()
         # The body is framed, bounded (per action) and read before any
         # answer, as for every request; then the connection is closed.
-        limit = operator_actions.MAX_BODY_BYTES.get(action, operator_actions.MAX_ACTION_BYTES)
+        if action == PREVIEW:
+            limit = domain_setup.MAX_DRAFT_BYTES
+        else:
+            limit = operator_actions.MAX_BODY_BYTES.get(action, operator_actions.MAX_ACTION_BYTES)
         length, framing = self.body_framing()
         self.close_connection = True
         if framing is None and length > limit:
@@ -313,6 +344,9 @@ class OperatorHandler(BaseHTTPRequestHandler):
             self.send_body(*error(403, "forbidden", "The caller's user ID could not be verified."))
             return
         content_type, body = self.headers.get("Content-Type"), b"".join(chunks)
+        if action == PREVIEW:
+            self.send_body(*preview(content_type, body))
+            return
         if action == "close":
             parsed, refusal = operator_actions.parse_close(content_type, body)
             if refusal is not None:

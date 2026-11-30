@@ -13,3 +13,6 @@
 | MEDIUM | Sync domain notification removal before retiring the alert journal | The pending directory sits outside alerts/ and is skipped by the current sync pass. A power loss can restore an already queued or delivered notification. |
 | LOW | Harden malformed alert journal diagnostics | Validate unexpected severity types and numeric timestamps before recovery so malformed entries get the normal refusal diagnostic. |
 | LOW | Preview rejects schedules with no run in 100 days | Valid sparse schedules, such as February 29, may be refused when their next run is beyond the dispatcher preview horizon. |
+| LOW | Check timezone data for the setup preview | Minimal hosts without system zoneinfo cannot preview schedules. Decide whether to add an installer dependency or report a specific prerequisite error. |
+| LOW | Reject duplicate domain setup draft keys | JSON currently keeps the last value for duplicate fields. Align draft parsing with incident actions before exposing persistent setup. |
+| LOW | Measure operator latency during schedule previews | The operator service handles one request at a time. A preview can occupy the service for up to its dispatcher time budget. |

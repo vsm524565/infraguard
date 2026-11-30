@@ -2,7 +2,7 @@
 
 [`master/domain_setup.py`](../../master/domain_setup.py) checks a draft from the [Add domain wizard](domain-monitoring-ui.md#add-domain-setup) before anything is saved. It normalizes the draft to an `infraguard.domain-config` v1 document and asks the [dispatcher](domain-dispatch.md) to judge it with the same rules it dispatches with. Python does not reimplement cron or timezone handling.
 
-The preview saves nothing. It does not change a crontab, send to Telegram, or touch `/etc/infraguard` or the state directory. Mounting it on an operator route, saving, and audit belong to the management stage.
+The preview saves nothing. It does not change a crontab, send to Telegram, or touch `/etc/infraguard` or the state directory. It is served on the operator API as [`POST /api/v1/operator/domains/setup/preview`](#operator-route). Saving, applying cron and audit belong to the management stage.
 
 ```mermaid
 flowchart LR
@@ -84,15 +84,57 @@ domain_setup.preview(draft_dict, now=None)        # now: epoch seconds, for test
 domain_setup.preview_body(raw_bytes, now=None)    # refuses > 16384 bytes before parsing
 ```
 
+## Operator route
+
+```
+POST /api/v1/operator/domains/setup/preview
+Content-Type: application/json
+
+{"domain": "example.com", "timezone": "Europe/London", "checks": {...}, "notifications": {...}}
+```
+
+The route is on the Master-local [operator API](operator-api.md) socket, so only members of `infraguard-operator` can reach it. It reuses that API's request handling: the body is framed and bounded before it is read, and the caller's user ID must be verified (`SO_PEERCRED`).
+
+| Request | Answer |
+|---|---|
+| Draft previewed, valid or not | `200` with `api_version` and the [result](#result) keys. Draft problems are in `errors`, keyed by step. Dispatcher timeouts and failures are `review` errors. |
+| Body that is not JSON or not an object | `200`, `valid: false`, a `review` error. |
+| `Content-Length` over 16384 bytes | `413 invalid_request`. The body is not read and the preview does not run. |
+| Chunked body, repeated or malformed `Content-Length` | `400 invalid_request`, as for every operator request. |
+| Media type other than `application/json` (optionally `; charset=utf-8`) | `415 unsupported_media_type`. |
+| Query string | `400 invalid_request`. |
+| Caller's user ID cannot be verified | `403 forbidden`. |
+| `PUT`, `PATCH`, `DELETE` | `405 method_not_allowed`. |
+
+A trailing slash is accepted. The connection is closed after each answer, as for incident actions. The route only previews: it writes nothing under the state directory or `/etc/infraguard`, runs no crontab, and sends no notification. The operator service already runs with a private `/tmp` (`PrivateTmp=true`), where the scratch directory is created and removed.
+
+The operator API answers one request at a time, so a slow preview (at most 15 seconds) delays other operator requests until it finishes.
+
+## Packaging
+
+The Master package installs the preview and the dispatcher at the same relative paths as the repository, so `DISPATCH` resolves without configuration:
+
+```
+/usr/local/lib/infraguard-master/master/domain_setup.py
+/usr/local/lib/infraguard-master/domain-monitor/domain-dispatch.sh   (0755)
+/usr/local/lib/infraguard-master/domain-monitor/schedule.sh          (sourced)
+/usr/local/lib/infraguard-master/domain-monitor/spool.sh             (sourced)
+```
+
+The probe, the submitter and the probe installer are not shipped: the preview runs only `next` and `validate`. The dispatcher needs `jq` and `flock`, which the Master installer already installs when missing, and `date`, `timeout` and `stat` from coreutils. Zone names are checked against `/usr/share/zoneinfo` (tzdata).
+
 ## Tests
 
 ```bash
 python3 -m unittest tests.test_domain_setup -v
+python3 -m unittest tests.test_operator_domains.SetupPreview -v
+python3 -m unittest tests.test_domain_bridge.Packaging -v
 ```
 
-The tests use the real dispatcher with a fixed clock. Stand-in scripts cover timeout (including a grandchild process), malformed output, unexpected exits and refusal mapping.
+The module tests use the real dispatcher with a fixed clock. Stand-in scripts cover timeout (including a grandchild process), malformed output, unexpected exits and refusal mapping. The route tests run a real operator server and check that the state directory is unchanged, that the scratch directory is removed, and that no `crontab`, `curl`, `systemctl` or `logger` runs. The packaging tests build the Master package in a scratch tree, unpack it, and run the preview from the unpacked layout.
 
 ## Known limits
 
 - The `.com`-only rule and the 100-day horizon come from the dispatcher. A schedule whose next run is more than 100 days away, such as 29 February, is refused.
-- The dispatcher path assumes the repository layout. The Master package does not yet install `domain-monitor/`. Packaging must place it, or set `DISPATCH`, before the route is mounted.
+- A host without tzdata refuses every zone, including `UTC`, as an unknown zone. The Master installer does not install tzdata.
+- A member name given twice in the draft is not refused; the last value is used.

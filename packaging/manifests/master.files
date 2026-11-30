@@ -14,6 +14,10 @@ master/domain_bridge.py
 master/domain_contract.py
 master/domain-backend.sh
 master/domain-probes.sh
+master/domain_setup.py
+domain-monitor/domain-dispatch.sh
+domain-monitor/schedule.sh
+domain-monitor/spool.sh
 master/operator_view.py
 master/operator_api.py
 master/operator_actions.py
