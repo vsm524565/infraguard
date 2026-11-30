@@ -12,3 +12,4 @@
 | LOW | Decompose the alert engine | The module is 1,164 lines at close revision 2. Separate source ingestion, incident transitions and notification delivery in a dedicated refactor with behavior coverage. |
 | MEDIUM | Sync domain notification removal before retiring the alert journal | The pending directory sits outside alerts/ and is skipped by the current sync pass. A power loss can restore an already queued or delivered notification. |
 | LOW | Harden malformed alert journal diagnostics | Validate unexpected severity types and numeric timestamps before recovery so malformed entries get the normal refusal diagnostic. |
+| LOW | Preview rejects schedules with no run in 100 days | Valid sparse schedules, such as February 29, may be refused when their next run is beyond the dispatcher preview horizon. |

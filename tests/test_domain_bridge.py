@@ -306,11 +306,15 @@ class Reads(unittest.TestCase):
 
 
 class Packaging(unittest.TestCase):
-    def test_master_package_ships_every_domain_program(self):
+    def test_master_package_ships_every_integrated_domain_program(self):
         manifest = (ROOT / "packaging" / "manifests" / "master.files").read_text().splitlines()
         for path in sorted((ROOT / "master").glob("domain*")):
             with self.subTest(path.name):
-                self.assertIn(f"master/{path.name}", manifest)
+                # The setup preview has no mounted route or installed dispatcher yet.
+                if path.name == "domain_setup.py":
+                    self.assertNotIn(f"master/{path.name}", manifest)
+                else:
+                    self.assertIn(f"master/{path.name}", manifest)
 
 STAND_IN_PROBE = f"""#!/usr/bin/env python3
 # Prints a contract-valid document for the --slot and --checks it is given.
