@@ -1,4 +1,6 @@
 """Save a new domain (create only). Design: docs/architecture/domain-setup-save.md.
+Editing a saved domain (domain_setup_update.py) shares _transaction and
+_commit, so both serialize on the same lock and journal.
 
     save(draft, *, config_path, state_dir, actor, request_id,
          expected_revision, now=None) -> result
@@ -385,6 +387,14 @@ def save(draft, *, config_path, state_dir, actor, request_id, expected_revision,
         return _result("invalid", errors, domain=domain)
 
     now = time.time() if now is None else now
+    return _transaction(state_dir, config_path, now, domain, lambda journal, records: _locked(
+        journal, records, preview, config_path, actor, request_id, expected_revision, now, errors))
+
+
+def _transaction(state_dir, config_path, now, name, body):
+    """body(journal, records) with the shared save lock held and any open
+    intent resolved first. Create and update both run here, so they
+    serialize on one lock and one journal."""
     try:
         lock = os.open(state_dir / LOCK_FILE,
                        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
@@ -398,64 +408,71 @@ def save(draft, *, config_path, state_dir, actor, request_id, expected_revision,
             return _refuse("unavailable", "state_unavailable", "The save lock cannot be taken.")
         if not locked:
             return _refuse("busy", "busy", "Another save is in progress; try again shortly.")
-        return _locked(preview, config_path, state_dir, actor, request_id,
-                       expected_revision, now, errors)
+        try:
+            journal = _open_journal(state_dir)
+        except OSError as error:
+            log_error(f"audit journal cannot be opened: {error}")
+            return _refuse("unavailable", "audit_unavailable",
+                           "The audit journal cannot be opened.")
+        try:
+            try:
+                records = _recover(journal, config_path, now)
+            except Unconfirmed as error:
+                log_error(f"an earlier save is visible but not yet durable: {error}")
+                return _refuse("pending", "commit_unconfirmed",
+                               "An earlier save could not be confirmed yet. "
+                               "Retry with the same request ID.", domain=name, audit="pending")
+            except (OSError, ValueError) as error:
+                log_error(f"an earlier save cannot be resolved: {error}")
+                return _refuse("unavailable", "audit_unavailable",
+                               "An earlier save cannot be resolved; "
+                               "the audit journal needs attention.")
+            return body(journal, records)
+        finally:
+            os.close(journal)
     finally:
         os.close(lock)   # releases the lock
 
 
-def _locked(preview, config_path, state_dir, actor, request_id, expected_revision, now, errors):
+def _locked(journal, records, preview, config_path, actor, request_id, expected_revision,
+            now, errors):
     entry = preview["config"]["domains"][0]
     name = entry["domain"]
     digest = _draft_digest(preview)
+    earlier = _previous(records, request_id)
+    if earlier and "op" in earlier:
+        # Used by another operation (an update): never a create's retry.
+        return _refuse("conflict", "request_reused",
+                       "This request ID was already used for a different save.", domain=name)
+    if earlier and earlier["event"] == "committed":
+        if earlier.get("digest") == digest and earlier.get("actor") == actor:
+            return _result("duplicate", domain=name, revision=earlier.get("to_revision"),
+                           audit="recorded")
+        return _refuse("conflict", "request_reused",
+                       "This request ID was already used for a different save.", domain=name)
+
     try:
-        journal = _open_journal(state_dir)
+        data = _read_config(config_path)
     except OSError as error:
-        log_error(f"audit journal cannot be opened: {error}")
-        return _refuse("unavailable", "audit_unavailable", "The audit journal cannot be opened.")
-    try:
-        try:
-            records = _recover(journal, config_path, now)
-        except Unconfirmed as error:
-            log_error(f"an earlier save is visible but not yet durable: {error}")
-            return _refuse("pending", "commit_unconfirmed",
-                           "An earlier save could not be confirmed yet. "
-                           "Retry with the same request ID.", domain=name, audit="pending")
-        except (OSError, ValueError) as error:
-            log_error(f"an earlier save cannot be resolved: {error}")
-            return _refuse("unavailable", "audit_unavailable",
-                           "An earlier save cannot be resolved; the audit journal needs attention.")
-
-        earlier = _previous(records, request_id)
-        if earlier and earlier["event"] == "committed":
-            if earlier.get("digest") == digest and earlier.get("actor") == actor:
-                return _result("duplicate", domain=name, revision=earlier.get("to_revision"),
-                               audit="recorded")
-            return _refuse("conflict", "request_reused",
-                           "This request ID was already used for a different save.", domain=name)
-
-        try:
-            data = _read_config(config_path)
-        except OSError as error:
-            log_error(f"configuration cannot be read: {error}")
-            return _refuse("unavailable", "config_unreadable",
-                           "The saved domain configuration cannot be read.")
-        config, refusal = _merge(data, entry, preview["config"]["timezone"],
-                                 expected_revision, errors)
-        if refusal:
-            return refusal
-        body = (json.dumps(config, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
-        if len(body) > MAX_CONFIG_BYTES:
-            errors.add("review", f"The configuration would exceed {MAX_CONFIG_BYTES} bytes.")
-            return _result("invalid", errors, domain=name, current_revision=expected_revision)
-        return _commit(journal, config_path, body, config["revision"], actor, request_id,
-                       digest, name, expected_revision, now, errors)
-    finally:
-        os.close(journal)
+        log_error(f"configuration cannot be read: {error}")
+        return _refuse("unavailable", "config_unreadable",
+                       "The saved domain configuration cannot be read.")
+    config, refusal = _merge(data, entry, preview["config"]["timezone"],
+                             expected_revision, errors)
+    if refusal:
+        return refusal
+    body = (json.dumps(config, indent=2, ensure_ascii=True) + "\n").encode("utf-8")
+    if len(body) > MAX_CONFIG_BYTES:
+        errors.add("review", f"The configuration would exceed {MAX_CONFIG_BYTES} bytes.")
+        return _result("invalid", errors, domain=name, current_revision=expected_revision)
+    return _commit(journal, config_path, body, config["revision"], actor, request_id,
+                   digest, name, expected_revision, now, errors)
 
 
 def _commit(journal, config_path, body, revision, actor, request_id, digest, name,
-            from_revision, now, errors):
+            from_revision, now, errors, op=None):
+    """Write, check, record intent, replace, record committed. op names a
+    non-create operation in both records; a create's records have none."""
     try:
         temp = _write_temp(config_path, body)
     except OSError as error:
@@ -470,6 +487,8 @@ def _commit(journal, config_path, body, revision, actor, request_id, digest, nam
                   "actor": actor, "domain": name, "digest": digest,
                   "from_revision": from_revision, "to_revision": revision,
                   "config_sha256": _sha256(body)}
+        if op is not None:
+            intent["op"] = op
         try:
             _append(journal, intent)
         except OSError as error:

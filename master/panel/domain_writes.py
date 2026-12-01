@@ -3,10 +3,12 @@ Design: docs/architecture/panel-domain-save.md.
 
     GET  /api/v1/panel/domains/setup/state   revision + configured domain names
     POST /api/v1/panel/domains/setup/save    {request_id, expected_revision, draft}
+    GET  /api/v1/panel/domains/setup/entry/<domain>   one saved entry, for editing
+    POST /api/v1/panel/domains/setup/update  {request_id, expected_revision, domain, draft}
 
 These routes are served by the authenticated panel process itself (app.py),
 not forwarded to the operator socket: the save calls
-domain_setup_save.save() directly so that the audit actor is the signed-in
+domain_setup_save.save() (and the edit domain_setup_update.update()) directly so that the audit actor is the signed-in
 panel user (from the server-side session), never a field of the request.
 The preview stays on the operator socket.
 
@@ -27,13 +29,17 @@ sys.path.insert(0, str(HERE.parent))
 
 import domain_setup  # noqa: E402
 import domain_setup_save  # noqa: E402
+import domain_setup_update  # noqa: E402
 from panel_gateway import (  # noqa: E402
     API_VERSION, Refusal, check_framing, error_body, json_media)
 
 PANEL_PREFIX = "/api/v1/panel"
 SAVE_PATH = PANEL_PREFIX + "/domains/setup/save"
 STATE_PATH = PANEL_PREFIX + "/domains/setup/state"
+ENTRY_PREFIX = PANEL_PREFIX + "/domains/setup/entry/"
+UPDATE_PATH = PANEL_PREFIX + "/domains/setup/update"
 ENVELOPE_KEYS = {"request_id", "expected_revision", "draft"}
+UPDATE_KEYS = ENVELOPE_KEYS | {"domain"}
 # The draft itself is limited to domain_setup.MAX_DRAFT_BYTES (as for the
 # preview); the envelope adds a request ID and a revision.
 MAX_SAVE_BYTES = domain_setup.MAX_DRAFT_BYTES + 1024
@@ -93,15 +99,31 @@ def check_state(method, target, headers):
     check_framing(headers)
 
 
-def check_save(method, target, headers, origins):
-    """Body length of an accepted save request; the same rules as the
-    preview (panel_gateway.check_preview) with this path and size."""
+def check_entry(method, target, headers):
+    """The domain named by an entry read target, or Refusal."""
+    if method != "GET":
+        raise Refusal(405, "method_not_allowed", "The saved domain entry accepts GET only.",
+                      allow="GET")
+    if len(target) > MAX_TARGET_LENGTH:
+        raise Refusal(414, "invalid_request", "Request target too long.")
+    domain = target[len(ENTRY_PREFIX):] if target.startswith(ENTRY_PREFIX) else ""
+    if not domain_setup.DOMAIN_RE.fullmatch(domain):
+        raise Refusal(400, "invalid_request",
+                      "The entry path names one saved domain and takes no query parameters.")
+    check_framing(headers)
+    return domain
+
+
+def check_save(method, target, headers, origins, path=SAVE_PATH):
+    """Body length of an accepted save (or update, by path) request; the
+    same rules as the preview (panel_gateway.check_preview) with this path
+    and size."""
     if method != "POST":
         raise Refusal(405, "method_not_allowed", "The domain setup save accepts POST only.",
                       allow="POST")
     if len(target) > MAX_TARGET_LENGTH:
         raise Refusal(414, "invalid_request", "Request target too long.")
-    if target != SAVE_PATH:
+    if target != path:
         raise Refusal(400, "invalid_request", "The save takes no query parameters.")
     origin = headers.get("origin") or []
     if len(origin) != 1 or origin[0] not in origins:
@@ -138,14 +160,31 @@ def _no_duplicates(pairs):
 def parse_save(raw):
     """(draft, request_id, expected_revision) from the body bytes, or
     Refusal(400). Unknown keys, including any actor, are refused."""
+    body = _envelope(raw, ENVELOPE_KEYS, "request_id, expected_revision and draft")
+    return _common(body)
+
+
+def parse_update(raw):
+    """(draft, request_id, expected_revision, domain), as parse_save."""
+    body = _envelope(raw, UPDATE_KEYS, "request_id, expected_revision, domain and draft")
+    domain = body["domain"]
+    if not isinstance(domain, str) or not domain_setup.DOMAIN_RE.fullmatch(domain):
+        raise Refusal(400, "invalid_request", "domain: the saved domain name, such as example.com.")
+    return (*_common(body), domain)
+
+
+def _envelope(raw, keys, names):
     try:
         body = json.loads(raw.decode("utf-8"), object_pairs_hook=_no_duplicates)
     except (UnicodeDecodeError, ValueError, RecursionError):
         raise Refusal(400, "invalid_request",
                       "The body must be one JSON object without duplicate keys.") from None
-    if not isinstance(body, dict) or set(body) != ENVELOPE_KEYS:
-        raise Refusal(400, "invalid_request",
-                      "The body must have exactly request_id, expected_revision and draft.")
+    if not isinstance(body, dict) or set(body) != keys:
+        raise Refusal(400, "invalid_request", f"The body must have exactly {names}.")
+    return body
+
+
+def _common(body):
     request_id, revision, draft = body["request_id"], body["expected_revision"], body["draft"]
     if not isinstance(request_id, str) or not domain_setup_save.REQUEST_ID_RE.fullmatch(request_id):
         raise Refusal(400, "invalid_request", "request_id: 16-64 letters, digits, - or _.")
@@ -219,6 +258,39 @@ class DomainWriter:
             return 500, error_body("save_failed", "The save did not finish. Retry with the "
                                    "same request; the Master resolves it safely."), []
         return answer(result)
+
+    def entry(self, domain):
+        """(status, body): one coherent read of a saved entry for editing.
+        The marker text is never returned, only whether one is set."""
+        if not self.enabled:
+            return 403, error_body("saving_disabled", "Saving is not enabled on this Master.")
+        code, snapshot = domain_setup_update.snapshot(self.config_path, domain)
+        if code == "domain_missing":
+            return 404, error_body("domain_missing", f"{domain} is not monitored.")
+        if code != "ok":
+            return 503, error_body("config_unreadable",
+                                   "The saved domain configuration cannot be read.")
+        return 200, {"api_version": API_VERSION, **snapshot}
+
+    def update(self, raw, username):
+        """(status, body, extra headers) for an accepted edit body; the
+        actor is the session's user, as for save."""
+        if not self.enabled:
+            return 403, error_body("saving_disabled", "Saving is not enabled on this Master."), []
+        draft, request_id, revision, domain = parse_update(raw)
+        actor = {"user": username, "uid": None, "via": "panel"}
+        try:
+            result = domain_setup_update.update(
+                draft, domain=domain, config_path=self.config_path, state_dir=self.state_dir,
+                actor=actor, request_id=request_id, expected_revision=revision)
+        except Exception as error:  # noqa: BLE001 - answered, never a dropped connection
+            domain_setup_save.log_error(f"panel update raised {type(error).__name__}: {error}")
+            return 500, error_body("save_failed", "The save did not finish. Retry with the "
+                                   "same request; the Master resolves it safely."), []
+        status, body, headers = answer(result)
+        if result["code"] == "domain_missing":
+            status = 404
+        return status, body, headers
 
 
 def answer(result):

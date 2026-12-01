@@ -318,11 +318,7 @@ class Packaging(unittest.TestCase):
         manifest = self.manifest()
         for path in sorted((ROOT / "master").glob("domain*")):
             with self.subTest(path.name):
-                if path.name == "domain_setup_save.py":
-                    # The create-only backend ships when its operator route is integrated.
-                    self.assertNotIn(f"master/{path.name}", manifest)
-                else:
-                    self.assertIn(f"master/{path.name}", manifest)
+                self.assertIn(f"master/{path.name}", manifest)
 
     def test_master_package_ships_the_dispatcher_and_what_it_sources(self):
         # domain_setup runs the dispatcher, which sources these at start.

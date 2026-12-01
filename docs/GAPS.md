@@ -22,3 +22,7 @@
 | LOW | Reclaim orphaned domain configuration staging files | Recovery avoids deleting staging files it does not own. Define a bounded cleanup procedure for files left by process termination. |
 | LOW | Preserve uncertain Save Domain requests across reload | The wizard retains the exact request while the page is open. After reload, verify the domain in the list before starting another save. |
 | LOW | Show configured domains across paginated observation results | The local list overlays unobserved domains when all observations fit on one page. A paginated view needs a server-side way to distinguish unseen observations from pending domains. |
+| LOW | Bound domain edit request-ID replay like create | Update retries are matched within the journal's last 1 MiB (`JOURNAL_TAIL`), as for create. An older request ID is no longer recognized; covered by the journal retention follow-up above. |
+| LOW | Keep hand formatting of edited domain configuration | An edit rewrites the file with two-space indentation and ASCII escapes. Values, key order and absent keys are preserved; whitespace and escape style are not. |
+| LOW | Distinguish edit failures in the panel 500 body | An unexpected update exception answers `save_failed`, the same code as create. Consider `update_failed` once the UI needs to tell them apart. |
+| LOW | Move panel domain routing out of app.py | `master/panel/app.py` is about 680 lines. Move `panel_api` routing into `domain_writes.py` in a dedicated refactor. |

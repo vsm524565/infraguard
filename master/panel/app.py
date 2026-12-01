@@ -492,7 +492,7 @@ class PanelHandler(BaseHTTPRequestHandler):
         self.respond(status, data, "application/json", headers)
 
     def panel_api(self, session):
-        """GET state and POST save (domain_writes.py). The save gets the
+        """GET state and entry, POST save and update (domain_writes.py). The save gets the
         preview's checks in the preview's order, all on headers: session,
         exact Origin and Sec-Fetch-Site, the session CSRF token, then path,
         framing, size and media type. Only then is the body read, through
@@ -509,7 +509,10 @@ class PanelHandler(BaseHTTPRequestHandler):
             if route == domain_writes.STATE_PATH:
                 domain_writes.check_state(self.command, self.path, grouped)
                 return self.send_json(*writer.state())
-            if route != domain_writes.SAVE_PATH:
+            if route.startswith(domain_writes.ENTRY_PREFIX):
+                domain = domain_writes.check_entry(self.command, self.path, grouped)
+                return self.send_json(*writer.entry(domain))
+            if route not in (domain_writes.SAVE_PATH, domain_writes.UPDATE_PATH):
                 raise panel_gateway.Refusal(404, "not_found", "No such panel endpoint.")
             if self.command == "POST":
                 if not self.same_origin():
@@ -521,17 +524,18 @@ class PanelHandler(BaseHTTPRequestHandler):
                     return self.json_error(403, "saving_disabled",
                                            "Saving is not enabled on this Master.")
             length = domain_writes.check_save(self.command, self.path, grouped,
-                                              frozenset({self.app.origin}))
+                                              frozenset({self.app.origin}), path=route)
             read, state = self.deadline_reader()
             raw = panel_gateway.read_request_body(read, length)
-            status, body, headers = writer.save(raw, session.username)
+            verb = "save" if route == domain_writes.SAVE_PATH else "update"
+            status, body, headers = getattr(writer, verb)(raw, session.username)
         except panel_gateway.Refusal as refusal:
             if state["expired"]:
                 return self.json_error(408, "request_timeout", "The request body did not arrive in time.")
             allow = [("Allow", refusal.allow)] if refusal.status == 405 else []
             return self.json_error(refusal.status, refusal.code, refusal.message, allow)
         result = body.get("save") or {}
-        self.log_message("domain save %s for %s by %s", result.get("status", status),
+        self.log_message("domain %s %s for %s by %s", verb, result.get("status", status),
                          result.get("domain"), session.username)
         self.send_json(status, body, headers)
 
