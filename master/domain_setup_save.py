@@ -111,10 +111,11 @@ def _iso(now):
 
 # ------------------------------------------------------------------ journal
 
-def _open_journal(state_dir):
-    """A descriptor of the journal, opened for append (created when
-    missing). A trailing fragment left by a failed append is removed first."""
-    path = state_dir / JOURNAL_FILE
+def _open_journal(state_dir, name=JOURNAL_FILE):
+    """A descriptor of the journal (state_dir/name), opened for append
+    (created when missing). A trailing fragment left by a failed append is
+    removed first. domain_notifications.py passes its own name."""
+    path = state_dir / name
     created = not os.path.lexists(path)
     fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o640)
     try:

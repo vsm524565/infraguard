@@ -17,6 +17,7 @@ master/domain-probes.sh
 master/domain_setup.py
 master/domain_setup_save.py
 master/domain_setup_update.py
+master/domain_notifications.py
 domain-monitor/domain-dispatch.sh
 domain-monitor/schedule.sh
 domain-monitor/spool.sh
