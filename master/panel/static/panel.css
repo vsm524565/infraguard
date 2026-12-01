@@ -369,6 +369,9 @@ details.check-item[open] summary { border-bottom: 1px solid var(--line); backgro
 .setup-problem + .setup-problem { margin-top: 12px; }
 .setup-actions { flex-wrap: wrap; }
 .danger-quiet { color: var(--crit-fg); }
+.edit-readonly { background: var(--surface-2); color: var(--muted); cursor: default; }
+.edit-diff-changed { background: rgba(168, 213, 255, 0.05); }
+.edit-preserved dd { color: var(--muted); }
 @media (max-width: 720px) {
   .setup-check-row { grid-template-columns: 1fr 1fr; }
   .setup-check-row > :first-child { grid-column: 1 / -1; }

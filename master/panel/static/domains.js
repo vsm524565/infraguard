@@ -5,27 +5,46 @@
 // yet are listed as "Awaiting first observation" rows. That overlay comes from the saved
 // configuration file, so it survives a reload; a row disappears once observations exist.
 
-export function createDomainsController({ client, saveClient = null, el, pill, fmtTime, announce, screen, getLastDomainsHash, setLastDomainsHash, hasSetupDraft = () => false }) {
+export function createDomainsController({ client, saveClient = null, el, pill, fmtTime, announce, screen, getLastDomainsHash, setLastDomainsHash, hasSetupDraft = () => false, hasEditDraft = () => false }) {
   // Maps `${limitStr}\0${opaqueCursor}` -> previous opaque cursor (null for page 1).
   // Populated only when stepping forward via server-returned next_cursor, so a cold
   // cursor link knows its previous cursor is unknown and offers "First page" instead.
   const prevCursorMap = new Map();
+  const observedDomains = new Set();
   let domainSearchTerm = '';
   let pendingTabFocusId = null;
-  let savedNotice = null;      // { domain, revision, kind } shown once after a save
+  let savedNotice = null;      // { domain, revision, kind, action } shown once after a save/edit
 
-  // Called by the wizard after saved/duplicate: the next list shows a notice and is
-  // filtered to the new domain.
-  function noteSaved({ domain, revision, kind }) {
-    savedNotice = { domain, revision, kind };
-    domainSearchTerm = domain;
+  // Called after saved/duplicate (create or edit); optionally filters the list to domain.
+  function noteSaved({ domain, revision, kind, action = 'saved' }, { filterList = true } = {}) {
+    savedNotice = { domain, revision, kind, action };
+    if (filterList) domainSearchTerm = domain;
+  }
+
+  function renderSavedNotice(notice) {
+    if (!notice) return null;
+    if (notice.action === 'updated') {
+      const head = notice.kind === 'duplicate'
+        ? `${notice.domain} schedules were already updated by this request (configuration revision ${notice.revision}). `
+        : `${notice.domain} schedules updated (configuration revision ${notice.revision}). `;
+      return el('section', { class: 'banner info', role: 'status' }, el('div', {},
+        el('strong', {}, head), 'No crontab was changed and no notification was sent.'));
+    }
+    return el('section', { class: 'banner info', role: 'status' }, el('div', {},
+      el('strong', {}, notice.kind === 'duplicate'
+        ? `${notice.domain} was already saved by this request (configuration revision ${notice.revision}). `
+        : `${notice.domain} saved (configuration revision ${notice.revision}). `),
+      'It is listed as Awaiting first observation until a probe reports. No crontab was changed and no notification was sent.'));
   }
 
   function renderConfiguredRow(name, revision) {
     return el('tr', { role: 'row', class: 'configured-row' },
       el('td', { role: 'cell', 'data-label': 'Domain' },
         el('strong', {}, name),
-        el('span', { class: 'subline' }, `Configured (revision ${revision}); no probe report yet`)),
+        el('span', { class: 'subline' }, `Configured (revision ${revision}); no probe report yet`),
+        el('span', { class: 'subline' },
+          el('a', { class: 'link', href: `#/domains/${encodeURIComponent(name)}/edit` },
+            hasEditDraft(name) ? 'Continue schedule edit' : 'Edit schedules'))),
       el('td', { role: 'cell', 'data-label': 'Primary HTTPS & Freshness' },
         el('div', { class: 'pill-row' }, pill('Awaiting first observation', 'awaiting')),
         el('span', { class: 'subline' }, 'No HTTPS observation received yet')),
@@ -183,6 +202,7 @@ export function createDomainsController({ client, saveClient = null, el, pill, f
     // page, no next page) proves a domain has no observation at all; on a paged list it
     // may be on another page, so it is counted instead of shown.
     const observed = new Set(pageDomains.map(d => d.domain));
+    for (const name of observed) observedDomains.add(name);
     const config = configured && configured.kind === 'state' && configured.saving ? configured : null;
     const unobserved = config ? config.domains.filter(name => !observed.has(name)) : [];
     const completeList = currentCursor === null && !nextCursor;
@@ -200,11 +220,7 @@ export function createDomainsController({ client, saveClient = null, el, pill, f
       }
       return null;
     })();
-    const noticeBanner = notice ? el('section', { class: 'banner info', role: 'status' }, el('div', {},
-      el('strong', {}, notice.kind === 'duplicate'
-        ? `${notice.domain} was already saved by this request (configuration revision ${notice.revision}). `
-        : `${notice.domain} saved (configuration revision ${notice.revision}). `),
-      'It is listed as Awaiting first observation until a probe reports. No crontab was changed and no notification was sent.')) : null;
+    const noticeBanner = renderSavedNotice(notice);
 
     const heading = el('div', { class: 'heading' },
       el('div', {},
@@ -536,13 +552,20 @@ export function createDomainsController({ client, saveClient = null, el, pill, f
 
   async function renderDetail(domainName, activeTab, rawQuery, sameDomain, signal) {
     const queryDisplay = `GET /api/v1/operator/domains/${domainName}${rawQuery ? `?${rawQuery}` : ''}`;
-    const res = await client.getDomain(domainName, { rawQuery, signal });
+    const [res, configured] = await Promise.all([
+      client.getDomain(domainName, { rawQuery, signal }),
+      saveClient ? saveClient.state(signal) : Promise.resolve(null)
+    ]);
     if (res.status !== 200) {
       renderDomainError(domainName, queryDisplay, res.status, res.body.error, true);
       return { focusTarget: 'heading' };
     }
 
     const d = res.body.domain;
+    observedDomains.add(d.domain);
+    const notice = savedNotice && savedNotice.domain === d.domain ? savedNotice : null;
+    if (notice) savedNotice = null;
+    const canEdit = Boolean(configured && configured.kind === 'state' && configured.saving && configured.domains.includes(d.domain));
     const breadcrumb = el('p', {},
       el('a', { class: 'link', href: getLastDomainsHash() }, '← Back to Domains'),
       el('span', { class: 'muted mono' }, ` · ${queryDisplay}`)
@@ -552,7 +575,11 @@ export function createDomainsController({ client, saveClient = null, el, pill, f
         el('h1', { id: 'page-title' }, d.domain),
         el('p', { class: 'muted' }, `Primary: ${d.primary_endpoint} · Endpoints: ${d.endpoints.join(', ')}`)
       ),
-      el('p', { class: 'muted tabular' }, d.last_observation ? `Probe: ${d.last_observation.probe_label} · Last obs ${fmtTime(d.last_observation.slot)}` : 'Awaiting first observation')
+      el('div', { class: 'actions' },
+        el('p', { class: 'muted tabular' }, d.last_observation ? `Probe: ${d.last_observation.probe_label} · Last obs ${fmtTime(d.last_observation.slot)}` : 'Awaiting first observation'),
+        canEdit ? el('a', { class: 'btn primary', href: `#/domains/${encodeURIComponent(d.domain)}/edit` },
+          hasEditDraft(d.domain) ? 'Continue schedule edit' : 'Edit schedules') : null
+      )
     );
 
     const summaryGrid = el('section', { class: 'stats', 'aria-label': 'Domain summary' },
@@ -614,6 +641,7 @@ export function createDomainsController({ client, saveClient = null, el, pill, f
     screen.replaceChildren(
       breadcrumb,
       heading,
+      renderSavedNotice(notice) || '',
       summaryGrid,
       tablist,
       buildOverviewPanel(d, activeTab === 'overview'),
@@ -621,11 +649,11 @@ export function createDomainsController({ client, saveClient = null, el, pill, f
       buildIncidentsPanel(d, activeTab === 'incidents')
     );
 
-    announce(`Loaded domain ${d.domain}, ${activeTab} tab.`);
+    announce(notice ? `${d.domain} schedules updated (revision ${notice.revision}).` : `Loaded domain ${d.domain}, ${activeTab} tab.`);
     const focusId = pendingTabFocusId || (sameDomain ? `tab-${activeTab}` : null);
     pendingTabFocusId = null;
     return { focusTarget: focusId ? { id: focusId } : 'heading' };
   }
 
-  return { renderList, renderDetail, resetPaginationMemory, noteSaved };
+  return { renderList, renderDetail, resetPaginationMemory, noteSaved, isObserved: name => observedDomains.has(name) };
 }
