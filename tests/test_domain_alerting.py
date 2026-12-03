@@ -104,6 +104,26 @@ class DomainAlerts(unittest.TestCase):
         self.assertIn("was renewed", renewed)
         self.assertEqual(self.pending, [])
 
+    def test_backend_notes_name_their_domain_and_follow_saved_routes(self):
+        """The real backend's notes carry "domain" (no backend change), and
+        the engine routes them by the saved preferences (runtime B1)."""
+        import domain_notifications
+        self.outage()
+        self.assertEqual(json.loads(self.pending[0].read_text())["domain"], "vivekshyamm.com")
+        store = self.state / "domain-setup" / domain_notifications.STORE_DIR
+        store.mkdir(parents=True)
+        custom = "-1002223334445"
+        (store / domain_notifications.STORE_FILE).write_text(json.dumps({
+            "schema": domain_notifications.SCHEMA, "schema_version": 1,
+            "domains": {"vivekshyamm.com": {"revision": 1, "mode": "telegram",
+                                            "connection": "default",
+                                            "destination": {"kind": "chat", "chat_id": custom}}}}))
+        output = self.run_engine("10:02")
+        self.assertEqual(self.telegram.chats, [custom])
+        self.assertIn("vivekshyamm.com is DOWN", self.telegram.sent[0])
+        self.assertEqual(self.pending, [])
+        self.assertNotIn(custom.lstrip("-"), output)
+
     def test_waits_without_a_channel(self):
         self.outage()
         self.run_engine("10:02", settings=self.make_settings(channels=""))

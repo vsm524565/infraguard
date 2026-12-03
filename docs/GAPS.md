@@ -30,3 +30,9 @@
 | LOW | Remove notification preferences of removed domains | Phase A keeps an entry when its domain leaves `domains.json`; reads and saves for that domain answer `domain_missing`. A future domain removal must take both locks and delete the entry. |
 | LOW | Consider a keyed digest for notification retries | The audit digest is a SHA-256 over the settings, including a custom chat ID. Its readers can already read the store (same 0750 directory), so nothing new is exposed; key it if the journal is ever copied elsewhere. |
 | LOW | Orphaned notification staging files | As for domain saves, a process killed between the temporary write and the replace leaves `.domain-notifications.json.save-*`; recovery does not delete files it does not own. |
+| LOW | Show runtime adoption in the panel (B2) | The engine writes `alerts/channel-status.json`, but the panel cannot read `alerts/`. A read-only operator API projection and `runtime.integrated: true` are the separate B2 step. |
+| LOW | Disambiguate routes with the same masked ID | Two custom chats ending in the same four digits show as two rows with the same masked ID in the status file. |
+| LOW | Burst limit for routed domain notes | Routed entries are never summarized. The dispatcher allows at most 20 domains, so a run queues at most a few per destination. |
+| LOW | Keep domain_notifications.py under 400 lines | The shared store resolver took it to about 410 lines. Split validation from persistence in a later refactor. |
+| LOW | Keep network failure detail without Telegram text | Delivery failures are logged as codes only, so `unreachable` no longer says whether DNS, routing or TLS failed. Add a safe classification of the local error if operators need it. |
+| LOW | Interactive alert setup still prints Telegram's text | `infraguard-alerts setup` and `test` show Telegram's error text on the administrator's terminal. It is not logged or saved; review whether a migrated chat ID there needs masking. |

@@ -175,3 +175,92 @@ revision, current_revision, audit}, error?}`. An exception gives 500
 
 - `python3 -m unittest tests.test_domain_notifications tests.test_panel_domain_notifications tests.test_domain_setup_save tests.test_domain_setup_update tests.test_panel_domain_save tests.test_panel_domain_edit < /dev/null`
 - `python3 -m unittest discover -s tests -p 'test_*.py' < /dev/null`
+
+## Runtime B1 (alert engine)
+
+`master/alert_domain_routing.py`, with small hooks in `master/alert_engine.py`.
+`domain-backend.sh` is unchanged: its notes have carried `domain` since Master 0.4.3.
+
+**Store path.** `domain_notifications.resolve_store_dir(MASTER_STATE_DIR)`:
+`$INFRAGUARD_DOMAIN_NOTIFICATIONS_DIR` (absolute, normalized), else
+`<MASTER_STATE_DIR>/domain-setup/notifications`, the panel's store when its
+`domain_state_dir` is `<MASTER_STATE_DIR>/domain-setup`.
+
+**Per run.** The engine reads the store once, as `absent`, `ok` or
+`unreadable`. Unreadable covers a permission error, an invalid override
+and a corrupt file. Domain notes are then handled in this order:
+
+1. Hold (nothing is read or removed): no channel (`alerting_disabled`),
+   a `*` silence (`silenced`), or an unreadable store
+   (`preferences_unreadable`). The ERROR is logged when the store becomes
+   unreadable, and an INFO line when it is readable again.
+2. A note whose `domain` is present but invalid is unreadable: ERROR,
+   then removed, as before.
+3. A note without `domain` (legacy) goes to the global chat, with a WARN.
+   The domain is never taken from the text.
+4. No entry, or destination `global`: `outbox/telegram`, unchanged,
+   including the burst summary.
+5. Mode `none`: not queued. The note is removed in the run's commit, with
+   an INFO line.
+6. Destination `chat`: `outbox/telegram-routes`, with
+   `data.route = {"kind": "chat", "chat_id"}`. These entries are never
+   summarized.
+
+**Bound routes.** An entry's route is fixed by its commit record.
+Recovery, retries and later preference changes never re-route an entry
+already in the outbox. A `telegram-routes` entry must carry a valid route,
+and no other entry may (`valid_outbox_entry`). An older engine never reads
+`telegram-routes`, so after a downgrade routed entries wait; they are
+never sent to the global chat.
+
+**Delivery.** Routed entries go after the global queue, oldest first per
+destination, within the same 20 s budget. A failing or backing-off
+destination waits; others go on. Failure state is kept in `state.json`
+under `routes[sha256(chat_id)[:16]]` with the masked ID, and is forgotten
+once nothing is queued for it.
+
+**Status.** `alerts/channel-status.json` (0600, atomic) is written at the
+end of every completed run:
+
+```json
+{"schema": "infraguard.alert-channel-status", "schema_version": 1,
+ "generated_at": 1795000300, "run_interval_seconds": 30,
+ "alerting_enabled": true, "channels": ["telegram"],
+ "global": {"destination_configured": true, "masked": "***0301", "delivery": "ok",
+            "reason": null, "failing_since": null, "queued": 0},
+ "routes": [{"masked": "***6667", "queued": 2, "delivery": "config_error",
+             "reason": "bad_request", "failing_since": 1795000000}],
+ "preferences": {"state": "ok", "hold": null, "held_notes": 0,
+                 "adopted": {"example.com": 4}, "suppressed": 1, "legacy": 0}}
+```
+
+- `delivery` is one of `ok`, `failing`, `config_error` or `disabled`.
+  `reason` is the failure code of a refusal that retrying cannot fix
+  (`chat_migrated`, `bad_request`, `unauthorized`, `forbidden`,
+  `not_found`, `refused`), or null.
+- `adopted` lists the revisions this run routed with. It is empty while
+  notes are held.
+- A run skipped by the lock does not refresh the status. Readers judge
+  freshness from `generated_at` and treat an old file as stale (B2).
+
+**Secrets.** Full chat IDs exist only in the restricted `alerts/` outbox
+and commit record (0600 files, 0750 directories) and in the store. Logs and the status file carry `***` plus the last 4 digits.
+
+**Telegram failures (review round 1).** Telegram's error text can name
+chats: the original one, or a migrated group's new ID. It is never logged,
+saved or shown, for the global queue as well as routed chats. A failure is
+reduced to a code (`alert_engine.failure`): `unreachable`, `rate_limited`,
+`server_error`, `chat_migrated`, `bad_request`, `unauthorized`, `forbidden`,
+`not_found` or `refused`. The code and the HTTP status are logged, and
+`config_error` in `state.json` holds the code. A migrated chat's new ID
+appears only masked in the hint. A raw description that an earlier version
+left in `state.json` is replaced with `refused` as soon as it is loaded,
+before any commit record or `state.json` is written. A recovered commit
+record is scrubbed, and rewritten if anything changed, before it is
+applied. Delivery scrubs again as a second guard (review round 2).
+
+**Commands (B1).**
+
+- `python3 -m unittest tests.test_alert_domain_routing tests.test_alerting tests.test_domain_alerting tests.test_domain_notifications tests.test_panel_domain_notifications tests.test_domain_setup_save tests.test_domain_setup_update tests.test_panel_domain_save tests.test_panel_domain_edit < /dev/null`
+- `bash tests/test_master_alerting_install.sh`
+- `python3 -m unittest discover -s tests -p 'test_*.py' < /dev/null`

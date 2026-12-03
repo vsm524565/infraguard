@@ -9,6 +9,7 @@ master/fleet_liveness.py
 master/alert_config.py
 master/alert_telegram.py
 master/alert_engine.py
+master/alert_domain_routing.py
 master/infraguard_alerts.py
 master/domain_bridge.py
 master/domain_contract.py

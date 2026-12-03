@@ -365,6 +365,23 @@ class Locks(StoreCase):
         self.assertEqual(seen, ["held"])
 
 
+class Resolver(unittest.TestCase):
+    """The store directory the alert engine reads (runtime B1)."""
+
+    def test_default_is_the_panel_store_under_the_master_state(self):
+        resolved = notes.resolve_store_dir("/var/lib/infraguard-master", environ={})
+        self.assertEqual(resolved, Path("/var/lib/infraguard-master/domain-setup/notifications"))
+        self.assertEqual(resolved, notes.store_dir("/var/lib/infraguard-master/domain-setup"))
+
+    def test_override_must_be_absolute_and_normalized(self):
+        name = "INFRAGUARD_DOMAIN_NOTIFICATIONS_DIR"
+        self.assertEqual(notes.resolve_store_dir("/x", environ={name: "/srv/notes"}),
+                         Path("/srv/notes"))
+        for bad in ("relative", "", "//srv", "/srv/../etc", "/srv/notes/"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                notes.resolve_store_dir("/x", environ={name: bad})
+
+
 class Isolation(unittest.TestCase):
     def test_create_digest_and_records_unchanged(self):
         # The journal name is the only change to domain_setup_save.

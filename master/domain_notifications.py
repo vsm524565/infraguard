@@ -95,6 +95,18 @@ def store_dir(state_dir):
     return Path(state_dir) / STORE_DIR
 
 
+def resolve_store_dir(master_state_dir, environ=os.environ):
+    """The store the alert engine reads: $INFRAGUARD_DOMAIN_NOTIFICATIONS_DIR
+    (absolute, normalized; else ValueError), or store_dir() of a panel whose
+    domain_state_dir is <master_state_dir>/domain-setup."""
+    value = environ.get("INFRAGUARD_DOMAIN_NOTIFICATIONS_DIR")
+    if value is None:
+        return store_dir(Path(master_state_dir) / "domain-setup")
+    if not value.startswith("/") or value.startswith("//") or os.path.normpath(value) != value:
+        raise ValueError("INFRAGUARD_DOMAIN_NOTIFICATIONS_DIR must be an absolute, normalized path")
+    return Path(value)
+
+
 def _read_store(directory):
     """Store bytes, None when the directory or file is absent. OSError when
     either is not what it should be (symbolic links are refused)."""
