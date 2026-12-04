@@ -23,6 +23,7 @@ from tests.test_alerting import CHAT, TOKEN, FakeTelegram, alert_config, alert_e
     alert_telegram
 
 import alert_domain_routing as routing  # noqa: E402  (master/ is on sys.path)
+import alert_status_view  # noqa: E402
 import domain_notifications  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -225,7 +226,8 @@ class Delivery(RoutingCase):
         status = self.status()
         self.assertEqual((status["global"]["delivery"], status["routes"]),
                          ("ok", [{"masked": "***6667", "queued": 2, "delivery": "config_error",
-                                  "reason": "bad_request", "failing_since": T0}]))
+                                  "reason": "bad_request", "failing_since": T0,
+                                  "dropped_at": None}]))
         self.run_engine(at=self.now + 60)   # backing off: not tried again
         self.assertEqual(len(self.telegram.chats), 2)
         self.run_engine(at=self.now + alert_engine.CONFIG_ERROR_RETRY)
@@ -398,6 +400,213 @@ class Delivery(RoutingCase):
         self.assert_redacted()
 
 
+class Attribution(RoutingCase):
+    """B2: routed entries name their domain; the status attributes them
+    by full chat ID in memory, never by masked suffix; drops stay
+    reported for 24 hours."""
+
+    def projected(self):
+        alerting = alert_status_view.project(
+            alert_status_view.read_status(str(self.alerts / routing.STATUS_FILE)), self.now)
+        self.assertEqual(alerting["evidence"], "fresh", alerting)   # the engine's own file is valid
+        return alerting
+
+    def queue(self, chat_id, name, created, domain=None, legacy=False, **extra):
+        directory = self.alerts / "outbox" / routing.ROUTES_CHANNEL
+        directory.mkdir(parents=True, exist_ok=True)
+        data = {"id": name, "label": name, "text": f"text {name}", "created": created,
+                "attempts": 0, "next_attempt": created,
+                "route": {"kind": "chat", "chat_id": chat_id}, **extra}
+        if not legacy:
+            data["domain"] = domain or "example.com"
+        path = directory / f"{int(created * 1000):015d}-0000-{name}.json"
+        path.write_text(json.dumps(data))
+        return path
+
+    def test_routed_entry_keeps_its_domain_through_crash_and_recovery(self):
+        self.prefs({"example.com": entry(revision=3, chat_id=CUSTOM)})
+        self.note()
+
+        class Crash(BaseException):
+            pass
+
+        with patch.object(alert_engine.AlertEngine, "_apply_commit", side_effect=Crash):
+            with self.assertRaises(Crash):
+                self.run_engine()
+        record = json.loads((self.alerts / alert_engine.COMMIT_FILE).read_text())
+        self.assertEqual(record["outbox"][0]["data"]["domain"], "example.com")
+        self.assertTrue(alert_engine.valid_commit(record))
+        self.telegram.replies = [(500, {"ok": False, "description": "busy"})]
+        self.run_engine(at=self.now + 30)                    # recovery, then a failed send
+        (path,) = self.routed_files()
+        self.assertEqual(json.loads(path.read_text())["domain"], "example.com")   # retry kept it
+        status = self.status()
+        self.assertEqual(status["domains"]["example.com"], {
+            "destination": "chat", "earlier_queued": 0,
+            "current": {"delivery": "failing", "reason": None, "failing_since": self.now,
+                        "dropped_at": None, "queued": 1}})
+        self.assertEqual(status["preferences"]["unattributed_queued"], 0)
+        self.projected()
+        self.run_engine(at=self.now + 31)
+        self.assertEqual(self.telegram.chats, [CUSTOM])
+        self.assert_redacted()
+
+    def test_domain_metadata_is_validated(self):
+        data = {"id": "x", "label": "l", "text": "t", "created": 1, "next_attempt": 1,
+                "attempts": 0}
+        route = {"kind": "chat", "chat_id": CUSTOM}
+        name = "000000000000001-0000-x.json"
+        cases = ((routing.ROUTES_CHANNEL, dict(data, route=route, domain="example.com"), True),
+                 (routing.ROUTES_CHANNEL, dict(data, route=route), True),        # legacy
+                 (routing.ROUTES_CHANNEL, dict(data, route=route, domain="Example.com"), False),
+                 (routing.ROUTES_CHANNEL, dict(data, route=route, domain=None), False),
+                 (routing.ROUTES_CHANNEL, dict(data, route=route, domain=["a.com"]), False),
+                 ("telegram", dict(data, domain="example.com"), False))
+        for channel, item, expected in cases:
+            with self.subTest(item=item):
+                self.assertEqual(alert_engine.valid_outbox_entry(
+                    {"channel": channel, "name": name, "data": item}), expected)
+
+    def test_invalid_domain_is_unreadable_never_legacy_or_global(self):
+        path = self.queue(CUSTOM, "bad", self.now, domain="not a domain")
+        self.run_engine()
+        self.assertFalse(path.exists())
+        self.assertEqual(self.telegram.sent, [])
+        self.assertIn(f"telegram-routes: unreadable notification {path.name} removed.", self.output)
+        self.assertEqual(self.status()["preferences"]["unattributed_queued"], 0)
+
+    def test_legacy_routed_entry_is_sent_and_never_attributed(self):
+        self.prefs({"example.com": entry(revision=2, chat_id=CUSTOM)})
+        self.telegram.replies = [(500, {"ok": False, "description": "busy"})]
+        self.queue(CUSTOM, "old", self.now, legacy=True)
+        self.run_engine()
+        status = self.status()
+        self.assertEqual(status["preferences"]["unattributed_queued"], 1)
+        self.assertEqual(status["domains"]["example.com"]["current"]["queued"], 0)
+        self.assertEqual(status["domains"]["example.com"]["earlier_queued"], 0)
+        self.projected()
+        self.run_engine(at=self.now + 31)
+        self.assertEqual(self.telegram.chats, [CUSTOM])
+        self.assertEqual(self.status()["preferences"]["unattributed_queued"], 0)
+
+    def test_route_change_separates_current_from_earlier(self):
+        self.prefs({"example.com": entry(revision=1, chat_id=CUSTOM)})
+        self.note()
+        self.telegram.replies = [(400, {"ok": False, "description": "chat not found"})]
+        self.run_engine()                                     # bound to CUSTOM, refused
+        self.prefs({"example.com": entry(revision=2, chat_id=OTHER)})
+        self.run_engine(at=self.now + 30)
+        status = self.status()
+        self.assertEqual(status["preferences"]["adopted"], {"example.com": 2})
+        self.assertEqual(status["domains"]["example.com"], {
+            "destination": "chat", "earlier_queued": 1,
+            "current": {"delivery": "ok", "reason": None, "failing_since": None,
+                        "dropped_at": None, "queued": 0}})   # CUSTOM's refusal is not OTHER's
+        self.assertEqual([row["delivery"] for row in status["routes"]], ["config_error"])
+        alerting = self.projected()
+        runtime = alert_status_view.domain_runtime(
+            "example.com", entry(revision=2, chat_id=OTHER), alerting)
+        self.assertEqual((runtime["adoption"], runtime["delivery"], runtime["earlier_queued"]),
+                         ("current", "no_recent_failure", 1))
+        self.prefs({"example.com": entry(revision=3)})        # now the global chat
+        self.run_engine(at=self.now + 30)
+        row = self.status()["domains"]["example.com"]
+        self.assertEqual((row["destination"], row["current"], row["earlier_queued"]),
+                         ("global", None, 1))
+        self.prefs({})                                        # entry removed, one still queued
+        self.run_engine(at=self.now + 30)
+        status = self.status()
+        self.assertEqual(status["domains"], {"example.com": {
+            "destination": "unconfigured", "current": None, "earlier_queued": 1}})
+        self.assertEqual(status["preferences"]["adopted"], {})
+        self.projected()
+        self.assert_redacted()
+
+    def test_hold_reports_no_adoption_or_attribution(self):
+        self.prefs({"example.com": entry(chat_id=CUSTOM)})
+        self.queue(CUSTOM, "q1", self.now)
+        self.prefs({}, raw="{broken")
+        self.run_engine()
+        prefs = self.status()["preferences"]
+        self.assertEqual((prefs["hold"], prefs["adopted"], prefs["unattributed_queued"]),
+                         ("preferences_unreadable", {}, None))
+        self.assertEqual(self.status()["domains"], {})
+        self.projected()
+
+    def test_a_drop_is_reported_for_24_hours_never_as_delivered(self):
+        self.prefs({"example.com": entry(chat_id=CUSTOM)})
+        day = alert_engine.MAX_NOTIFICATION_AGE
+        old = self.queue(CUSTOM, "old", self.now - day - 1)
+        self.queue(CUSTOM, "new", self.now)
+        self.run_engine()
+        self.assertFalse(old.exists())
+        self.assertEqual(self.telegram.sent, ["text new"])    # a later send succeeded
+        self.assertIn("dropped old for ***6667 after 24 h", self.output)
+        key = routing.route_key(CUSTOM)
+        state = json.loads((self.alerts / "state.json").read_text())
+        self.assertEqual(state["routes"][key], {"masked": "***6667", "dropped_at": self.now})
+        current = self.status()["domains"]["example.com"]["current"]
+        self.assertEqual((current["delivery"], current["dropped_at"], current["queued"]),
+                         ("failing", self.now, 0))
+        self.assertEqual(self.status()["routes"], [
+            {"masked": "***6667", "queued": 0, "delivery": "failing", "reason": None,
+             "failing_since": None, "dropped_at": self.now}])
+        runtime = alert_status_view.domain_runtime("example.com", entry(chat_id=CUSTOM),
+                                                   self.projected())
+        self.assertEqual((runtime["delivery"], runtime["dropped_at"]), ("failing", self.now))
+        dropped = self.now
+        self.run_engine(at=dropped + day)                     # restart: still reported
+        self.assertEqual(self.status()["domains"]["example.com"]["current"]["dropped_at"], dropped)
+        self.run_engine(at=dropped + day + 1)                 # expired
+        self.assertEqual(self.status()["routes"], [])
+        self.assertEqual(self.status()["domains"]["example.com"]["current"]["delivery"], "ok")
+        self.assertNotIn(key, json.loads((self.alerts / "state.json").read_text())["routes"])
+        self.assert_redacted()
+
+    def test_drop_is_saved_before_the_entry_is_removed(self):
+        self.prefs({"example.com": entry(chat_id=CUSTOM)})
+        path = self.queue(CUSTOM, "old", self.now - alert_engine.MAX_NOTIFICATION_AGE - 1)
+        real = Path.unlink
+
+        class Crash(BaseException):
+            pass
+
+        def unlink(target, *args, **kwargs):
+            if target.name == path.name:
+                raise Crash
+            return real(target, *args, **kwargs)
+
+        with patch.object(Path, "unlink", unlink):
+            with self.assertRaises(Crash):
+                self.run_engine()
+        state = json.loads((self.alerts / "state.json").read_text())
+        self.assertEqual(state["routes"][routing.route_key(CUSTOM)]["dropped_at"], self.now)
+        self.assertTrue(path.exists())
+        self.run_engine(at=self.now + 30)                     # dropped again: still reported
+        self.assertFalse(path.exists())
+        self.assertEqual(self.status()["domains"]["example.com"]["current"]["delivery"], "failing")
+
+    def test_global_drop_is_reported_after_a_later_success(self):
+        directory = self.alerts / "outbox" / "telegram"
+        directory.mkdir(parents=True, exist_ok=True)
+        created = self.now - alert_engine.MAX_NOTIFICATION_AGE - 1
+        for name, when in (("old", created), ("new", self.now)):
+            (directory / f"{int(when * 1000):015d}-0000-{name}.json").write_text(json.dumps(
+                {"id": name, "label": name, "text": name, "created": when, "attempts": 0,
+                 "next_attempt": when}))
+        self.run_engine()
+        self.assertEqual(self.telegram.sent, ["new"])
+        glob = self.status()["global"]
+        self.assertEqual((glob["delivery"], glob["dropped_at"], glob["failing_since"]),
+                         ("failing", self.now, None))
+        self.projected()
+        dropped = self.now
+        self.run_engine(at=dropped + alert_engine.MAX_NOTIFICATION_AGE + 1)
+        self.assertEqual(self.status()["global"]["delivery"], "ok")
+        self.assertNotIn("dropped_at", json.loads(
+            (self.alerts / "state.json").read_text())["channels"]["telegram"])
+
+
 class Downgrade(RoutingCase):
     def baseline_engine(self):
         try:
@@ -446,6 +655,7 @@ class Packaging(unittest.TestCase):
         needed = {f"master/{Path(f).name}" for f in loaded if Path(f).parent == master}
         manifest = set((ROOT / "packaging" / "manifests" / "master.files").read_text().split())
         self.assertIn("master/alert_domain_routing.py", needed)
+        self.assertIn("master/alert_status_view.py", manifest)
         self.assertEqual(needed - manifest, set())
 
 

@@ -814,6 +814,53 @@ class ClientHangupTests(ApiTestCase):
                 self.assertNotIn("client closed the connection", text)
 
 
+class AlertingStatusTests(ApiTestCase):
+    """GET /api/v1/operator/alerting/status (runtime B2): always 200 for a
+    valid request, the file's condition in "evidence"."""
+
+    TARGET = "/api/v1/operator/alerting/status"
+
+    def write(self, data):
+        alerts = Path(self.state) / "alerts"
+        alerts.mkdir(exist_ok=True)
+        (alerts / "channel-status.json").write_text(json.dumps(data))
+
+    def test_evidence_over_the_socket(self):
+        import test_alert_status_view as sample
+        status, body = self.get(self.TARGET)
+        self.assertEqual((status, body["alerting"]["evidence"], body["alerting"]["global"]),
+                         (200, "missing", None))
+        data = sample.source(generated_at=fx.NOW - 30, token="123456:secret-token")
+        data["global"]["description"] = "Bad Request: chat -1004445556667"
+        self.write(data)
+        status, body = self.get(self.TARGET)
+        self.assertEqual((status, body["alerting"]["evidence"], body["alerting"]["age_seconds"]),
+                         (200, "fresh", 30))
+        self.assertEqual(body["alerting"]["global"]["delivery"], "no_recent_failure")
+        self.assertNotIn("secret-token", json.dumps(body))
+        self.assertNotIn("4445556667", json.dumps(body))
+        self.assertEqual(body, operator_api.route(OperatorView(self.state, now=fx.NOW),
+                                                  self.TARGET)[1])
+        self.write(sample.source(generated_at=fx.NOW - 121))
+        _, body = self.get(self.TARGET)
+        self.assertEqual((body["alerting"]["evidence"], body["alerting"]["generated_at"],
+                          body["alerting"]["preferences"]), ("stale", fx.NOW - 121, None))
+        self.write(sample.source(generated_at=fx.NOW + 6))
+        self.assertEqual(self.get(self.TARGET)[1]["alerting"]["evidence"], "future")
+        self.write({"schema": "other"})
+        self.assertEqual(self.get(self.TARGET)[1]["alerting"]["evidence"], "invalid")
+
+    def test_request_validation_is_unchanged(self):
+        self.assertEqual(self.get(self.TARGET + "?verbose=1")[0], 400)
+        self.assertEqual(self.get(self.TARGET + "?")[0], 200)
+        self.assertEqual(self.get("/api/v1/operator/alerting")[0], 404)
+        self.assertEqual(self.get("/api/v1/operator/alerting/status/x")[0], 404)
+        for method in ("POST", "PUT", "DELETE"):
+            status, body, _ = self.call(method, self.TARGET, body=b"{}",
+                                        headers={"Content-Type": "application/json"})
+            self.assertEqual((status, body["error"]["code"]), (405, "method_not_allowed"))
+
+
 class EntryPointTests(unittest.TestCase):
 
     def test_service_start_and_sigterm_stop(self):

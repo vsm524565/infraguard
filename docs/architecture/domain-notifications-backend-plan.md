@@ -3,7 +3,7 @@
 Goal: save per-domain notification preferences from the panel. Phase A
 only persists and reads them: nothing sends, nothing reads
 `alerting.conf`, and alert delivery does not use them yet
-(`runtime.integrated: false`). The add-domain save stays `notifications:
+(`runtime.integrated: false` in Phase A; B2 below reports runtime evidence). The add-domain save stays `notifications:
 none`; preferences are set after the domain exists. `domains.json` v1 is
 never written here.
 
@@ -264,3 +264,153 @@ applied. Delivery scrubs again as a second guard (review round 2).
 - `python3 -m unittest tests.test_alert_domain_routing tests.test_alerting tests.test_domain_alerting tests.test_domain_notifications tests.test_panel_domain_notifications tests.test_domain_setup_save tests.test_domain_setup_update tests.test_panel_domain_save tests.test_panel_domain_edit < /dev/null`
 - `bash tests/test_master_alerting_install.sh`
 - `python3 -m unittest discover -s tests -p 'test_*.py' < /dev/null`
+
+## Runtime B2 (operator projection, panel runtime)
+
+Confirmed contract (baseline `e0dbee5`). The panel never reads `alerts/`,
+`alerting.conf`, tokens or outbox files: the operator API (same service
+user as the engine) reads `alerts/channel-status.json` and serves a strict
+projection; the panel reads it through the gateway.
+
+**B1 additions.**
+
+- A routed outbox entry carries `data.domain` (validated, `DOMAIN_RE`),
+  kept through the commit record, recovery and retries. An entry without
+  it is a compatible legacy entry; one with an invalid `domain` is
+  unreadable (ERROR, removed), never legacy or global. `domain` is allowed
+  on `telegram-routes` entries only (`valid_outbox_entry`).
+- A notification dropped after 24 hours records `dropped_at` in the
+  channel's or route's state. `state.json` is written before the entry is
+  removed, so a restart keeps it. It is kept 24 hours, even after a later
+  success, and the destination reads `failing` meanwhile. A drop is never
+  reported as `ok`.
+- Status: each `global`, `routes[]` and domain `current` row carries
+  `dropped_at`; `reason` is set only with `config_error`. New keys
+  (schema version stays 1):
+
+```json
+"preferences": {"state": "ok", "hold": null, "held_notes": 0,
+                "adopted": {"example.com": 4, "bee.com": 2}, "suppressed": 0, "legacy": 0,
+                "unattributed_queued": 1},
+"domains": {"example.com": {"destination": "chat", "earlier_queued": 1,
+                            "current": {"delivery": "failing", "reason": null,
+                                        "failing_since": 1795000000, "dropped_at": null,
+                                        "queued": 2}},
+            "bee.com": {"destination": "global", "current": null, "earlier_queued": 0}}
+```
+
+  `domains` lists every store entry (`chat`, `global`, `none`) and every
+  other domain with routed entries queued (`unconfigured`). `current` is
+  the state of the chat this run adopted, matched by full chat ID in
+  memory; `earlier_queued` counts that domain's entries bound to any
+  other chat. Entries without `domain` count only in
+  `unattributed_queued`. While a hold applies: `adopted` and `domains`
+  are `{}`, `unattributed_queued` is null. No chat-ID hash is written.
+
+**Operator endpoint.** `GET /api/v1/operator/alerting/status`, no query
+parameters, no body; other methods 405 as for every route.
+
+```json
+{"api_version": "1", "alerting": {"evidence": "fresh", "generated_at": 1795000300,
+ "age_seconds": 12, "max_age_seconds": 120, "run_interval_seconds": 30,
+ "alerting_enabled": true, "channels": ["telegram"],
+ "global": {"destination_configured": true, "masked": "***0301",
+            "delivery": "no_recent_failure", "reason": null, "failing_since": null,
+            "dropped_at": null, "queued": 0},
+ "routes": [{"masked": "***6667", "delivery": "failing", "reason": null,
+             "failing_since": 1795000000, "dropped_at": null, "queued": 3}],
+ "preferences": {"...": "as above"}, "domains": {"...": "as above"}}}
+```
+
+Evidence (`master/alert_status_view.py`, shared by the operator API, the
+gateway and the panel), with `d = now - generated_at`:
+
+| Case | evidence | generated_at | age_seconds | claims |
+|---|---|---|---|---|
+| no file | missing | null | null | null |
+| symlink, not a regular file, permission or read error | unreadable | null | null | null |
+| over 256 KiB, not UTF-8 JSON, duplicate key, NaN/Infinity, wrong type, enum, bound or consistency rule | invalid | null | null | null |
+| d > 120 | stale | kept | floor(d) | null |
+| d < -5 | future | kept | null | null |
+| -5 <= d <= 120 | fresh | kept | max(0, floor(d)) | rebuilt |
+
+Claims are `run_interval_seconds`, `alerting_enabled`, `channels`,
+`global`, `routes`, `preferences` and `domains`; non-fresh claims are null,
+never inactive or healthy defaults. The projection is rebuilt from
+allowlisted keys only (unknown keys are dropped) and renames the source
+`ok` to `no_recent_failure`. Limits: 1,000 routes, 10,000 `adopted` and
+10,000 `domains` entries. `channels` holds only supported channel names
+(`telegram`), never a pattern match. Times are 0 to 10^11 seconds, checked
+before any float conversion, so a huge integer is invalid rather than an
+error (review round 1). Contradictions make the file invalid:
+
+- `alerting_enabled` is `channels != []`, and is false exactly when the
+  hold is `alerting_disabled`; `disabled` delivery exactly when
+  `telegram` is not a channel.
+- `unreadable` preferences require a hold; a hold requires `adopted` and
+  `domains` empty and `unattributed_queued` null; without a hold,
+  `held_notes` is 0 and `unattributed_queued` a count.
+- Every `adopted` domain has a `chat`, `global` or `none` row and every
+  such row is adopted; `unconfigured` rows are not; `current` is present
+  exactly for `chat`.
+- `reason` (one of the 9 failure codes) exactly with `config_error`;
+  `no_recent_failure` has no `failing_since` or `dropped_at`; `failing`
+  has one of them.
+
+**Gateway.** The same route, no parameters, 3 s for the panel's own call.
+A 200 answer is validated and rebuilt with the same rules; a failure is
+502 `upstream_invalid`. `PanelGateway.alerting_status()` classifies by
+cause, not by HTTP status: invalid payload (bad HTTP, bad JSON, wrong
+version, failed validation, too large) is `invalid`; timeout, connection
+failure or an operator error answer is `unavailable`.
+
+**Panel GET `runtime`.**
+
+```json
+"runtime": {"integrated": true, "evidence": "fresh", "generated_at": 1795000300,
+ "age_seconds": 12, "alerting_enabled": true, "adoption": "current", "hold": null,
+ "adopted_revision": 4, "delivery": "failing", "reason": null,
+ "failing_since": 1795000000, "dropped_at": null, "queued": 2, "earlier_queued": 1}
+```
+
+`integrated` is the capability to read runtime evidence, not health. The
+panel validates the projection again and re-checks freshness with its own
+clock: it may lower fresh evidence to stale or future, never raise a
+non-fresh one. The operator call failing never fails the GET.
+
+Evidence other than fresh (including `unavailable` and `invalid`): every
+claim null, `adoption` and `delivery` `unknown`.
+
+Adoption, with fresh evidence; S is the saved revision (0 when the domain
+has no saved preferences), A is `adopted[domain]`:
+
+| # | Condition | adoption | adopted_revision |
+|---|---|---|---|
+| A1-A3 | hold `alerting_disabled`, `silenced` or `preferences_unreadable` | held (`hold` set) | null |
+| A4 | A = S and the row's destination equals the saved one | current | A |
+| A5 | A < S | pending | A |
+| A6 | A > S | mismatch | A |
+| A7 | A absent (S = 0 included) | unknown | null |
+| A8 | A = S but the row's destination differs | mismatch | A |
+
+Delivery needs `current` adoption and attribution to the current
+destination; otherwise `unknown` with null fields:
+
+| # | Condition | delivery fields | earlier_queued |
+|---|---|---|---|
+| D1 | evidence not fresh | unknown | null |
+| D2 | held (any hold, alerting off and silence included) | unknown | null |
+| D3 | unknown, pending or mismatch | unknown | row's, else 0 |
+| D4 | current, mode none | not_applicable | row's |
+| D5 | current, destination global | from `global` | row's |
+| D6 | current, destination chat | from the row's `current` | row's |
+
+`queued: 0` with `no_recent_failure` never means delivered. Earlier routes
+are counted, never used for delivery. `unattributed_queued` and `legacy`
+are never attributed to a domain.
+
+**Commands (B2).**
+
+- `python3 -m unittest tests.test_alert_status_view tests.test_operator_api tests.test_panel_gateway tests.test_panel_domain_notifications tests.test_alert_domain_routing tests.test_alerting tests.test_domain_notifications < /dev/null`
+- `bash tests/test_master_operator_install.sh`
+- `bash tests/test_master_alerting_install.sh`

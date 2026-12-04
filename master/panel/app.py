@@ -517,7 +517,7 @@ class PanelHandler(BaseHTTPRequestHandler):
             notifications = domain_notifications_api.route_domain(route) is not None
             if notifications and self.command != "POST":
                 domain = domain_notifications_api.check_get(self.command, self.path, grouped)
-                return self.send_json(*domain_notifications_api.Notifications(writer).read(domain))
+                return self.send_json(*domain_notifications_api.Notifications(writer, self.app.gateway).read(domain))
             if not notifications and route not in (domain_writes.SAVE_PATH, domain_writes.UPDATE_PATH):
                 raise panel_gateway.Refusal(404, "not_found", "No such panel endpoint.")
             if self.command == "POST":

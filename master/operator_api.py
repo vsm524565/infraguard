@@ -13,6 +13,7 @@ The Agent receiver keeps its own listener; this is a separate process.
     GET /api/v1/operator/incidents/<incident-id>
     GET /api/v1/operator/domains                 ?limit=&cursor=
     GET /api/v1/operator/domains/<domain>
+    GET /api/v1/operator/alerting/status         alerts/channel-status.json, projected
     POST /api/v1/operator/incidents/<incident-id>/acknowledge
                                                   {"revision": "..."}
     POST /api/v1/operator/incidents/<incident-id>/close
@@ -41,6 +42,7 @@ from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import alert_status_view  # noqa: E402
 import domain_bridge  # noqa: E402
 import domain_setup  # noqa: E402
 import operator_actions  # noqa: E402
@@ -70,6 +72,7 @@ QUERY_KEYS = {
     "incident": set(),
     "domains": {"limit", "cursor"},
     "domain": set(),
+    "alerting": set(),
 }
 BRIDGE_ROUTES = {"domains", "domain"}
 ACTION_RE = re.compile(re.escape(PREFIX) + r"/incidents/([^/]+)/(acknowledge|close)/?")
@@ -123,6 +126,10 @@ def route(view, target):
     elif len(segments) == 2 and segments[0] == "domains":
         name, call = "domain", lambda q: domain_bridge.get_domain(
             view.state_dir, segments[1], int(view.now))
+    elif segments == ["alerting", "status"]:
+        # Always 200: the file's condition is the "evidence" (runtime B2).
+        name, call = "alerting", lambda q: alert_status_view.operator_body(
+            view.state_dir, view.now)
     else:
         return error(404, "not_found", "No such operator endpoint.")
 

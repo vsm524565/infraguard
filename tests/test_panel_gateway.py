@@ -460,6 +460,126 @@ class Upstream(unittest.TestCase):
         self.assertNotIn(b"Cookie", received[0])
 
 
+class Alerting(GatewayTestCase):
+    """GET /api/v1/operator/alerting/status through the gateway (B2)."""
+
+    TARGET = f"{PREFIX}/alerting/status"
+
+    def write(self, data):
+        alerts = Path(self.state) / "alerts"
+        alerts.mkdir(exist_ok=True)
+        path = alerts / "channel-status.json"
+        path.write_text(json.dumps(data))
+        self.addCleanup(path.unlink, missing_ok=True)
+
+    def test_parity_and_rebuild(self):
+        import test_alert_status_view as sample
+        data = sample.source(generated_at=fx.NOW - 10, token="123456:secret-token")
+        data["routes"][0]["key"] = "0123456789abcdef"
+        self.write(data)
+        status, body = self.via_gateway(self.TARGET)
+        self.assertEqual((status, body), self.direct(self.TARGET))
+        self.assertEqual(body["alerting"]["evidence"], "fresh")
+        self.assertNotIn("secret-token", json.dumps(body))
+        self.assertNotIn("0123456789abcdef", json.dumps(body))
+        self.assertEqual(self.gateway.alerting_status(), body["alerting"])
+
+    def test_missing_file_is_an_answer_not_a_failure(self):
+        status, body = self.via_gateway(self.TARGET)
+        self.assertEqual((status, body["alerting"]["evidence"]), (200, "missing"))
+        self.assertEqual(self.gateway.alerting_status()["evidence"], "missing")
+
+    def test_refusals_before_the_socket(self):
+        for target, expected in ((self.TARGET + "?verbose=1", 400), (self.TARGET + "/", 404),
+                                 (f"{PREFIX}/alerting", 404), (self.TARGET + "/x", 404)):
+            with self.subTest(target=target):
+                self.assertEqual(self.via_gateway(target)[0], expected)
+        self.assertEqual(self.via_gateway(self.TARGET, method="POST")[0], 405)
+
+
+class AlertingUpstream(unittest.TestCase):
+    """PanelGateway.alerting_status() classifies by cause, not by status."""
+
+    setUp, fake, answer = Upstream.setUp, Upstream.fake, Upstream.answer
+
+    def projection(self, **changes):
+        import test_alert_status_view as sample
+        import alert_status_view
+        alerting = alert_status_view.project(("ok", sample.source()), sample.T)
+        alerting.update(changes)
+        return {"api_version": "1", "alerting": alerting}
+
+    def status_of(self, reply):
+        gateway, _ = self.fake(reply)
+        return gateway.alerting_status()["evidence"]
+
+    def test_valid_answer_is_checked_and_rebuilt(self):
+        body = self.projection()
+        body["alerting"]["global"]["chat_id"] = "-1004445556667"
+        gateway, _ = self.fake(http_reply(200, body))
+        alerting = gateway.alerting_status()
+        self.assertEqual(alerting["evidence"], "fresh")
+        self.assertNotIn("chat_id", alerting["global"])
+        status, data = self.answer(gateway, f"{PREFIX}/alerting/status")
+        self.assertEqual(status, 200)
+        self.assertNotIn("4445556667", json.dumps(data))
+
+    def test_invalid_payloads(self):
+        cases = {
+            "contradiction": http_reply(200, self.projection(evidence="stale")),
+            "source enum": http_reply(200, self.projection(
+                **{"global": dict(self.projection()["alerting"]["global"], delivery="ok")})),
+            "not json": http_reply(200, b"{nope"),
+            "wrong version": http_reply(200, {"api_version": "2", "alerting": {}}),
+            "bad http": b"NONSENSE\r\n\r\n",
+        }
+        for name, reply in cases.items():
+            with self.subTest(case=name):
+                self.assertEqual(self.status_of(reply), "invalid")
+                gateway, _ = self.fake(reply)
+                status, body = self.answer(gateway, f"{PREFIX}/alerting/status")
+                self.assertEqual((status, body["error"]["code"]), (502, "upstream_invalid"))
+
+    def test_unavailable_causes(self):
+        missing = panel_gateway.PanelGateway(self.root / "absent.sock")
+        self.assertEqual(missing.alerting_status()["evidence"], "unavailable")
+        error = {"api_version": "1", "error": {"code": "internal", "message": "x"}}
+        self.assertEqual(self.status_of(http_reply(500, error)), "unavailable")
+        self.assertEqual(self.status_of(http_reply(404, error)), "unavailable")
+        self.assertEqual(self.status_of(b""), "unavailable")   # closed without an answer
+        gateway, _ = self.fake(None)                            # silent
+        started = time.monotonic()
+        self.assertEqual(gateway.alerting_status(timeout=0.5)["evidence"], "unavailable")
+        self.assertLess(time.monotonic() - started, 2)
+        self.assertEqual(panel_gateway.RUNTIME_TIMEOUT, 3.0)
+        claims = gateway.alerting_status(timeout=0.2)
+        self.assertEqual((claims["global"], claims["preferences"]), (None, None))
+
+
+class AlertingReview(unittest.TestCase):
+    """B2 review round 1 through a stand-in operator: a chat ID as a channel
+    name and an oversized number are invalid payloads, never forwarded."""
+
+    setUp, fake, answer = Upstream.setUp, Upstream.fake, Upstream.answer
+
+    def forged(self, **changes):
+        import test_alert_status_view as sample
+        import alert_status_view
+        alerting = alert_status_view.project(("ok", sample.source()), sample.T)
+        alerting.update(changes)
+        return {"api_version": "1", "alerting": alerting}
+
+    def test_chat_id_channel_and_oversized_numbers(self):
+        for body in (self.forged(channels=["4445556667"]), self.forged(channels=["-1004445556667"]),
+                     self.forged(generated_at=10 ** 400), self.forged(age_seconds=10 ** 400)):
+            with self.subTest(body=json.dumps(body)[:60]):
+                gateway, _ = self.fake(http_reply(200, body))
+                self.assertEqual(gateway.alerting_status()["evidence"], "invalid")
+                status, data = self.answer(gateway, f"{PREFIX}/alerting/status")
+                self.assertEqual((status, data["error"]["code"]), (502, "upstream_invalid"))
+                self.assertNotIn("4445556667", json.dumps(data))
+
+
 class Harness(GatewayTestCase):
     """The browser harness serves the panel and the gateway on one origin."""
 

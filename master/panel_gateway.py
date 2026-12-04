@@ -15,6 +15,7 @@ these routes exist:
     GET  /api/v1/operator/incidents/<id>
     GET  /api/v1/operator/domains             ?limit=&cursor=
     GET  /api/v1/operator/domains/<domain>
+    GET  /api/v1/operator/alerting/status    (answer checked by alert_status_view)
     POST /api/v1/operator/domains/setup/preview   {wizard draft}
 
 The preview (docs/architecture/domain-setup-api.md) checks a draft and
@@ -55,6 +56,7 @@ from urllib.parse import quote, unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import alert_status_view  # noqa: E402
 from domain_bridge import DOMAIN_RE  # noqa: E402
 from operator_view import valid_agent_id, valid_incident_id  # noqa: E402
 
@@ -72,6 +74,8 @@ MAX_PREVIEW_BYTES = 16384           # domain_setup.MAX_DRAFT_BYTES
 PREVIEW_TIMEOUT = 25.0              # the preview itself allows 15 s, plus a queued read
 PREVIEW_STEPS = ("domain", "schedules", "notifications", "review")
 JSON_MEDIA = "application/json"
+ALERTING_PATH = PREFIX + "/alerting/status"
+RUNTIME_TIMEOUT = 3.0               # the panel's own read of the alerting status
 
 # Query parameters per route, in the order they are sent upstream.
 QUERY_KEYS = {
@@ -81,6 +85,7 @@ QUERY_KEYS = {
     "incident": (),
     "domains": ("limit", "cursor"),
     "domain": (),
+    "alerting": (),
 }
 # Values the gateway accepts. Ranges (limit 1-500 and so on) are left to
 # the operator API, whose 400 answer is passed on unchanged. A cursor is
@@ -173,7 +178,9 @@ def upstream_target(method, target, headers):
         raise Refusal(404, "not_found", "No such operator endpoint.")
     segments = parts.path[len(PREFIX) + 1:].split("/")
 
-    if len(segments) == 1 and segments[0] in ID_ROUTES:
+    if segments == ["alerting", "status"]:
+        route, path = "alerting", ALERTING_PATH
+    elif len(segments) == 1 and segments[0] in ID_ROUTES:
         route, path = segments[0], f"{PREFIX}/{segments[0]}"
     elif len(segments) == 2 and segments[0] in ID_ROUTES:
         collection, item = segments
@@ -326,6 +333,15 @@ def forward(socket_path, target, timeout=UPSTREAM_TIMEOUT, body=None):
     a GET, or with `body` (bytes) a POST of application/json. The gateway
     owns the socket for the whole exchange, so every receive waits no
     longer than what is left of `timeout`."""
+    return exchange(socket_path, target, timeout, body)[:2]
+
+
+def exchange(socket_path, target, timeout=UPSTREAM_TIMEOUT, body=None):
+    """forward() plus why: "answer" (the operator API's, any status),
+    "unavailable" (no connection, timeout, connection lost) or "invalid"
+    (the answer is not valid HTTP, API v1 JSON or, for the alerting
+    status, a valid projection; or it is too large)."""
+    unavailable = "unavailable"
     deadline = time.monotonic() + timeout
     method = "GET" if body is None else "POST"
     framing = ("" if body is None else
@@ -340,9 +356,11 @@ def forward(socket_path, target, timeout=UPSTREAM_TIMEOUT, body=None):
             sock.connect(socket_path)
             sock.sendall(request)
         except (socket.timeout, TimeoutError):
-            return 504, error_body("upstream_timeout", "The operator API did not answer in time.")
+            return (504, error_body("upstream_timeout", "The operator API did not answer in time."),
+                    unavailable)
         except OSError:
-            return 503, error_body("upstream_unavailable", "The operator API cannot be reached.")
+            return (503, error_body("upstream_unavailable", "The operator API cannot be reached."),
+                    unavailable)
 
         try:
             sock.settimeout(max(0.001, deadline - time.monotonic()))
@@ -352,11 +370,16 @@ def forward(socket_path, target, timeout=UPSTREAM_TIMEOUT, body=None):
                 raise ValueError("too many headers")
             raw = _read_body(response, deadline, sock)
         except (socket.timeout, TimeoutError, _Timeout):
-            return 504, error_body("upstream_timeout", "The operator API did not answer in time.")
+            return (504, error_body("upstream_timeout", "The operator API did not answer in time."),
+                    unavailable)
         except OverflowError:
-            return 502, error_body("upstream_invalid", "The operator API answer is too large.")
-        except (OSError, http.client.HTTPException, ValueError):
-            return 502, error_body("upstream_invalid", "The operator API answer is not valid.")
+            return 502, error_body("upstream_invalid", "The operator API answer is too large."), \
+                "invalid"
+        except (OSError, http.client.HTTPException, ValueError) as failure:
+            # The HTTP answer is unchanged; the cause decides the kind
+            # (a connection lost mid-answer is not an invalid payload).
+            kind = unavailable if isinstance(failure, OSError) else "invalid"
+            return 502, error_body("upstream_invalid", "The operator API answer is not valid."), kind
     finally:
         sock.close()
 
@@ -367,9 +390,16 @@ def forward(socket_path, target, timeout=UPSTREAM_TIMEOUT, body=None):
     except (UnicodeDecodeError, ValueError):
         body = None
     # The only POST forwarded is the preview, so its answer has its shape.
+    invalid = (502, error_body("upstream_invalid", "The operator API answer is not valid."),
+               "invalid")
     if not 200 <= status <= 599 or not _valid_answer(status, body, preview=method == "POST"):
-        return 502, error_body("upstream_invalid", "The operator API answer is not valid.")
-    return status, body
+        return invalid
+    if status == 200 and target == ALERTING_PATH:
+        try:
+            body = alert_status_view.check_answer(body)   # rebuilt: allowlisted keys only
+        except alert_status_view.Invalid:
+            return invalid
+    return status, body, "answer"
 
 
 # ----------------------------------------------------------------------
@@ -389,6 +419,17 @@ class PanelGateway:
         self.timeout = timeout
         self.origins = frozenset(origins)
         self.preview_timeout = preview_timeout
+
+    def alerting_status(self, timeout=None):
+        """The panel's own read of the alerting status: a checked
+        "alerting" projection, or alert_status_view.unavailable() with
+        evidence "invalid" (a bad payload) or "unavailable" (timeout,
+        connection failure, or an operator error answer)."""
+        status, body, kind = exchange(self.socket_path, ALERTING_PATH,
+                                      RUNTIME_TIMEOUT if timeout is None else timeout)
+        if kind == "answer" and status == 200:
+            return body["alerting"]
+        return alert_status_view.unavailable("invalid" if kind == "invalid" else "unavailable")
 
     def _exchange(self, method, target, headers, read_body):
         """(status, body, Allow value for a 405)."""

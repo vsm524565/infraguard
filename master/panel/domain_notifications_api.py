@@ -10,15 +10,20 @@ so the audit actor is the session's user and never a field of the body.
 Header checks reuse domain_writes (the save's order); this module adds
 the path, a smaller body limit, the body parse and the response shape.
 A full chat ID is never returned or logged: only its masked form.
-Saving preferences does not enable alerts: runtime.integrated is false.
+The GET's runtime object (B2) comes from the operator API's alerting
+status, read through the gateway (alert_status_view.domain_runtime); the
+panel never reads the engine's files or settings. A failed read never fails
+the GET: its evidence is then "unavailable" or "invalid".
 """
 
 import sys
+import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 
+import alert_status_view  # noqa: E402
 import domain_notifications as store  # noqa: E402
 import domain_setup  # noqa: E402
 import domain_setup_save  # noqa: E402
@@ -91,9 +96,11 @@ def parse(raw):
     return body["settings"], request_id, revision
 
 
-def describe(domain, entry):
+def describe(domain, entry, alerting=None):
     """The GET body for one domain's saved entry (None: no preferences,
-    so today's global domain alerting applies). The chat ID is masked."""
+    so today's global domain alerting applies). The chat ID is masked.
+    `alerting` is a checked projection (None: unavailable)."""
+    alerting = alerting or alert_status_view.unavailable()
     destination = None if entry is None else entry["destination"]
     return {
         "api_version": API_VERSION,
@@ -106,9 +113,7 @@ def describe(domain, entry):
         "destination_configured": destination is not None,
         "capabilities": {"modes": list(store.MODES), "connections": list(store.CONNECTIONS),
                          "destination_actions": list(store.ACTIONS), "delivery_test": False},
-        # Phase A: alert delivery does not read these preferences yet.
-        "runtime": {"integrated": False, "adopted_revision": None, "alerting_enabled": None,
-                    "delivery": "unknown"},
+        "runtime": alert_status_view.domain_runtime(domain, entry, alerting),
     }
 
 
@@ -116,9 +121,21 @@ class Notifications:
     """GET and POST for the paths of one DomainWriter (its config_path and
     state_dir); disabled with it."""
 
-    def __init__(self, writer):
+    def __init__(self, writer, gateway=None):
         self.enabled = writer.enabled
         self.config_path, self.state_dir = writer.config_path, writer.state_dir
+        self.gateway = gateway
+
+    def alerting(self):
+        """The alerting projection at this panel's clock (never raises)."""
+        if self.gateway is None:
+            return alert_status_view.unavailable()
+        try:
+            alerting = self.gateway.alerting_status()
+        except Exception as error:  # noqa: BLE001 - the GET must still answer
+            domain_setup_save.log_error(f"panel alerting status raised {type(error).__name__}")
+            return alert_status_view.unavailable()
+        return alert_status_view.recheck(alerting, time.time())
 
     def read(self, domain):
         """(status, body)."""
@@ -128,7 +145,7 @@ class Notifications:
         if code != "ok":
             status, message = READ_ERRORS[code]
             return status, error_body(code, message.format(domain=domain))
-        return 200, describe(domain, entry)
+        return 200, describe(domain, entry, self.alerting())
 
     def save(self, domain, raw, username):
         """(status, body, extra headers) for an accepted POST body."""

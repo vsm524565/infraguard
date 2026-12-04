@@ -7,7 +7,8 @@ per run (read_preferences) and routes each queued domain note:
     no entry, legacy note without "domain", or destination global
         -> the global queue outbox/telegram, exactly as before
     mode none        -> not sent; the note is removed in the run's commit
-    destination chat -> outbox/telegram-routes, data.route = {kind, chat_id}
+    destination chat -> outbox/telegram-routes, data.route = {kind, chat_id},
+                        data.domain = the note's domain (B2 attribution)
 
 An unreadable store holds every domain note (none is read or removed).
 A route is bound when its entry is committed: a later preference change
@@ -18,7 +19,10 @@ downgrade leaves routed entries waiting instead of sending them to the
 global chat.
 
 Full chat IDs stay in the restricted alerts/ files (outbox, commit record,
-state). Log lines and alerts/channel-status.json carry only masked IDs.
+state). Log lines and alerts/channel-status.json carry only masked IDs,
+never a chat-ID hash. A notification dropped after 24 hours leaves
+dropped_at in its destination's state for 24 hours (B2), so a drop never
+reads as delivered.
 """
 
 import hashlib
@@ -33,6 +37,7 @@ ROUTES_CHANNEL = "telegram-routes"
 STATUS_FILE = "channel-status.json"
 STATUS_SCHEMA = "infraguard.alert-channel-status"
 RUN_INTERVAL = 30            # the infraguard-alerts timer
+DROP_RETENTION = 86400       # a drop is reported this long (alert_engine.MAX_NOTIFICATION_AGE)
 mask = store.mask
 
 
@@ -48,8 +53,10 @@ class Report:
 
     def __init__(self, preferences=None):
         self.state = preferences.state if preferences else "absent"
-        self.revisions = ({name: entry["revision"] for name, entry in preferences.domains.items()}
-                          if preferences else {})
+        domains = preferences.domains if preferences else {}
+        self.revisions = {name: entry["revision"] for name, entry in domains.items()}
+        # (kind, chat_id) per store entry; full IDs stay in memory only.
+        self.destinations = {name: route(name, preferences) for name in domains}
         self.hold, self.held, self.suppressed, self.legacy = None, 0, 0, 0
 
 
@@ -84,6 +91,10 @@ def route(domain, preferences):
     return ("chat", destination["chat_id"]) if destination["kind"] == "chat" else ("global", None)
 
 
+def valid_domain(value):
+    return isinstance(value, str) and domain_setup.DOMAIN_RE.fullmatch(value) is not None
+
+
 def valid_route(value):
     return (isinstance(value, dict) and set(value) == {"kind", "chat_id"}
             and value["kind"] == "chat" and isinstance(value["chat_id"], str)
@@ -95,17 +106,18 @@ def route_key(chat_id):
 
 
 def routed_entries(routed, directory, prefix, now):
-    """Outbox entries for (notification_id, label, text, chat_id) routed in
-    this run; one already queued (same ID) is not queued again."""
+    """Outbox entries for (notification_id, label, text, chat_id, domain)
+    routed in this run; one already queued (same ID) is not queued again."""
     files = []
-    for position, (notification_id, label, text, chat_id) in enumerate(routed):
+    for position, (notification_id, label, text, chat_id, domain) in enumerate(routed):
         if any(directory.glob(f"*-{notification_id}.json")):
             continue
         files.append({"channel": ROUTES_CHANNEL,
                       "name": f"{int(now * 1000):015d}-{position:04d}-{notification_id}.json",
                       "data": {"id": notification_id, "label": label, "text": prefix + text,
                                "created": now, "attempts": 0, "next_attempt": now,
-                               "route": {"kind": "chat", "chat_id": chat_id}}})
+                               "route": {"kind": "chat", "chat_id": chat_id},
+                               "domain": domain}})
     return files
 
 
@@ -126,6 +138,7 @@ def deliver(delivery):
         except (OSError, ValueError):
             item = None
         if not (isinstance(item, dict) and valid_route(item.get("route"))
+                and ("domain" not in item or valid_domain(item["domain"]))
                 and isinstance(item.get("text"), str) and engine.is_number(item.get("created"))
                 and engine.is_number(item.get("next_attempt")) and engine.is_count(item.get("attempts"))):
             engine.log("ERROR", f"{ROUTES_CHANNEL}: unreadable notification {path.name} removed.")
@@ -138,6 +151,9 @@ def deliver(delivery):
         if delivery.now - item["created"] > engine.MAX_NOTIFICATION_AGE:
             engine.log("ERROR", f"{ROUTES_CHANNEL}: dropped {item.get('label')} for {masked} "
                                 "after 24 h of failed delivery.")
+            if not isinstance(routes.get(key), dict):
+                routes[key] = {"masked": masked}
+            record_drop(delivery, routes[key])
             path.unlink(missing_ok=True)
             continue
         if item["next_attempt"] > delivery.now:
@@ -152,8 +168,23 @@ def deliver(delivery):
             continue
         path.unlink(missing_ok=True)
         engine.log("INFO", f"{ROUTES_CHANNEL}: sent {item.get('label')} to {masked}")
-        if routes.pop(key, None) is not None:
-            engine.log("INFO", f"{ROUTES_CHANNEL}: delivery to {masked} restored.")
+        state = routes.get(key)
+        if isinstance(state, dict):
+            state.pop("config_error", None)
+            if state.pop("failing_since", None) is not None:
+                engine.log("INFO", f"{ROUTES_CHANNEL}: delivery to {masked} restored.")
+            if state.get("dropped_at") is None:   # a recent drop stays reported
+                del routes[key]
+
+
+def record_drop(delivery, state):
+    """Note a drop in a destination's state (a channel's or a route's) and
+    save state.json before the caller removes the entry, so a restart
+    cannot forget it. Kept DROP_RETENTION seconds (write_status)."""
+    import alert_engine as engine
+
+    state["dropped_at"] = delivery.now
+    engine.atomic_write_json(delivery.root / "state.json", delivery.state)
 
 
 def _failed(engine, delivery, path, item, key, masked, error):
@@ -187,39 +218,100 @@ def _delivery(enabled, state):
         return "disabled"
     if state.get("config_error"):
         return "config_error"
-    return "failing" if state.get("failing_since") is not None else "ok"
+    return ("failing" if state.get("failing_since") is not None
+            or state.get("dropped_at") is not None else "ok")
 
 
-def _queued(directory):
-    """{route key: (masked, count)} of a routes outbox; a plain count of
-    any other outbox."""
-    routes, plain = {}, 0
+def _row(enabled, state):
+    state = state if isinstance(state, dict) else {}
+    delivery = _delivery(enabled, state)
+    return {"delivery": delivery,
+            "reason": state.get("config_error") if delivery == "config_error" else None,
+            "failing_since": state.get("failing_since"), "dropped_at": state.get("dropped_at")}
+
+
+def _expire_drop(state, now):
+    """Forget a drop older than DROP_RETENTION (or not a time)."""
+    if not isinstance(state, dict) or "dropped_at" not in state:
+        return
+    dropped = state["dropped_at"]
+    if (isinstance(dropped, bool) or not isinstance(dropped, (int, float))
+            or not now - dropped <= DROP_RETENTION):
+        del state["dropped_at"]
+
+
+def _scan(directory, destinations):
+    """Routed entries in outbox/telegram-routes:
+    routes      {route key: (masked, count)}
+    current     {domain: count bound to its adopted chat}
+    earlier     {domain: count bound to any other chat}
+    unattributed  entries without "domain" (an earlier version's)
+    An entry with an invalid domain is counted under its route only; the
+    next delivery removes it."""
+    routes, current, earlier, unattributed = {}, {}, {}, 0
     for path in directory.glob("*.json"):
-        plain += 1
         try:
             item = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
-        if isinstance(item, dict) and valid_route(item.get("route")):
-            chat_id = item["route"]["chat_id"]
-            masked, count = routes.get(route_key(chat_id), (mask(chat_id), 0))
-            routes[route_key(chat_id)] = (masked, count + 1)
-    return routes, plain
+        if not (isinstance(item, dict) and valid_route(item.get("route"))):
+            continue
+        chat_id = item["route"]["chat_id"]
+        key = route_key(chat_id)
+        masked, count = routes.get(key, (mask(chat_id), 0))
+        routes[key] = (masked, count + 1)
+        if "domain" not in item:
+            unattributed += 1
+        elif valid_domain(item["domain"]):
+            domain = item["domain"]
+            bucket = current if destinations.get(domain) == ("chat", chat_id) else earlier
+            bucket[domain] = bucket.get(domain, 0) + 1
+    return routes, current, earlier, unattributed
+
+
+def _domains(enabled, report, route_states, current, earlier):
+    rows = {}
+    for domain, (kind, chat_id) in report.destinations.items():
+        row = {"destination": kind, "current": None, "earlier_queued": earlier.get(domain, 0)}
+        if kind == "chat":
+            row["current"] = {**_row(enabled, route_states.get(route_key(chat_id))),
+                              "queued": current.get(domain, 0)}
+        rows[domain] = row
+    for domain, count in earlier.items():
+        rows.setdefault(domain, {"destination": "unconfigured", "current": None,
+                                 "earlier_queued": count})
+    return rows
 
 
 def write_status(root, settings, state, report, now):
     """alerts/channel-status.json (0600, atomic): runtime status without a
-    token, a full chat ID or Telegram's error text. Route failure state for
-    a destination with nothing queued is forgotten here."""
+    token, a full chat ID, a chat-ID hash or Telegram's error text. Route
+    state for a destination with nothing queued is forgotten here, except
+    a drop, kept DROP_RETENTION seconds."""
     import alert_engine as engine
 
-    routes, _ = _queued(root / "outbox" / ROUTES_CHANNEL)
-    _, queued = _queued(root / "outbox" / "telegram")
+    held = report.hold is not None
+    routes, current, earlier, unattributed = _scan(
+        root / "outbox" / ROUTES_CHANNEL, {} if held else report.destinations)
+    queued = sum(1 for _ in (root / "outbox" / "telegram").glob("*.json"))
     route_states = state.setdefault("routes", {})
-    for key in [key for key in route_states if key not in routes]:
-        del route_states[key]
+    for key in list(route_states):
+        entry = route_states[key]
+        _expire_drop(entry, now)
+        if key in routes:
+            continue
+        if isinstance(entry, dict) and "dropped_at" in entry:
+            route_states[key] = {"masked": entry.get("masked"), "dropped_at": entry["dropped_at"]}
+        else:
+            del route_states[key]
     enabled = "telegram" in settings.channels
-    channel = state.get("channels", {}).get("telegram", {})
+    channels = state.get("channels")
+    channel = channels.get("telegram") if isinstance(channels, dict) else None
+    _expire_drop(channel, now)
+    rows = dict(routes)
+    for key, entry in route_states.items():   # a recent drop with nothing queued
+        if key not in rows and isinstance(entry, dict):
+            rows[key] = (entry.get("masked"), 0)
     status = {
         "schema": STATUS_SCHEMA, "schema_version": 1, "generated_at": now,
         "run_interval_seconds": RUN_INTERVAL,
@@ -227,16 +319,15 @@ def write_status(root, settings, state, report, now):
         "global": {"destination_configured": enabled and bool(settings.telegram_chat_id),
                    "masked": mask(settings.telegram_chat_id) if enabled and settings.telegram_chat_id
                    else None,
-                   "delivery": _delivery(enabled, channel), "reason": channel.get("config_error"),
-                   "failing_since": channel.get("failing_since"), "queued": queued},
+                   **_row(enabled, channel), "queued": queued},
         "routes": sorted(({"masked": masked, "queued": count,
-                           "delivery": _delivery(enabled, route_states.get(key, {})),
-                           "reason": route_states.get(key, {}).get("config_error"),
-                           "failing_since": route_states.get(key, {}).get("failing_since")}
-                          for key, (masked, count) in routes.items()),
-                         key=lambda row: (row["masked"], -row["queued"])),
+                           **_row(enabled, route_states.get(key, {}))}
+                          for key, (masked, count) in rows.items()),
+                         key=lambda row: (row["masked"] or "", -row["queued"])),
         "preferences": {"state": report.state, "hold": report.hold, "held_notes": report.held,
-                        "adopted": report.revisions if report.hold is None else {},
-                        "suppressed": report.suppressed, "legacy": report.legacy},
+                        "adopted": {} if held else report.revisions,
+                        "suppressed": report.suppressed, "legacy": report.legacy,
+                        "unattributed_queued": None if held else unattributed},
+        "domains": {} if held else _domains(enabled, report, route_states, current, earlier),
     }
     engine.atomic_write_json(root / STATUS_FILE, status)

@@ -19,7 +19,10 @@ sys.path.insert(0, str(ROOT / "master"))
 sys.path.insert(0, str(ROOT / "master" / "panel"))
 sys.path.insert(0, str(ROOT / "tests"))
 
+import alert_status_view  # noqa: E402
 import app as panel_app  # noqa: E402
+import panel_gateway  # noqa: E402
+import test_alert_status_view as sample  # noqa: E402
 import domain_notifications as store  # noqa: E402
 import domain_notifications_api as api  # noqa: E402
 from test_panel_auth import ORIGIN, USER  # noqa: E402
@@ -161,8 +164,13 @@ class Saving(NotifyCase):
             "capabilities": {"modes": ["none", "telegram"], "connections": ["default"],
                              "destination_actions": ["keep", "global", "replace"],
                              "delivery_test": False},
-            "runtime": {"integrated": False, "adopted_revision": None,
-                        "alerting_enabled": None, "delivery": "unknown"}})
+            # The stand-in operator answers GETs with a domain list, which is
+            # not a valid alerting status: evidence "invalid", nothing claimed.
+            "runtime": {"integrated": True, "evidence": "invalid", "generated_at": None,
+                        "age_seconds": None, "alerting_enabled": None, "adoption": "unknown",
+                        "hold": None, "adopted_revision": None, "delivery": "unknown",
+                        "reason": None, "failing_since": None, "dropped_at": None,
+                        "queued": None, "earlier_queued": None}})
 
     def test_save_masks_and_audits_the_session_user(self):
         token, csrf = self.session()
@@ -174,7 +182,8 @@ class Saving(NotifyCase):
                          (1, True, "telegram"))
         self.assertEqual(read["destination"],
                          {"kind": "chat", "masked": "***7890", "verified": False})
-        self.assertFalse(read["runtime"]["integrated"])
+        self.assertTrue(read["runtime"]["integrated"])   # capability only
+        self.assertEqual(read["runtime"]["adoption"], "unknown")
         journal = self.store.parent / store.JOURNAL_FILE
         record = json.loads(journal.read_text().splitlines()[-1])
         self.assertEqual(record["actor"], {"user": USER, "uid": None, "via": "panel"})
@@ -217,6 +226,112 @@ class Saving(NotifyCase):
         self.assertEqual((status, answer["error"]["code"]), (500, "notifications_failed"))
         self.assertNotIn(CHAT, str(log.call_args_list))
         self.assert_no_chat(answer)
+
+
+class RuntimeReview(NotifyCase):
+    """B2 review round 1: the panel's read goes through the gateway's
+    validation, so a forged projection is invalid evidence in the GET."""
+
+    def test_forged_projection_is_invalid_in_the_get(self):
+        from test_panel_gateway import FakeUpstream, http_reply
+        token, csrf = self.session()
+        self.post(token, csrf, body())
+        good = alert_status_view.project(("ok", sample.source()), sample.T)
+        for changes in ({"channels": ["4445556667"]}, {"generated_at": 10 ** 400}):
+            upstream = FakeUpstream(self.root / f"forged-{len(changes)}-{id(changes)}.sock",
+                                    http_reply(200, {"api_version": "1",
+                                                     "alerting": dict(good, **changes)}))
+            self.addCleanup(upstream.close)
+            with patch.object(self.app.gateway, "socket_path", upstream.path), \
+                    patch.object(api.time, "time", return_value=sample.T):
+                status, _, answer = self.get(token)
+            with self.subTest(changes=list(changes)):
+                self.assertEqual((status, answer["runtime"]["evidence"],
+                                  answer["runtime"]["adoption"]), (200, "invalid", "unknown"))
+                self.assertNotIn("4445556667", json.dumps(answer))
+
+
+class Runtime(NotifyCase):
+    """The GET's runtime object (B2) from the operator API's alerting
+    status, read through the gateway; never from alerts/ itself."""
+
+    def projection(self, revision=1, current="failing"):
+        data = sample.source()
+        data["preferences"]["adopted"] = {"example.com": revision}
+        data["domains"] = {"example.com": {
+            "destination": "chat", "earlier_queued": 1,
+            "current": {"delivery": current, "reason": None,
+                        "failing_since": sample.T - 300 if current == "failing" else None,
+                        "dropped_at": None, "queued": 2}}}
+        return alert_status_view.project(("ok", data), sample.T)
+
+    def read_at(self, token, alerting, now=sample.T + 10):
+        with patch.object(self.app.gateway, "alerting_status", return_value=alerting), \
+                patch.object(api.time, "time", return_value=now):
+            status, _, answer = self.get(token)
+        self.assertEqual(status, 200)
+        return answer
+
+    def test_current_adoption_and_attributed_delivery(self):
+        token, csrf = self.session()
+        self.assertEqual(self.post(token, csrf, body())[0], 200)
+        answer = self.read_at(token, self.projection())
+        self.assertEqual(answer["revision"], 1)                     # Settings Saved
+        runtime = answer["runtime"]
+        self.assertEqual({k: runtime[k] for k in ("integrated", "evidence", "age_seconds",
+                                                  "adoption", "adopted_revision", "delivery",
+                                                  "queued", "earlier_queued")},
+                         {"integrated": True, "evidence": "fresh", "age_seconds": 10,
+                          "adoption": "current", "adopted_revision": 1, "delivery": "failing",
+                          "queued": 2, "earlier_queued": 1})
+        self.assert_no_chat(answer)
+
+    def test_pending_after_a_newer_save(self):
+        token, csrf = self.session()
+        self.post(token, csrf, body())
+        self.post(token, csrf, body(request_id="panel-note-0000000002", revision=1,
+                                    chat_id="-1005558881234"))
+        runtime = self.read_at(token, self.projection(revision=1, current="ok"))["runtime"]
+        self.assertEqual((runtime["adoption"], runtime["adopted_revision"], runtime["delivery"]),
+                         ("pending", 1, "unknown"))   # old route's health is not claimed
+
+    def test_panel_clock_lowers_fresh_evidence(self):
+        token, csrf = self.session()
+        self.post(token, csrf, body())
+        runtime = self.read_at(token, self.projection(), now=sample.T + 121)["runtime"]
+        self.assertEqual((runtime["evidence"], runtime["adoption"], runtime["delivery"],
+                          runtime["generated_at"]), ("stale", "unknown", "unknown", sample.T))
+        runtime = self.read_at(token, self.projection(), now=sample.T - 6)["runtime"]
+        self.assertEqual((runtime["evidence"], runtime["age_seconds"]), ("future", None))
+
+    def test_operator_failures_never_fail_the_get(self):
+        token, csrf = self.session()
+        self.post(token, csrf, body())
+        with patch.object(self.app.gateway, "alerting_status", side_effect=RuntimeError(CHAT)), \
+                patch.object(api.domain_setup_save, "log_error") as log:
+            status, _, answer = self.get(token)
+        self.assertEqual((status, answer["runtime"]["evidence"], answer["revision"]),
+                         (200, "unavailable", 1))
+        log.assert_called_once_with("panel alerting status raised RuntimeError")
+        self.assert_no_chat(answer)
+        silent = self.root / "silent.sock"
+        import socket
+        listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        listener.bind(str(silent))
+        listener.listen(1)
+        self.addCleanup(listener.close)
+        with patch.object(self.app.gateway, "socket_path", str(silent)), \
+                patch.object(panel_gateway, "RUNTIME_TIMEOUT", 0.3):
+            status, _, answer = self.get(token)
+        self.assertEqual((status, answer["runtime"]["evidence"],
+                          answer["runtime"]["delivery"]), (200, "unavailable", "unknown"))
+
+    def test_panel_never_reads_alerts_or_alerting_conf(self):
+        for module in (api, panel_app):
+            text = Path(module.__file__).read_text()
+            for name in ("channel-status", "alerting.conf", "alerts/", "read_status",
+                         "operator_body"):
+                self.assertNotIn(name, text)
 
 
 if __name__ == "__main__":

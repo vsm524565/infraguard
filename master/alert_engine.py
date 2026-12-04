@@ -212,7 +212,10 @@ def valid_outbox_entry(entry):
             and is_number(data.get("created")) and is_number(data.get("next_attempt"))
             and is_count(data.get("attempts"))
             and (entry["channel"] == routing.ROUTES_CHANNEL) == ("route" in data)
-            and ("route" not in data or routing.valid_route(data["route"])))
+            and ("route" not in data or routing.valid_route(data["route"]))
+            # B2: a routed entry may name its domain (absent: an earlier version's)
+            and ("domain" not in data or (entry["channel"] == routing.ROUTES_CHANNEL
+                                          and routing.valid_domain(data["domain"]))))
 
 
 def valid_commit(commit):
@@ -1211,7 +1214,7 @@ class AlertEngine:
                 log("INFO", f"domain: {item['incident_id']} {item['event']} not sent: "
                             f"notifications are off for {domain}.")
             elif kind == "chat":
-                self.routed.append((*note, chat_id))
+                self.routed.append((*note, chat_id, domain))
             else:
                 self.pending.append(note)
             self.domain_handled.append(path)
@@ -1369,6 +1372,7 @@ class AlertDelivery:
 
             if self.now - item.get("created", self.now) > MAX_NOTIFICATION_AGE:
                 log("ERROR", f"{channel}: dropped {item.get('label')} after 24 h of failed delivery.")
+                routing.record_drop(self, channel_state)   # saved before the entry goes
                 path.unlink(missing_ok=True)
                 continue
 
