@@ -1,0 +1,65 @@
+# TEMPLATE ONLY (Phase C). Not in packaging/manifests/master.files, not
+# installed and not enabled by any installer. Contract and provisioning:
+# docs/architecture/panel-isolation.md.
+[Unit]
+Description=InfraGuard Master panel (HTTPS, behind sign-in)
+Documentation=file:///usr/local/lib/infraguard-master/master/panel/app.py
+After=network-online.target infraguard-operator.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+
+# Dedicated account. It is never a member of infraguard-master, whose
+# group can read the bot token (/etc/infraguard-master/alerting.conf).
+# The operator socket group is granted to this unit only; the account
+# has no host group memberships.
+User=infraguard-panel
+Group=infraguard-panel
+SupplementaryGroups=infraguard-operator
+
+# app.py serve runs master/panel/isolation.py first: it exits 2 unless,
+# under this identity, the token cannot be opened (EACCES) and the
+# provisioned layout and ACLs are as documented. Exit 2 is not retried.
+ExecStart=/usr/bin/python3 /usr/local/lib/infraguard-master/master/panel/app.py serve --config /etc/infraguard-panel/panel.json
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=5
+RestartPreventExitStatus=2
+
+# Hardening. InaccessiblePaths is defense in depth: it also hides the
+# Master tree from this unit, so the startup check inside the unit
+# cannot prove the underlying DAC isolation. Verify that separately
+# (panel-isolation.md, "Host verification").
+UMask=0027
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ReadWritePaths=/var/lib/infraguard-panel/domain-setup
+ReadWritePaths=-/etc/infraguard-panel/domains
+InaccessiblePaths=-/etc/infraguard-master
+InaccessiblePaths=-/var/lib/infraguard-master
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+KeyringMode=private
+RemoveIPC=yes
+
+[Install]
+WantedBy=multi-user.target

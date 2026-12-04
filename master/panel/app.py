@@ -36,6 +36,7 @@ sys.path.insert(0, str(HERE))
 import auth  # noqa: E402
 import domain_notifications_api  # noqa: E402
 import domain_writes  # noqa: E402
+import isolation  # noqa: E402
 import panel_gateway  # noqa: E402
 
 STATIC = HERE / "static"
@@ -677,6 +678,7 @@ def main(argv=None):
             auth.write_credentials(args.credentials, args.username, read_new_password())
             print(f"Wrote {args.credentials} for {args.username}.")
             return 0
+        isolation.enforce()     # fail closed before any configuration is read
         config = load_config(args.config)
         server = build_server(config, tls_context(config["tls_cert"], config["tls_key"]))
     except (OSError, ValueError, ssl.SSLError) as error:
