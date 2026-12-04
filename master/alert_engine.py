@@ -39,6 +39,7 @@ import urllib.request
 import uuid
 from pathlib import Path
 
+import alert_domain_routing as routing
 import alert_telegram
 
 OK, WARNING, CRITICAL = "OK", "WARNING", "CRITICAL"
@@ -209,7 +210,12 @@ def valid_outbox_entry(entry):
             and all(isinstance(data.get(field), str) for field in ("id", "label", "text"))
             and entry["name"].endswith(f"-{data['id']}.json")
             and is_number(data.get("created")) and is_number(data.get("next_attempt"))
-            and is_count(data.get("attempts")))
+            and is_count(data.get("attempts"))
+            and (entry["channel"] == routing.ROUTES_CHANNEL) == ("route" in data)
+            and ("route" not in data or routing.valid_route(data["route"]))
+            # B2: a routed entry may name its domain (absent: an earlier version's)
+            and ("domain" not in data or (entry["channel"] == routing.ROUTES_CHANNEL
+                                          and routing.valid_domain(data["domain"]))))
 
 
 def valid_commit(commit):
@@ -320,6 +326,8 @@ class AlertEngine:
         self.changed = set()    # incident IDs to save
         self.silences = []
         self.domain_handled = []  # pending domain files queued in this run
+        self.routed = []          # domain notes for a custom chat (alert_domain_routing)
+        self.domain_report = routing.Report()
 
     # -- paths -----------------------------------------------------------
 
@@ -359,6 +367,7 @@ class AlertEngine:
             return 1
 
         state = read_json(self.root / "state.json", {})
+        scrub_failures(state)   # before anything can write it again (commit, state.json)
         cursor_path = self.root / "cursor.json"
         first_run = not cursor_path.exists()
         cursor = read_json(cursor_path, {"files": {}})
@@ -384,7 +393,7 @@ class AlertEngine:
 
         self._check_receiver(state)
         self._due()
-        self._read_domain_notifications()
+        self._read_domain_notifications(state)
 
         state["last_run"] = self.now
         self._commit(state, cursor)
@@ -395,6 +404,7 @@ class AlertEngine:
         atomic_write_json(self.root / "state.json", state)
 
         ping_heartbeat(self.settings.heartbeat_url, state)
+        routing.write_status(self.root, self.settings, state, self.domain_report, self.now)
         atomic_write_json(self.root / "state.json", state)
         return 0
 
@@ -418,7 +428,7 @@ class AlertEngine:
             "state": state,
             "cursor": cursor,
         }
-        self.pending, self.domain_handled = [], []
+        self.pending, self.domain_handled, self.routed = [], [], []
 
         if not (commit["incidents"] or commit["outbox"] or commit["remove"]):
             atomic_write_json(self.root / "state.json", state)
@@ -503,6 +513,11 @@ class AlertEngine:
             return False
 
         log("WARN", "Completing the save of an interrupted alerting run.")
+        if scrub_failures(commit["state"]):
+            # A record written by an earlier version: rewrite it without the
+            # raw failure text before any of it is applied.
+            atomic_write_json(path, commit)
+            sync_directory(self.root)
         self._apply_commit(commit)
         return True
 
@@ -1131,17 +1146,35 @@ class AlertEngine:
                              f"{incident['key']} {event}", text))
         return True
 
-    def _read_domain_notifications(self):
-        """Queue the domain backend's notifications, oldest first.
+    def _read_domain_notifications(self, state):
+        """Queue the domain backend's notifications, oldest first, routed by
+        the saved per-domain preferences (alert_domain_routing.py).
 
-        They wait in domain/notifications/pending while no channel is set
-        or every server is silenced ("*"), as Agent incidents wait; the
-        backend keeps at most 200. Files are removed in the same commit
-        that writes them to the outbox (_commit), so a crash cannot lose
-        one or queue it twice."""
-        self.domain_handled = []
+        They wait in domain/notifications/pending while no channel is set,
+        every server is silenced ("*") or the preferences cannot be read,
+        as Agent incidents wait; the backend keeps at most 200. Files are
+        removed in the same commit that writes them to the outbox (or, for
+        a domain whose notifications are off, that drops them), so a crash
+        cannot lose one or queue it twice."""
+        self.domain_handled, self.routed = [], []
+        preferences = routing.read_preferences(self.state_dir)
+        report = self.domain_report = routing.Report(preferences)
+        if (state.get("domain_preferences") == "unreadable") != (preferences.state == "unreadable"):
+            if preferences.state == "unreadable":
+                log("ERROR", "domain: notification preferences cannot be read; domain "
+                             "notifications are held until they can.")
+            else:
+                log("INFO", "domain: notification preferences readable again.")
+        state["domain_preferences"] = preferences.state
 
-        if not self.settings.channels or self._silenced(DOMAIN_SILENCE_TARGET):
+        if not self.settings.channels:
+            report.hold = "alerting_disabled"
+        elif self._silenced(DOMAIN_SILENCE_TARGET):
+            report.hold = "silenced"
+        elif preferences.state == "unreadable":
+            report.hold = "preferences_unreadable"
+        if report.hold:
+            report.held = len(list((self.state_dir / DOMAIN_PENDING).glob("[0-9]*.json")))
             return
 
         for path in sorted((self.state_dir / DOMAIN_PENDING).glob("[0-9]*.json")):
@@ -1153,7 +1186,8 @@ class AlertEngine:
             valid = (isinstance(item, dict) and item.get("event") in DOMAIN_EVENTS
                      and isinstance(item.get("incident_id"), str) and item["incident_id"]
                      and isinstance(item.get("text"), str) and item["text"]
-                     and isinstance(item.get("created"), (int, float)))
+                     and isinstance(item.get("created"), (int, float))
+                     and routing.note_domain(item)[0])
 
             if not valid:
                 log("ERROR", f"domain: unreadable notification {path.name} removed.")
@@ -1167,9 +1201,22 @@ class AlertEngine:
                 continue
 
             safe = re.sub(r"[^a-z0-9.-]", "_", f"{item['incident_id']}-{item['event']}")
-            self.pending.append((f"domain-{safe}",
-                                 f"domain {item['incident_id']} {item['event']}",
-                                 item["text"][:1000]))
+            note = (f"domain-{safe}", f"domain {item['incident_id']} {item['event']}",
+                    item["text"][:1000])
+            domain = routing.note_domain(item)[1]
+            kind, chat_id = routing.route(domain, preferences)
+            if domain is None:
+                report.legacy += 1
+                log("WARN", f"domain: {item['incident_id']} {item['event']} has no domain "
+                            "field; sent to the global chat.")
+            if kind == "none":
+                report.suppressed += 1
+                log("INFO", f"domain: {item['incident_id']} {item['event']} not sent: "
+                            f"notifications are off for {domain}.")
+            elif kind == "chat":
+                self.routed.append((*note, chat_id, domain))
+            else:
+                self.pending.append(note)
             self.domain_handled.append(path)
 
     def _notify_text(self, notification_id, text):
@@ -1182,8 +1229,11 @@ class AlertEngine:
         whole fleet going offline must not flood the chat). Names are
         fixed per notification, so one already queued is not queued
         again."""
+        prefix = f"{self.settings.master_name} " if self.settings.master_name else ""
+        routed = routing.routed_entries(self.routed, self.outbox(routing.ROUTES_CHANNEL),
+                                        prefix, self.now)
         if not self.pending:
-            return []
+            return routed
 
         if len(self.pending) > BURST_LIMIT:
             shown = [text for _, _, text in self.pending[:15]]
@@ -1196,7 +1246,6 @@ class AlertEngine:
         else:
             entries = self.pending
 
-        prefix = f"{self.settings.master_name} " if self.settings.master_name else ""
         files = []
 
         for channel in self.settings.channels:
@@ -1218,12 +1267,60 @@ class AlertEngine:
                     "next_attempt": self.now,
                 }})
 
-        return files
+        return files + routed
 
 
 # ----------------------------------------------------------------------
 # Delivery
 # ----------------------------------------------------------------------
+
+# A failed send is logged and kept in state.json as one of these codes
+# only. Telegram's own error text can name chats (a migrated group's new
+# chat ID), so it is never logged, saved or shown.
+FAILURE_TEXT = {
+    "unreachable": "Telegram cannot be reached",
+    "rate_limited": "Telegram asked to slow down",
+    "server_error": "Telegram had a server error",
+    "chat_migrated": "the group became a supergroup with a new chat ID",
+    "bad_request": "Telegram refused the message (wrong chat ID?)",
+    "unauthorized": "Telegram refused the bot token",
+    "forbidden": "the bot cannot post to this chat (removed or blocked)",
+    "not_found": "Telegram does not know this bot token",
+    "refused": "Telegram refused the message",
+}
+
+
+def failure(error):
+    """(code, log text) for a TelegramError, without its description."""
+    if error.migrate_to:
+        code = "chat_migrated"
+    elif not error.status:
+        code = "unreachable"
+    elif error.status == 429:
+        code = "rate_limited"
+    elif error.status >= 500:
+        code = "server_error"
+    else:
+        code = {400: "bad_request", 401: "unauthorized", 403: "forbidden",
+                404: "not_found"}.get(error.status, "refused")
+    return code, FAILURE_TEXT[code] + (f" (HTTP {error.status})" if error.status else "")
+
+
+def scrub_failures(state):
+    """Replace a raw Telegram description that an earlier version kept as a
+    channel's config_error with a code. True when anything was replaced.
+    Called on every state the engine loads (state.json, a recovered
+    commit record) before it can be written again, and before delivery."""
+    changed = False
+    for group in ("channels", "routes"):
+        entries = state.get(group) if isinstance(state, dict) else None
+        for entry in (entries.values() if isinstance(entries, dict) else ()):
+            if isinstance(entry, dict) and "config_error" in entry \
+                    and entry["config_error"] not in FAILURE_TEXT:
+                entry["config_error"] = "refused"
+                changed = True
+    return changed
+
 
 class AlertDelivery:
     """Send each channel's outbox, oldest first, within a time budget.
@@ -1242,8 +1339,12 @@ class AlertDelivery:
         self.started = time.monotonic()
 
     def send_all(self):
+        scrub_failures(self.state)
         for channel in self.settings.channels:
             self._send_channel(channel)
+
+        if "telegram" in self.settings.channels:
+            routing.deliver(self)   # outbox/telegram-routes, per destination
 
     def _send(self, channel, text):
         if channel == "telegram":
@@ -1271,6 +1372,7 @@ class AlertDelivery:
 
             if self.now - item.get("created", self.now) > MAX_NOTIFICATION_AGE:
                 log("ERROR", f"{channel}: dropped {item.get('label')} after 24 h of failed delivery.")
+                routing.record_drop(self, channel_state)   # saved before the entry goes
                 path.unlink(missing_ok=True)
                 continue
 
@@ -1301,18 +1403,19 @@ class AlertDelivery:
         item["next_attempt"] = self.now + delay
         atomic_write_json(path, item)
 
+        code, text = failure(error)
         if not error.retryable:
-            if channel_state.get("config_error") != error.description:
-                channel_state["config_error"] = error.description
+            if channel_state.get("config_error") != code:
+                channel_state["config_error"] = code
                 hint = ""
                 if error.migrate_to:
-                    hint = (f" The group is now a supergroup with chat ID {error.migrate_to};"
+                    hint = (f" Its new chat ID is {routing.mask(error.migrate_to)} (masked);"
                             " run: sudo infraguard-alerts setup")
                 elif error.status in (400, 401, 403, 404):
                     hint = " Check the bot token and group: sudo infraguard-alerts setup"
-                log("ERROR", f"{channel}: {error.description}.{hint} Retrying hourly.")
+                log("ERROR", f"{channel}: {text}.{hint} Retrying hourly.")
         elif "failing_since" not in channel_state:
-            log("WARN", f"{channel}: delivery failing: {error.description}. Retrying; next log when it recovers.")
+            log("WARN", f"{channel}: delivery failing: {text}. Retrying; next log when it recovers.")
 
         channel_state.setdefault("failing_since", self.now)
 

@@ -31,14 +31,33 @@ from operator_view import OperatorView, encode_cursor  # noqa: E402
 
 
 class UnixConnection(http.client.HTTPConnection):
+    """http.client over the Unix socket.
+
+    http.client writes the headers and the body separately. The server
+    answers refused framing (for example 413) from the headers alone and
+    closes without reading the body, as accept_body() documents; a body
+    write after that close fails with EPIPE or ECONNRESET although the
+    answer is already waiting. Like a browser, this client then stops
+    sending and still reads the answer (peer_closed_early records it).
+    A server that closes without answering still fails the request."""
+
     def __init__(self, path):
         super().__init__("localhost", timeout=5)
         self.path_ = path
+        self.peer_closed_early = False
 
     def connect(self):
         self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.sock.settimeout(5)
         self.sock.connect(self.path_)
+
+    def send(self, data):
+        if self.peer_closed_early:
+            return
+        try:
+            super().send(data)
+        except (BrokenPipeError, ConnectionResetError):
+            self.peer_closed_early = True
 
 
 class ApiTestCase(unittest.TestCase):
@@ -68,6 +87,7 @@ class ApiTestCase(unittest.TestCase):
 
     def call(self, method, target, body=None, headers=None):
         connection = UnixConnection(self.socket_path)
+        self.last_connection = connection
         try:
             connection.request(method, target, body=body, headers=headers or {})
             response = connection.getresponse()
@@ -409,6 +429,54 @@ class AcknowledgeApiTests(ApiTestCase):
                 self.assertEqual(status, expected, answer)
         self.assertEqual(self.record.read_bytes(), data)
 
+    def test_oversized_body_is_answered_from_the_headers_alone(self):
+        """Production behaviour behind the old harness race: 413 comes from
+        Content-Length before any body byte is read, then the connection
+        closes. Deterministic: no body is ever sent."""
+        data = self.record.read_bytes()
+        head = (f"POST {self.target} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+                "Content-Length: 1025\r\n\r\n").encode()
+        reply, _ = ContractTests.raw_reply(self, head)
+        self.assertIn(b" 413 ", reply.split(b"\r\n", 1)[0])
+        self.assertEqual(self.record.read_bytes(), data)
+
+    def test_client_reads_the_answer_when_the_server_closes_before_the_body(self):
+        """The harness side, made deterministic: the body is only offered
+        after the server has answered 413 and closed, so the body write
+        always meets a closed peer. The answer is still read and checked."""
+        data = self.record.read_bytes()
+        answered = threading.Event()
+        original = operator_api.OperatorHandler.send_body
+
+        def send_body(handler, *args, **kwargs):
+            try:
+                return original(handler, *args, **kwargs)
+            finally:
+                handler.wfile.flush()
+                handler.connection.shutdown(socket.SHUT_RDWR)
+                answered.set()
+
+        def late_body():
+            self.assertTrue(answered.wait(5))
+            yield b" " * 1025
+
+        headers = {"Content-Type": "application/json", "Content-Length": "1025"}
+        with patch.object(operator_api.OperatorHandler, "send_body", send_body):
+            status, answer, _ = self.call("POST", self.target, body=late_body(), headers=headers)
+        self.assertEqual((status, answer["error"]["code"]), (413, "invalid_request"))
+        self.assertTrue(self.last_connection.peer_closed_early)
+        self.assertEqual(self.record.read_bytes(), data)
+
+    def test_server_closing_without_an_answer_still_fails_the_request(self):
+        """Tolerating an early close never hides a missing answer."""
+        def no_answer(handler, *args, **kwargs):
+            handler.close_connection = True
+            handler.connection.shutdown(socket.SHUT_RDWR)
+
+        with patch.object(operator_api.OperatorHandler, "send_body", no_answer):
+            with self.assertRaises((http.client.RemoteDisconnected, ConnectionError)):
+                self.post(self.target, b" " * 1025)
+
     def test_body_framing_rules_apply(self):
         data = self.record.read_bytes()
         head = (f"POST {self.target} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n").encode()
@@ -608,12 +676,164 @@ class SocketTests(ApiTestCase):
 
         self.assertEqual(operator_api.identity(os.lstat(self.socket_path)), theirs)
 
+    def test_exit_after_replacement_keeps_it_and_releases_everything(self):
+        """server_close compares the path with its pinned socket, so even a
+        replacement created immediately (inode reuse possible on ext4) is
+        kept; the pin and the lock are released either way."""
+        mine = self.server.socket_identity
+        os.unlink(self.socket_path)
+        other = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        other.bind(self.socket_path)
+        self.addCleanup(other.close)
+        theirs = operator_api.identity(os.lstat(self.socket_path))
+        self.assertNotEqual(theirs, mine)
+
+        self.server.server_close()
+
+        self.assertEqual(operator_api.identity(os.lstat(self.socket_path)), theirs)
+        self.assertIsNone(self.server._socket_pin)
+        self.assertIsNone(self.server.socket_identity)
+        fd = operator_api.OperatorServer._acquire_lock(type("L", (), {
+            "lock_path": Path(self.socket_path + ".lock"), "socket_path": self.socket_path})())
+        os.close(fd)
+
+    @staticmethod
+    def open_fds():
+        return set(os.listdir("/proc/self/fd"))
+
+    def assert_lock_free(self, path):
+        fd = operator_api.OperatorServer._acquire_lock(type("L", (), {
+            "lock_path": Path(path + ".lock"), "socket_path": path})())
+        os.close(fd)
+
+    def assert_nothing_listens(self, path):
+        probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            with self.assertRaises(ConnectionRefusedError):
+                probe.connect(path)
+        finally:
+            probe.close()
+
+    def test_pin_failure_after_bind_closes_the_listener_and_releases_the_lock(self):
+        """Pinning failed, so the file cannot be proven ours: it is left
+        for the next start to reclaim as stale, never deleted."""
+        path = str(self.root / "nopin.sock")
+        real = operator_api.pin
+
+        def fail_after_bind(target):
+            if os.path.lexists(target):          # the stale check (nothing there) is real
+                raise OSError("injected pin failure")
+            return real(target)
+
+        before = self.open_fds()
+        with patch.object(operator_api, "pin", side_effect=fail_after_bind):
+            with self.assertRaisesRegex(OSError, "injected pin failure"):
+                operator_api.OperatorServer(path, self.state)
+        self.assertEqual(self.open_fds(), before)
+        self.assert_lock_free(path)
+        self.assertTrue(stat.S_ISSOCK(os.lstat(path).st_mode))
+        self.assert_nothing_listens(path)
+        server = operator_api.OperatorServer(path, self.state)   # reclaims it
+        server.server_close()
+        self.assertFalse(os.path.exists(path))
+
+    def test_chmod_failure_removes_its_own_socket_and_releases_everything(self):
+        path = str(self.root / "nochmod.sock")
+        before = self.open_fds()
+        with patch.object(operator_api.os, "chmod", side_effect=PermissionError(1, "injected")):
+            with self.assertRaises(PermissionError):
+                operator_api.OperatorServer(path, self.state)
+        self.assertEqual(self.open_fds(), before)
+        self.assert_lock_free(path)
+        self.assertFalse(os.path.exists(path))
+
+    def test_failed_start_never_removes_a_replacement(self):
+        """The path is replaced between pin and the failing chmod: the
+        cleanup keeps the replacement (it is not the pinned socket)."""
+        path = str(self.root / "swapped.sock")
+        replacement = []
+
+        def swap_then_fail(target, mode):
+            os.unlink(target)
+            other = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            other.bind(str(target))
+            replacement.append((other, operator_api.identity(os.lstat(target))))
+            raise PermissionError(1, "injected")
+
+        before = self.open_fds()
+        with patch.object(operator_api.os, "chmod", side_effect=swap_then_fail):
+            with self.assertRaises(PermissionError):
+                operator_api.OperatorServer(path, self.state)
+        other, theirs = replacement[0]
+        self.addCleanup(other.close)
+        self.assertEqual(operator_api.identity(os.lstat(path)), theirs)
+        self.assertEqual(self.open_fds() - {str(other.fileno())}, before)
+        self.assert_lock_free(path)
+
+    def test_identity_failure_after_pin_closes_everything(self):
+        path = str(self.root / "nofstat.sock")
+        real, calls = operator_api.identity, []
+
+        def fail_first(info):
+            calls.append(1)
+            if len(calls) == 1:
+                raise OSError("injected identity failure")
+            return real(info)
+
+        before = self.open_fds()
+        with patch.object(operator_api, "identity", side_effect=fail_first):
+            with self.assertRaisesRegex(OSError, "injected identity failure"):
+                operator_api.OperatorServer(path, self.state)
+        self.assertEqual(self.open_fds(), before)
+        self.assert_lock_free(path)
+        self.assertFalse(os.path.exists(path))
+
+    def test_bind_failure_releases_the_lock_and_leaks_nothing(self):
+        # Longer than sun_path: the lock file is fine, bind() fails.
+        path = str(self.root / ("x" * 120 + ".sock"))
+        before = self.open_fds()
+        with self.assertRaises(OSError):
+            operator_api.OperatorServer(path, self.state)
+        self.assertEqual(self.open_fds(), before)
+        self.assert_lock_free(path)
+        self.assertFalse(os.path.exists(path))
+
+    def test_cleanup_continues_when_a_step_fails(self):
+        """_abandon still closes the pin and releases the lock when closing
+        the listener raises."""
+        path = str(self.root / "abandon.sock")
+        before = self.open_fds()
+        server = operator_api.OperatorServer(path, self.state)
+        listener = server.socket
+        server.socket = type("Broken", (), {"close": lambda self: (_ for _ in ()).throw(
+            OSError("injected close failure"))})()
+        with self.assertRaisesRegex(OSError, "injected close failure"):
+            server._abandon()
+        listener.close()
+        self.assertIsNone(server._socket_pin)
+        self.assertIsNone(server._lock_fd)
+        self.assertFalse(os.path.exists(path))   # still provably its own: removed
+        self.assert_lock_free(path)
+        self.assertEqual(self.open_fds(), before)
+
+    def test_exit_removes_its_own_socket_even_after_a_chmod(self):
+        """The change time is not part of the identity: a later chmod of
+        the server's own socket does not leave it behind on exit."""
+        os.chmod(self.socket_path, 0o600)
+        self.server.server_close()
+        self.assertFalse(os.path.exists(self.socket_path))
+
+    def pinned(self, path):
+        fd = operator_api.pin(path)
+        self.addCleanup(os.close, fd)
+        return fd
+
     def test_stale_removal_spares_a_socket_created_meanwhile(self):
         path = str(self.root / "race.sock")
         old = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         old.bind(path)
         old.close()
-        seen = os.lstat(path)          # what the probe looked at
+        seen = self.pinned(path)       # what the probe looked at
         os.unlink(path)                # meanwhile: replaced by another socket
         new = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         new.bind(path)
@@ -627,8 +847,70 @@ class SocketTests(ApiTestCase):
         self.assertEqual(operator_api.identity(os.lstat(path)), created)
 
         # The same file it looked at is removed.
-        operator_api.OperatorServer._unlink_if_same(holder, os.lstat(path))
+        operator_api.OperatorServer._unlink_if_same(holder, self.pinned(path))
         self.assertFalse(os.path.exists(path))
+
+    def test_a_snapshot_identical_to_the_replacement_removes_nothing(self):
+        """The collision seen on ext4 (an inode number and a coarse change
+        time reused by the replacement), made exact on any filesystem: the
+        earlier snapshot equals the replacement's own lstat. A snapshot is
+        refused, so the replacement stays."""
+        path = str(self.root / "collide.sock")
+        new = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        new.bind(path)
+        self.addCleanup(new.close)
+        collided = os.lstat(path)
+        holder = type("Holder", (), {"socket_path": Path(path)})()
+        for snapshot in (collided, tuple(collided), collided.st_ino, True):
+            with self.subTest(snapshot=type(snapshot).__name__):
+                if isinstance(snapshot, int) and not isinstance(snapshot, bool):
+                    # An int is taken as a descriptor: an inode number is not one.
+                    with self.assertRaises(OSError):
+                        operator_api.OperatorServer._unlink_if_same(holder, snapshot)
+                else:
+                    with self.assertRaises(TypeError):
+                        operator_api.OperatorServer._unlink_if_same(holder, snapshot)
+                self.assertEqual(os.lstat(path), collided)
+
+    def test_a_pinned_socket_is_never_confused_with_its_replacement(self):
+        """Replace a pinned socket many times, on the test filesystem (ext4
+        reuses a freed inode at once, tmpfs does not). While pinned, the
+        old inode cannot be reused, so each replacement differs and stays."""
+        holder = type("Holder", (), {"socket_path": self.root / "cycle.sock"})()
+        path = str(holder.socket_path)
+        for _ in range(100):
+            old = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            old.bind(path)
+            old.close()
+            seen = operator_api.pin(path)
+            try:
+                pinned = operator_api.identity(os.fstat(seen))
+                os.unlink(path)
+                new = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                new.bind(path)
+                try:
+                    self.assertNotEqual(operator_api.identity(os.lstat(path)), pinned)
+                    operator_api.OperatorServer._unlink_if_same(holder, seen)
+                    self.assertTrue(stat.S_ISSOCK(os.lstat(path).st_mode))
+                finally:
+                    new.close()
+                    os.unlink(path)
+            finally:
+                os.close(seen)
+
+    def test_pin_refuses_links_and_other_files(self):
+        target = self.root / "regular"
+        target.write_text("keep me")
+        link = self.root / "link.sock"
+        os.symlink(target, link)
+        for path in (target, link):
+            with self.subTest(path=path.name), self.assertRaises(OSError) as caught:
+                operator_api.pin(str(path))
+            self.assertIn("not a socket", str(caught.exception))
+        with self.assertRaises(FileNotFoundError):
+            operator_api.pin(str(self.root / "missing.sock"))
+        self.assertEqual(target.read_text(), "keep me")
+        self.assertTrue(os.path.islink(link))
 
     def test_lock_held_elsewhere_blocks_reclaiming_a_stale_socket(self):
         """A stale-looking socket is not reclaimed while another instance
@@ -812,6 +1094,53 @@ class ClientHangupTests(ApiTestCase):
                 self.assertIn("Traceback", text)
                 self.assertIn(type(failure).__name__, text)
                 self.assertNotIn("client closed the connection", text)
+
+
+class AlertingStatusTests(ApiTestCase):
+    """GET /api/v1/operator/alerting/status (runtime B2): always 200 for a
+    valid request, the file's condition in "evidence"."""
+
+    TARGET = "/api/v1/operator/alerting/status"
+
+    def write(self, data):
+        alerts = Path(self.state) / "alerts"
+        alerts.mkdir(exist_ok=True)
+        (alerts / "channel-status.json").write_text(json.dumps(data))
+
+    def test_evidence_over_the_socket(self):
+        import test_alert_status_view as sample
+        status, body = self.get(self.TARGET)
+        self.assertEqual((status, body["alerting"]["evidence"], body["alerting"]["global"]),
+                         (200, "missing", None))
+        data = sample.source(generated_at=fx.NOW - 30, token="123456:secret-token")
+        data["global"]["description"] = "Bad Request: chat -1004445556667"
+        self.write(data)
+        status, body = self.get(self.TARGET)
+        self.assertEqual((status, body["alerting"]["evidence"], body["alerting"]["age_seconds"]),
+                         (200, "fresh", 30))
+        self.assertEqual(body["alerting"]["global"]["delivery"], "no_recent_failure")
+        self.assertNotIn("secret-token", json.dumps(body))
+        self.assertNotIn("4445556667", json.dumps(body))
+        self.assertEqual(body, operator_api.route(OperatorView(self.state, now=fx.NOW),
+                                                  self.TARGET)[1])
+        self.write(sample.source(generated_at=fx.NOW - 121))
+        _, body = self.get(self.TARGET)
+        self.assertEqual((body["alerting"]["evidence"], body["alerting"]["generated_at"],
+                          body["alerting"]["preferences"]), ("stale", fx.NOW - 121, None))
+        self.write(sample.source(generated_at=fx.NOW + 6))
+        self.assertEqual(self.get(self.TARGET)[1]["alerting"]["evidence"], "future")
+        self.write({"schema": "other"})
+        self.assertEqual(self.get(self.TARGET)[1]["alerting"]["evidence"], "invalid")
+
+    def test_request_validation_is_unchanged(self):
+        self.assertEqual(self.get(self.TARGET + "?verbose=1")[0], 400)
+        self.assertEqual(self.get(self.TARGET + "?")[0], 200)
+        self.assertEqual(self.get("/api/v1/operator/alerting")[0], 404)
+        self.assertEqual(self.get("/api/v1/operator/alerting/status/x")[0], 404)
+        for method in ("POST", "PUT", "DELETE"):
+            status, body, _ = self.call(method, self.TARGET, body=b"{}",
+                                        headers={"Content-Type": "application/json"})
+            self.assertEqual((status, body["error"]["code"]), (405, "method_not_allowed"))
 
 
 class EntryPointTests(unittest.TestCase):

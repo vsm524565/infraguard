@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>InfraGuard Master panel · Read-only</title>
+  <link rel="stylesheet" href="panel.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <div class="layout">
+    <aside>
+      <div>
+        <div class="brand">Infra<span>Guard</span></div>
+        <div class="brand-sub">Master panel · Read-only</div>
+      </div>
+      <nav aria-label="Master panel">
+        <a href="#/servers" data-nav="servers">Servers</a>
+        <a href="#/incidents" data-nav="incidents">Incidents</a>
+        <a href="#/domains" data-nav="domains">Domains</a>
+      </nav>
+      <div class="contract-note">
+        <strong>GET Contract Scope</strong>
+        Uses Operator API v1 read endpoints:
+        <code>GET /agents</code>, <code>GET /agents/{id}</code>,
+        <code>GET /incidents</code>, <code>GET /incidents/{id}</code>,
+        <code>GET /domains</code>, <code>GET /domains/{domain}</code>.
+        Add domain previews a draft; Save is offered only by the signed-in panel
+        when saving is enabled on this Master.
+      </div>
+    </aside>
+
+    <main id="main-content" tabindex="-1">
+      <header class="top">
+        <div class="top-meta">
+          <span class="pill" id="mode-pill">Read-only · Live gateway</span>
+          <span id="mode-detail">Same-origin GET adapter · Operator API v1</span>
+        </div>
+        <div class="harness">
+          <div id="fixture-controls" class="harness" hidden>
+            <label for="scenario-select">Fixture scenario
+              <select id="scenario-select" aria-label="Synthetic API scenario">
+                <option value="normal">Normal (multi-page + partial domain)</option>
+                <option value="empty">Empty store (0 agents / 0 domains)</option>
+                <option value="stale">Stale fleet &amp; delayed telemetry</option>
+                <option value="domains_503">Domains 503 (Fleet &amp; Incidents OK)</option>
+                <option value="incidents_503">Incidents 503 (Fleet &amp; Domains OK)</option>
+                <option value="unavailable">All API routes 503</option>
+              </select>
+            </label>
+          </div>
+          <button type="button" id="refresh-btn">Reload view</button>
+        </div>
+      </header>
+
+      <div id="live-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+      <section id="screen" aria-labelledby="page-title"></section>
+    </main>
+  </div>
+  <script type="module" src="panel.js"></script>
+</body>
+</html>

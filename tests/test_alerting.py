@@ -46,6 +46,7 @@ class FakeTelegram:
 
     def __init__(self):
         self.sent = []
+        self.chats = []      # chat_id of each sent message, in order
         self.paths = []
         self.replies = []
         fake = self
@@ -65,6 +66,7 @@ class FakeTelegram:
 
                 if status == 200 and reply.get("ok") and self.path.endswith("/sendMessage"):
                     fake.sent.append(body["text"])
+                    fake.chats.append(body["chat_id"])
 
                 data = json.dumps(reply).encode()
                 self.send_response(status)
@@ -1406,9 +1408,150 @@ class DeliveryTests(AlertingTestCase):
         self.run_engine(T0 + 70 + 3601)
 
         output = self.log.getvalue()
-        self.assertEqual(output.count("supergroup with chat ID -1001234567890"), 1)
+        self.assertEqual(output.count("Its new chat ID is ***7890 (masked)"), 1)
+        self.assertNotIn("1234567890", output)
         self.assertNotIn(TOKEN, output)
         self.assertEqual(self.sent(), [])
+
+    def assert_no_ids(self, *secrets):
+        alerts = self.state / "alerts"
+        texts = {"log": self.log.getvalue(), "state": (alerts / "state.json").read_text(),
+                 "status": (alerts / "channel-status.json").read_text()}
+        for name, text in texts.items():
+            for secret in secrets:
+                with self.subTest(file=name, secret=secret[:8]):
+                    self.assertNotIn(secret, text)
+
+    def test_telegram_error_text_is_never_logged_or_saved(self):
+        """Telegram's description can name the original chat, a migrated
+        chat and (echoed) the token: only codes are logged and saved."""
+        migrated = "-1009998887776"
+        description = f"Bad Request: chat {CHAT} moved to {migrated}; token {TOKEN}"
+        self.telegram.replies = [
+            (500, {"ok": False, "description": description}),
+            (400, {"ok": False, "description": description,
+                   "parameters": {"migrate_to_chat_id": int(migrated)}})]
+        self.change(T0 + 60, "disk", "OK", "CRITICAL", {"usage_percent": "93"})
+        self.run_engine(T0 + 70)    # retryable: WARN
+        self.run_engine(T0 + 101)   # migrated: ERROR
+        output = self.log.getvalue()
+        self.assertIn("telegram: delivery failing: Telegram had a server error (HTTP 500).", output)
+        self.assertIn("telegram: the group became a supergroup with a new chat ID (HTTP 400). "
+                      "Its new chat ID is ***7776 (masked);", output)
+        state = json.loads((self.state / "alerts" / "state.json").read_text())
+        self.assertEqual(state["channels"]["telegram"]["config_error"], "chat_migrated")
+        status = json.loads((self.state / "alerts" / "channel-status.json").read_text())
+        self.assertEqual((status["global"]["delivery"], status["global"]["reason"]),
+                         ("config_error", "chat_migrated"))
+        self.assert_no_ids(CHAT, CHAT.lstrip("-"), migrated, migrated.lstrip("-"), TOKEN,
+                           "moved to")
+
+    def test_raw_text_left_by_an_earlier_version_is_scrubbed(self):
+        migrated = "-1009998887776"
+        path = self.state / "alerts" / "state.json"
+        state = json.loads(path.read_text())
+        state["channels"] = {"telegram": {"failing_since": T0, "config_error":
+                                          f"Bad Request: migrated to {migrated}"}}
+        path.write_text(json.dumps(state))
+        self.run_engine(T0 + 60)
+        state = json.loads(path.read_text())
+        self.assertEqual(state["channels"]["telegram"]["config_error"], "refused")
+        self.assert_no_ids(migrated, migrated.lstrip("-"))
+
+    # -- legacy raw failure text (review round 2) --------------------------
+
+    MIGRATED = "-1009998887776"
+
+    def legacy_text(self):
+        return f"Bad Request: chat {CHAT} moved to {self.MIGRATED}; token {TOKEN}"
+
+    def legacy_state(self):
+        """state.json as an earlier version left it: raw text as config_error."""
+        path = self.state / "alerts" / "state.json"
+        state = json.loads(path.read_text())
+        state["channels"] = {"telegram": {"failing_since": T0, "config_error": self.legacy_text()}}
+        state["routes"] = {"0123456789abcdef": {"masked": "***7776", "failing_since": T0,
+                                                "config_error": self.legacy_text()}}
+        path.write_text(json.dumps(state))
+        return state
+
+    def assert_clean(self, stage, *names):
+        secrets = (CHAT, CHAT.lstrip("-"), self.MIGRATED, self.MIGRATED.lstrip("-"), TOKEN,
+                   "moved to")
+        alerts = self.state / "alerts"
+        texts = {"log": self.log.getvalue()}
+        for name in names:
+            texts[name] = (alerts / name).read_text()
+        for name, text in texts.items():
+            for secret in secrets:
+                with self.subTest(stage=stage, file=name, secret=secret[:8]):
+                    self.assertNotIn(secret, text)
+
+    def test_legacy_text_never_reaches_a_new_commit_or_state(self):
+        """Loaded state is scrubbed before anything is written: a run that
+        stops after its commit record (before delivery), its recovery and
+        the retry write no secret."""
+        self.legacy_state()
+        self.change(T0 + 60, "disk", "OK", "CRITICAL", {"usage_percent": "93"})
+
+        class Crash(BaseException):
+            pass
+
+        with patch.object(alert_engine.AlertEngine, "_apply_commit", side_effect=Crash):
+            with self.assertRaises(Crash):
+                self.run_engine(T0 + 70)
+        self.assertTrue((self.state / "alerts" / alert_engine.COMMIT_FILE).exists())
+        self.assert_clean("crashed before delivery", alert_engine.COMMIT_FILE)
+
+        self.telegram.replies = [(502, {"ok": False, "description": self.legacy_text()})]
+        self.run_engine(T0 + 80)   # recovery, then a failed retry
+        self.assertFalse((self.state / "alerts" / alert_engine.COMMIT_FILE).exists())
+        self.assert_clean("recovered", "state.json", "channel-status.json")
+        state = json.loads((self.state / "alerts" / "state.json").read_text())
+        self.assertEqual(state["channels"]["telegram"]["config_error"], "refused")
+
+        self.run_engine(T0 + 111)   # retried after the backoff: sent
+        self.assertEqual(len(self.sent()), 1)
+        self.assert_clean("retried", "state.json", "channel-status.json")
+
+    def test_recovered_commit_is_rewritten_before_it_is_applied(self):
+        """A commit record an earlier version wrote with raw text: rewritten
+        without it before anything is applied, so even a second stop
+        leaves no secret on disk."""
+        commit = {"version": alert_engine.COMMIT_VERSION, "incidents": {}, "outbox": [],
+                  "remove": [], "cursor": {"files": {}}, "state": self.legacy_state()}
+        path = self.state / "alerts" / alert_engine.COMMIT_FILE
+        path.write_text(json.dumps(commit))
+        self.assertTrue(alert_engine.valid_commit(commit))
+
+        class Crash(BaseException):
+            pass
+
+        with patch.object(alert_engine.AlertEngine, "_apply_commit", side_effect=Crash):
+            with self.assertRaises(Crash):
+                self.run_engine(T0 + 60)
+        self.assert_clean("rewritten", alert_engine.COMMIT_FILE)
+        self.assertEqual(json.loads(path.read_text())["state"]["channels"]["telegram"]
+                         ["config_error"], "refused")
+
+        self.run_engine(T0 + 61)   # recovery completes, then a normal run
+        self.assertFalse(path.exists())
+        self.assert_clean("applied", "state.json", "channel-status.json")
+        routes = json.loads((self.state / "alerts" / "state.json").read_text()).get("routes", {})
+        self.assertEqual(routes, {})   # nothing queued for it: forgotten
+
+    def test_every_failure_maps_to_a_known_code(self):
+        cases = ((0, None, "unreachable"), (429, None, "rate_limited"), (502, None, "server_error"),
+                 (400, None, "bad_request"), (401, None, "unauthorized"), (403, None, "forbidden"),
+                 (404, None, "not_found"), (409, None, "refused"), (400, "-1001", "chat_migrated"))
+        for status, migrate_to, expected in cases:
+            with self.subTest(status=status):
+                error = alert_telegram.TelegramError(f"text {CHAT} {TOKEN}", status=status,
+                                                     migrate_to=migrate_to)
+                code, text = alert_engine.failure(error)
+                self.assertEqual(code, expected)
+                self.assertNotIn(CHAT, text)
+                self.assertNotIn(TOKEN, text)
 
     def test_notification_older_than_a_day_is_dropped(self):
         self.telegram.replies = [(502, {"ok": False})] * 50

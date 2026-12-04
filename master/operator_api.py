@@ -13,13 +13,15 @@ The Agent receiver keeps its own listener; this is a separate process.
     GET /api/v1/operator/incidents/<incident-id>
     GET /api/v1/operator/domains                 ?limit=&cursor=
     GET /api/v1/operator/domains/<domain>
+    GET /api/v1/operator/alerting/status         alerts/channel-status.json, projected
     POST /api/v1/operator/incidents/<incident-id>/acknowledge
                                                   {"revision": "..."}
     POST /api/v1/operator/incidents/<incident-id>/close
                                                   {"revision": "...", "reason": "..."}
+    POST /api/v1/operator/domains/setup/preview  {wizard draft}; saves nothing
 
 Every other method and target is refused (405). Contract:
-docs/architecture/operator-api.md.
+docs/architecture/operator-api.md; the preview: domain-setup-api.md.
 """
 
 import errno
@@ -40,7 +42,9 @@ from urllib.parse import parse_qs, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import alert_status_view  # noqa: E402
 import domain_bridge  # noqa: E402
+import domain_setup  # noqa: E402
 import operator_actions  # noqa: E402
 import operator_view  # noqa: E402
 from operator_view import OperatorView, ViewError  # noqa: E402
@@ -68,9 +72,12 @@ QUERY_KEYS = {
     "incident": set(),
     "domains": {"limit", "cursor"},
     "domain": set(),
+    "alerting": set(),
 }
 BRIDGE_ROUTES = {"domains", "domain"}
 ACTION_RE = re.compile(re.escape(PREFIX) + r"/incidents/([^/]+)/(acknowledge|close)/?")
+PREVIEW_RE = re.compile(re.escape(PREFIX) + r"/domains/setup/preview/?")
+PREVIEW = "preview"
 
 
 def peer_uid(connection):
@@ -83,11 +90,35 @@ def peer_uid(connection):
         return None
 
 
+PIN_FLAGS = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
 def identity(info):
-    """Which file an lstat() result describes. Device and inode alone are
-    not enough: a removed socket's inode number can be reused at once by
-    the next one, so the change time (to the nanosecond) is added."""
-    return info.st_dev, info.st_ino, info.st_ctime_ns
+    """Which file a stat result describes: (device, inode).
+
+    Only exact while the inode is pinned (see pin()). A stat snapshot of
+    a file that may since have been removed proves nothing: the inode
+    number can be given to the next file at once, and the change time
+    can repeat too (coarse filesystem timestamps), so removal decisions
+    never compare against a snapshot."""
+    return info.st_dev, info.st_ino
+
+
+def pin(path):
+    """An O_PATH descriptor on the socket file at `path` (a symbolic link
+    is opened as itself and refused). While it is open the inode stays
+    allocated, even after the path is unlinked, so no other file can get
+    its (device, inode): identity() of the pinned file is then exact.
+    Raises FileNotFoundError when nothing is there, OSError when it is
+    not a socket."""
+    fd = os.open(path, PIN_FLAGS)
+    try:
+        if not stat.S_ISSOCK(os.fstat(fd).st_mode):
+            raise OSError(f"{path} exists and is not a socket; not replacing it.")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def route(view, target):
@@ -119,6 +150,10 @@ def route(view, target):
     elif len(segments) == 2 and segments[0] == "domains":
         name, call = "domain", lambda q: domain_bridge.get_domain(
             view.state_dir, segments[1], int(view.now))
+    elif segments == ["alerting", "status"]:
+        # Always 200: the file's condition is the "evidence" (runtime B2).
+        name, call = "alerting", lambda q: alert_status_view.operator_body(
+            view.state_dir, view.now)
     else:
         return error(404, "not_found", "No such operator endpoint.")
 
@@ -140,6 +175,24 @@ def route(view, target):
         return error(failure.status, failure.code, failure.message)
 
 
+def json_media(content_type):
+    """True for application/json, optionally with charset=utf-8: the
+    rule operator_actions applies to incident actions."""
+    media, _, params = (content_type or "").partition(";")
+    return (media.strip().lower() == operator_actions.MEDIA_TYPE
+            and params.strip().lower() in ("", "charset=utf-8"))
+
+
+def preview(content_type, body):
+    """(status, body) for a domain setup preview request body. A preview
+    that ran answers 200 whether or not the draft is valid; its problems
+    are in "errors", keyed by wizard step. Nothing is saved, no crontab
+    is changed and nothing is sent (see domain_setup.preview)."""
+    if not json_media(content_type):
+        return error(415, "unsupported_media_type", "Send the body as application/json.")
+    return 200, {"api_version": operator_view.API_VERSION, **domain_setup.preview_body(body)}
+
+
 def error(status, code, message):
     return status, {"api_version": operator_view.API_VERSION,
                     "error": {"code": code, "message": message}}
@@ -147,12 +200,17 @@ def error(status, code, message):
 
 def action_target(target):
     """For a POST target: (incident ID, action, None) for an incident
-    action (acknowledge or close), (None, action, refusal) for a malformed
-    one, (None, None, None) for any other path (refused with 405 by the
-    caller). An over-long target is refused before matching."""
+    action (acknowledge or close), (None, PREVIEW, None) for the domain
+    setup preview, (None, action, refusal) for a malformed one, (None,
+    None, None) for any other path (refused with 405 by the caller). An
+    over-long target is refused before matching."""
     if len(target) > MAX_TARGET_LENGTH:
         return None, None, error(414, "invalid_request", "Request target too long.")
     parts = urlsplit(target)
+    if PREVIEW_RE.fullmatch(parts.path):
+        if parts.query:
+            return None, PREVIEW, error(400, "invalid_request", "The preview takes no query parameters.")
+        return None, PREVIEW, None
     match = ACTION_RE.fullmatch(parts.path)
     if match is None:
         return None, None, None
@@ -285,7 +343,8 @@ class OperatorHandler(BaseHTTPRequestHandler):
             return
         self.close_connection = True
         self.send_body(*error(405, "method_not_allowed",
-                              "Only GET, and POST to an incident's acknowledge or close action, are accepted."))
+                              "Only GET, and POST to an incident's acknowledge or close action "
+                              "or to the domain setup preview, are accepted."))
 
     def do_POST(self):
         incident_id, action, refusal = action_target(self.path)
@@ -293,7 +352,10 @@ class OperatorHandler(BaseHTTPRequestHandler):
             return self.refuse()
         # The body is framed, bounded (per action) and read before any
         # answer, as for every request; then the connection is closed.
-        limit = operator_actions.MAX_BODY_BYTES.get(action, operator_actions.MAX_ACTION_BYTES)
+        if action == PREVIEW:
+            limit = domain_setup.MAX_DRAFT_BYTES
+        else:
+            limit = operator_actions.MAX_BODY_BYTES.get(action, operator_actions.MAX_ACTION_BYTES)
         length, framing = self.body_framing()
         self.close_connection = True
         if framing is None and length > limit:
@@ -313,6 +375,9 @@ class OperatorHandler(BaseHTTPRequestHandler):
             self.send_body(*error(403, "forbidden", "The caller's user ID could not be verified."))
             return
         content_type, body = self.headers.get("Content-Type"), b"".join(chunks)
+        if action == PREVIEW:
+            self.send_body(*preview(content_type, body))
+            return
         if action == "close":
             parsed, refusal = operator_actions.parse_close(content_type, body)
             if refusal is not None:
@@ -354,6 +419,7 @@ class OperatorServer(socketserver.UnixStreamServer):
         self.socket_path = Path(socket_path)
         self.lock_path = Path(f"{socket_path}.lock")
         self.socket_identity = None  # identity() of the socket this server created
+        self._socket_pin = None      # pin() of that socket, held for the server's lifetime
         self._lock_fd = self._acquire_lock()
         try:
             self._replace_stale_socket()
@@ -362,11 +428,12 @@ class OperatorServer(socketserver.UnixStreamServer):
                 super().__init__(str(self.socket_path), OperatorHandler)
             finally:
                 os.umask(old_umask)
+            # Still under the lifetime lock, so this is the socket just bound.
+            self._socket_pin = pin(self.socket_path)
             os.chmod(self.socket_path, mode)
-            # After chmod, which changes the change time recorded here.
-            self.socket_identity = identity(os.lstat(self.socket_path))
+            self.socket_identity = identity(os.fstat(self._socket_pin))
         except BaseException:
-            self._release_lock()
+            self._abandon()
             raise
 
     # A client that hangs up before reading the whole answer (for
@@ -398,6 +465,31 @@ class OperatorServer(socketserver.UnixStreamServer):
             raise
         return fd
 
+    def _abandon(self):
+        """Undo a partial construction: close the listener (if bind got
+        that far), remove the socket file only when it is provably the
+        pinned one (never a replacement, and nothing when pinning itself
+        failed: a leftover socket is reclaimed as stale by the next
+        start), then close the pin and release the lock. Each step runs
+        even if an earlier one fails."""
+        try:
+            listener = getattr(self, "socket", None)
+            if listener is not None:
+                listener.close()
+        finally:
+            try:
+                if self._socket_pin is not None:
+                    self._unlink_if_same(self._socket_pin)
+            finally:
+                self._close_pin()
+                self.socket_identity = None
+                self._release_lock()
+
+    def _close_pin(self):
+        if self._socket_pin is not None:
+            os.close(self._socket_pin)
+            self._socket_pin = None
+
     def _release_lock(self):
         if self._lock_fd is not None:
             os.close(self._lock_fd)  # closing the descriptor releases the flock
@@ -415,13 +507,18 @@ class OperatorServer(socketserver.UnixStreamServer):
         permission to connect or a full backlog (EAGAIN), says nothing
         about whether a server is still listening, so starting is refused
         and the path is left alone. Any file that is not a socket is never
-        deleted."""
+        deleted. The socket is pinned before the probe, so only that file
+        can be removed, never one that replaced it meanwhile."""
         try:
-            info = os.lstat(self.socket_path)
+            pinned = pin(self.socket_path)
         except FileNotFoundError:
             return
-        if not stat.S_ISSOCK(info.st_mode):
-            raise OSError(f"{self.socket_path} exists and is not a socket; not replacing it.")
+        try:
+            self._probe_and_reclaim(pinned)
+        finally:
+            os.close(pinned)
+
+    def _probe_and_reclaim(self, pinned):
         probe = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         probe.settimeout(2)
         try:
@@ -432,20 +529,30 @@ class OperatorServer(socketserver.UnixStreamServer):
             if failure.errno != errno.ECONNREFUSED:
                 raise OSError(f"Cannot tell whether {self.socket_path} is still in use "
                               f"({failure.strerror or failure}); not replacing it.") from failure
-            self._unlink_if_same(info)
+            self._unlink_if_same(pinned)
             return
         finally:
             probe.close()
         raise OSError(f"Another operator API is already listening on {self.socket_path}.")
 
-    def _unlink_if_same(self, info):
-        """Unlink the socket path only if it is still the file `info`
-        describes, so a replacement created meanwhile is never removed."""
+    def _unlink_if_same(self, pinned):
+        """Unlink the socket path only if it is still the socket that the
+        descriptor `pinned` (from pin()) holds, so a replacement created
+        meanwhile is never removed. A stat snapshot is refused: it cannot
+        tell a replacement that reused the inode number from the original.
+
+        Linux cannot unlink by inode, so a few instructions separate this
+        lstat from the unlink. Cooperating instances never run then (the
+        lifetime lock); only a process that ignores the lock and can write
+        the socket's directory could swap the file in that window."""
+        if isinstance(pinned, bool) or not isinstance(pinned, int):
+            raise TypeError("_unlink_if_same needs a pinned descriptor, not a stat snapshot")
+        expected = identity(os.fstat(pinned))
         try:
             current = os.lstat(self.socket_path)
         except FileNotFoundError:
             return
-        if stat.S_ISSOCK(current.st_mode) and identity(current) == identity(info):
+        if stat.S_ISSOCK(current.st_mode) and identity(current) == expected:
             os.unlink(self.socket_path)
 
     def server_close(self):
@@ -454,16 +561,11 @@ class OperatorServer(socketserver.UnixStreamServer):
         something else has replaced it, that file stays."""
         super().server_close()
         try:
-            if self.socket_identity is not None:
-                try:
-                    current = os.lstat(self.socket_path)
-                except FileNotFoundError:
-                    pass
-                else:
-                    if stat.S_ISSOCK(current.st_mode) and identity(current) == self.socket_identity:
-                        os.unlink(self.socket_path)
-                self.socket_identity = None
+            if self._socket_pin is not None:
+                self._unlink_if_same(self._socket_pin)
         finally:
+            self._close_pin()
+            self.socket_identity = None
             self._release_lock()
 
 

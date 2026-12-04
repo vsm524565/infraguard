@@ -1,5 +1,7 @@
 # Domain monitoring operator flow
 
+Complete the current local setup first. The Node.js frontend transition is deferred to deployment preparation. See the [frontend transition handover](node-frontend-handover.md) for the current baseline and Claude assignment.
+
 Domains is a top-level area in the InfraGuard Web UI. The rollout follows the [Web UI roadmap](../11-roadmap.md). The view stage covers finding problems and examining evidence. The management stage adds configuration and incident actions. Both stages use the same Master API as the operator CLI. Use the Domains page as the shared entry point for monitoring and adding domains, with search and **Add domain** above the list. Saving a domain returns to the list with its new row ready to open. The pilot uses one local probe. Multi-location screens, filters, and tests are deferred.
 
 ## Screen map

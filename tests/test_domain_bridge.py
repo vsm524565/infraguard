@@ -12,9 +12,12 @@ backend. Offline: everything is on 127.0.0.1.
 import base64
 import json
 import os
+import re
+import shutil
 import socket
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -306,11 +309,71 @@ class Reads(unittest.TestCase):
 
 
 class Packaging(unittest.TestCase):
-    def test_master_package_ships_every_domain_program(self):
-        manifest = (ROOT / "packaging" / "manifests" / "master.files").read_text().splitlines()
+    MANIFEST = ROOT / "packaging" / "manifests" / "master.files"
+
+    def manifest(self):
+        return self.MANIFEST.read_text().splitlines()
+
+    def test_master_package_ships_every_integrated_domain_program(self):
+        manifest = self.manifest()
         for path in sorted((ROOT / "master").glob("domain*")):
             with self.subTest(path.name):
                 self.assertIn(f"master/{path.name}", manifest)
+
+    def test_master_package_ships_the_dispatcher_and_what_it_sources(self):
+        # domain_setup runs the dispatcher, which sources these at start.
+        manifest = self.manifest()
+        self.assertIn("domain-monitor/domain-dispatch.sh", manifest)
+        sourced = re.findall(r'^source "\$DISPATCH_DIR/([^"]+)"', DISPATCH.read_text(), re.M)
+        self.assertEqual(sorted(sourced), ["schedule.sh", "spool.sh"])
+        for name in sourced:
+            with self.subTest(name):
+                self.assertIn(f"domain-monitor/{name}", manifest)
+
+    def test_packaged_preview_runs_from_the_installed_layout(self):
+        """Builds the Master package in a scratch tree, unpacks it as the
+        installer does, and runs the preview there: the dispatcher path
+        resolves inside the package and the operator API imports it."""
+        work = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        tree = work / "tree"
+        (tree / "packaging").mkdir(parents=True)
+        for name in ("build-master.sh", "install-master.sh"):
+            shutil.copy2(ROOT / "packaging" / name, tree / "packaging" / name)
+        shutil.copytree(ROOT / "packaging" / "manifests", tree / "packaging" / "manifests")
+        for line in self.manifest():
+            if line and not line.startswith("#"):
+                source = line.split(" -> ")[0]
+                (tree / source).parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(ROOT / source, tree / source)
+        build = subprocess.run(["bash", str(tree / "packaging" / "build-master.sh")],
+                               capture_output=True, text=True, timeout=120, check=False)
+        self.assertEqual(build.returncode, 0, build.stderr)
+        [archive] = (tree / "packaging" / "dist-master").glob("infraguard-master-*.tar.gz")
+        with tarfile.open(archive) as package:
+            package.extractall(work / "install", filter="data")
+        [installed] = (work / "install").iterdir()
+        dispatcher = installed / "domain-monitor" / "domain-dispatch.sh"
+        self.assertTrue(os.access(dispatcher, os.X_OK))
+
+        program = (
+            "import json, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "import domain_setup, operator_api\n"
+            "print(json.dumps({'dispatch': str(domain_setup.DISPATCH),\n"
+            "                  'route': operator_api.domain_setup is domain_setup,\n"
+            "                  'result': domain_setup.preview({'domain': 'example.com'},\n"
+            "                                                 now=1795000000)}))\n")
+        run = subprocess.run([sys.executable, "-I", "-c", program, str(installed / "master")],
+                             capture_output=True, text=True, timeout=60, check=False,
+                             cwd=work)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        answer = json.loads(run.stdout)
+        self.assertEqual(answer["dispatch"], str(dispatcher.resolve()))
+        self.assertTrue(answer["route"])
+        result = answer["result"]
+        self.assertTrue(result["valid"], result["errors"])
+        self.assertEqual(len(result["next_runs"]["dns"]), 3)
+        self.assertEqual(result["config"]["domains"][0]["domain"], "example.com")
 
 STAND_IN_PROBE = f"""#!/usr/bin/env python3
 # Prints a contract-valid document for the --slot and --checks it is given.
@@ -332,8 +395,13 @@ class Chain(unittest.TestCase):
         stand_in.write_text(STAND_IN_PROBE)
         stand_in.chmod(0o755)
         config = probe.dir / "domains.json"
+        # http (:15) and mail_dns (:30) are off: the stand-in document has no
+        # rows for them, and the dispatcher's 10-minute grace window would
+        # otherwise schedule them at some wall-clock minutes.
         config.write_text(json.dumps({"schema": "infraguard.domain-config", "schema_version": 1,
-                                      "domains": [{"domain": DOMAIN}]}))
+                                      "domains": [{"domain": DOMAIN, "checks": {
+                                          "http": {"enabled": False},
+                                          "mail_dns": {"enabled": False}}}]}))
         env = {**probe.env, "INFRAGUARD_STATE_DIR": str(probe.dir / "state"),
                "INFRAGUARD_DOMAIN_PROBE": str(stand_in),
                "INFRAGUARD_DOMAIN_SUBMITTER": str(SUBMIT)}

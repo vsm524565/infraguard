@@ -15,13 +15,16 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "master"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import domain_bridge  # noqa: E402
+import domain_setup  # noqa: E402
 import infraguard_operator as cli  # noqa: E402
+import operator_api  # noqa: E402
 import operator_fixtures as fx  # noqa: E402
 from domain_documents import DOMAIN, WWW, at, document, epoch  # noqa: E402
 from operator_view import encode_cursor  # noqa: E402
@@ -197,6 +200,175 @@ class Routes(DomainApiTestCase):
                     locked.chmod(0o750)
         # A domain that was never recorded is still 404 next to readable state.
         self.assertEqual(self.get(f"{PREFIX}/domains/unknown-domain.com")[0], 404)
+
+
+PREVIEW = f"{PREFIX}/domains/setup/preview"
+STEPS = {"domain", "schedules", "notifications", "review"}
+
+
+class SetupPreview(ApiTestCase):
+    """POST /domains/setup/preview runs master/domain_setup.py with the real
+    dispatcher and saves, schedules and sends nothing."""
+
+    def setUp(self):
+        super().setUp()
+        # Commands a save or a notification would use: each one records
+        # that it ran. They are first on PATH, which the dispatcher inherits.
+        self.bin = self.root / "bin"
+        self.bin.mkdir()
+        self.ran = self.root / "ran"
+        for name in ("crontab", "curl", "systemctl", "logger"):
+            stub = self.bin / name
+            stub.write_text(f'#!/bin/sh\necho {name} >> "{self.ran}"\n')
+            stub.chmod(0o755)
+        path = patch.dict(os.environ, {"PATH": f"{self.bin}:{os.environ.get('PATH', '/usr/bin:/bin')}"})
+        path.start()
+        self.addCleanup(path.stop)
+        # Scratch directories the preview creates, to check they are removed.
+        self.scratch = []
+        real_mkdtemp = domain_setup.tempfile.mkdtemp
+
+        def mkdtemp(*args, **kwargs):
+            self.scratch.append(Path(real_mkdtemp(*args, **kwargs)))
+            return str(self.scratch[-1])
+
+        scratch = patch.object(domain_setup.tempfile, "mkdtemp", side_effect=mkdtemp)
+        scratch.start()
+        self.addCleanup(scratch.stop)
+
+    def post(self, body, content_type="application/json", target=PREVIEW):
+        if not isinstance(body, bytes):
+            body = json.dumps(body).encode()
+        headers = {"Content-Type": content_type} if content_type else {}
+        status, answer, _ = self.call("POST", target, body=body, headers=headers)
+        return status, answer
+
+    def snapshot(self):
+        """Every path under the state directory with its mode, size,
+        modification time and content."""
+        files = {}
+        for path in sorted(self.state.rglob("*")):
+            info = path.lstat()
+            data = path.read_bytes() if path.is_file() else None
+            files[str(path.relative_to(self.state))] = (info.st_mode, info.st_size,
+                                                        info.st_mtime_ns, data)
+        return files
+
+    def assert_no_side_effects(self, before):
+        self.assertEqual(self.snapshot(), before)
+        self.assertFalse(self.ran.exists(), "a save or notification command ran")
+        for scratch in self.scratch:
+            self.assertFalse(scratch.exists(), scratch)
+
+    def test_valid_draft_is_previewed_and_nothing_is_saved(self):
+        before = self.snapshot()
+        draft = {"domain": "Example.COM.", "timezone": "Europe/London",
+                 "checks": {"registration": {"enabled": False}},
+                 "notifications": {"channel": "telegram", "destination": "-1001234567890"}}
+        status, body = self.post(draft)
+        self.assertEqual(status, 200, body)
+        self.assertEqual(body["api_version"], "1")
+        self.assertEqual(set(body), {"api_version", "valid", "errors", "config", "target",
+                                     "notifications", "next_runs"})
+        self.assertTrue(body["valid"], body["errors"])
+        self.assertEqual(body["errors"], {step: [] for step in STEPS})
+        self.assertEqual(body["target"]["hostnames"], ["example.com", "www.example.com"])
+        self.assertEqual(body["config"]["timezone"], "Europe/London")
+        self.assertEqual(body["notifications"]["channel"], "telegram")
+        self.assertEqual(len(body["next_runs"]["dns"]), 3)
+        self.assertEqual(body["next_runs"]["registration"], [])
+        self.assertTrue(self.scratch, "the dispatcher was not called")
+        self.assert_no_side_effects(before)
+
+    def test_matches_the_module(self):
+        draft = {"domain": "example.com", "checks": {"tls": {"schedule": "0 0 30 2 *"}}}
+        # Both use the clock ApiTestCase pins (time.time), so the runs match.
+        status, body = self.post(draft)
+        direct = domain_setup.preview(draft)
+        self.assertEqual(status, 200)
+        self.assertEqual(body, {"api_version": "1", **direct})
+
+    def test_draft_errors_are_keyed_by_step_and_nothing_is_saved(self):
+        before = self.snapshot()
+        draft = {"domain": "https://example.com/", "timezone": "UTC",
+                 "checks": {"https": {"enabled": False}},
+                 "notifications": {"channel": "telegram", "destination": "-100123",
+                                   "token": "123456:SECRET-VALUE"},
+                 "extra": True}
+        status, body = self.post(draft)
+        self.assertEqual(status, 200, body)
+        self.assertFalse(body["valid"])
+        self.assertEqual(set(body["errors"]), STEPS)
+        for step in STEPS:
+            with self.subTest(step):
+                self.assertTrue(body["errors"][step], body["errors"])
+        self.assertIsNone(body["config"])
+        self.assertNotIn("SECRET-VALUE", json.dumps(body))
+        self.assert_no_side_effects(before)
+
+    def test_schedule_refused_by_the_dispatcher_is_a_schedules_error(self):
+        before = self.snapshot()
+        status, body = self.post({"domain": "example.com",
+                                  "checks": {"tls": {"schedule": "61 * * * *"}}})
+        self.assertEqual(status, 200)
+        self.assertFalse(body["valid"])
+        [problem] = body["errors"]["schedules"]
+        self.assertTrue(problem.startswith("checks.tls.schedule: '61 * * * *'"), problem)
+        self.assert_no_side_effects(before)
+
+    def test_bad_json_is_a_review_error(self):
+        for name, raw in (("not JSON", b"{"), ("empty", b""), ("not UTF-8", b'"\xff"'),
+                          ("not an object", b"[]")):
+            with self.subTest(name):
+                status, body = self.post(raw)
+                self.assertEqual(status, 200)
+                self.assertFalse(body["valid"])
+                self.assertTrue(body["errors"]["review"])
+
+    def test_size_limit(self):
+        limit = domain_setup.MAX_DRAFT_BYTES
+        draft = json.dumps({"domain": "example.com"}).encode()
+        at_limit = draft + b" " * (limit - len(draft))
+        status, body = self.post(at_limit)
+        self.assertEqual((status, body["valid"]), (200, True), body)
+        before = self.snapshot()
+        status, body = self.post(at_limit + b" ")
+        self.assertEqual((status, body["error"]["code"]), (413, "invalid_request"))
+        self.assertIn(str(limit), body["error"]["message"])
+        self.assertEqual(self.scratch[1:], [], "an over-limit body reached the preview")
+        self.assert_no_side_effects(before)
+
+    def test_request_refusals(self):
+        draft = json.dumps({"domain": "example.com"}).encode()
+        cases = [
+            ("text/plain", PREVIEW, 415, "unsupported_media_type"),
+            (None, PREVIEW, 415, "unsupported_media_type"),
+            ("application/json; charset=latin-1", PREVIEW, 415, "unsupported_media_type"),
+            ("application/json", f"{PREVIEW}?dry=1", 400, "invalid_request"),
+            ("application/json", f"{PREFIX}/domains/setup", 405, "method_not_allowed"),
+            ("application/json", f"{PREVIEW}/x", 405, "method_not_allowed"),
+        ]
+        for content_type, target, expected, code in cases:
+            with self.subTest(content_type=content_type, target=target):
+                status, body = self.post(draft, content_type, target)
+                self.assertEqual((status, body["error"]["code"]), (expected, code))
+        self.assertEqual(self.scratch, [], "a refused request reached the preview")
+        # Trailing slash and charset parameter are accepted, as for incident actions.
+        status, body = self.post(draft, "application/json; charset=utf-8", PREVIEW + "/")
+        self.assertEqual((status, body["valid"]), (200, True), body)
+
+    def test_unverified_peer_is_403(self):
+        with patch.object(operator_api, "peer_uid", return_value=None):
+            status, body = self.post({"domain": "example.com"})
+        self.assertEqual((status, body["error"]["code"]), (403, "forbidden"))
+        self.assertEqual(self.scratch, [])
+
+    def test_other_methods_are_refused(self):
+        for method in ("PUT", "PATCH", "DELETE"):
+            with self.subTest(method=method):
+                status, body, _ = self.call(method, PREVIEW)
+                self.assertEqual((status, body["error"]["code"]), (405, "method_not_allowed"))
+        self.assertEqual(self.scratch, [])
 
 
 class Cli(DomainApiTestCase):

@@ -9,6 +9,10 @@ Checks per scenario: the probe exits 0, its document passes the contract
 validator, named rows have the expected outcome, and every row matches
 watch.py except the differences the contract lists as intended.
 
+Dispatcher scenarios run domain-dispatch.sh with the real probe; the
+saved_* ones on a file written by the real save backend
+(docs/architecture/panel-real-probe-verification.md).
+
     python3 -m unittest tests.test_domain_probe -v
 """
 
@@ -27,6 +31,8 @@ sys.path.insert(0, str(ROOT / "domain-monitor"))
 sys.path.insert(0, str(ROOT / "master"))
 
 import domain_contract as observation_contract  # noqa: E402
+import domain_setup  # noqa: E402
+import domain_setup_save  # noqa: E402
 import parity  # noqa: E402
 
 PROBE = ROOT / "domain-monitor" / "domain-probe.sh"
@@ -73,6 +79,30 @@ def zone(**changes):
 
 
 NXDOMAIN = {"status": "NXDOMAIN", "answers": []}
+
+# Saved-configuration scenarios: the file is written by the real save
+# backend (master/domain_setup_save.py, which the panel's Save calls) and
+# the dispatcher reads it in place. Design: panel-real-probe-verification.md.
+CHECKS = domain_setup.CHECKS
+SAVE_ACTOR = {"user": "admin", "uid": None, "via": "panel"}
+SAVE_NOW = int(dt.datetime(2026, 11, 25, 8, 59, tzinfo=dt.timezone.utc).timestamp())
+SEED_DOMAIN = "infraguard-seed.com"
+# An earlier saved file: the save must keep this domain and bump revision 41.
+# Only dns and https run for it; its names do not resolve, so it makes no
+# connections.
+SEED_CONFIG = {
+    "schema": "infraguard.domain-config", "schema_version": 1, "revision": 41,
+    "timezone": "UTC",
+    "domains": [{"domain": SEED_DOMAIN, "include_www": False,
+                 "checks": {c: {"enabled": False}
+                            for c in ("tls", "http", "mail_dns", "registration")}}]}
+# The draft tests/test_panel_domain_lifecycle.py saves (SAVE_BODY there).
+LIFECYCLE_DRAFT = {"domain": DOMAIN, "notifications": {"channel": "none"},
+                   "checks": {"http": {"enabled": False}, "mail_dns": {"enabled": False}}}
+
+
+def minute(hh_mm, day=25):
+    return f"2026-11-{day}T{hh_mm}:00Z"
 
 # name -> scenario. "expect" maps (check, endpoint, target) -> outcome.
 SCENARIOS = {
@@ -193,6 +223,26 @@ SCENARIOS = {
             "timezone": "UTC",
             "domains": [{"domain": DOMAIN, "marker": "Vivek Shyam", "include_www": False}]},
     },
+    "saved_all_checks": {
+        "doc": "A saved draft with all six checks on their default schedules, added to an "
+               "existing file; four dispatcher minutes, the apex failing at 09:01.",
+        "dns": zone(), "rdap": rdap(337), "cert": "apex_and_www",
+        "seed": SEED_CONFIG,
+        "draft": {"domain": DOMAIN, "notifications": {"channel": "none"}},
+        "dispatch_runs": [
+            {"now": minute("09:00")},
+            {"now": minute("09:01"),
+             "responses": {f"https {DOMAIN}": {"status": 503, "body": "busy"}}},
+            {"now": minute("09:15")},
+            {"now": minute("09:30")}],
+    },
+    "saved_lifecycle_draft": {
+        "doc": "The lifecycle test's saved draft (http and mail_dns off), run at the "
+               "minutes those two checks would be due.",
+        "dns": zone(), "rdap": rdap(337), "cert": "apex_and_www",
+        "draft": LIFECYCLE_DRAFT,
+        "dispatch_runs": [{"now": minute("09:15")}, {"now": minute("09:30")}],
+    },
 }
 
 
@@ -214,20 +264,51 @@ def rows(doc):
 @unittest.skipUnless(sandbox_available(), "needs unshare -rnm, ip, openssl, jq and curl")
 class FixtureScenarios(unittest.TestCase):
     results = None
+    saved = None
+
+    @classmethod
+    def save_config(cls, root, name, spec):
+        """Write the scenario's config with the real save backend, outside
+        the namespace, into a temporary etc/ and state/."""
+        etc, state = root / name / "etc", root / name / "state"
+        etc.mkdir(parents=True)
+        state.mkdir()
+        config = etc / "domains.json"
+        expected = 0
+        if "seed" in spec:
+            config.write_text(json.dumps(spec["seed"], indent=2) + "\n")
+            config.chmod(0o644)
+            expected = spec["seed"]["revision"]
+        result = domain_setup_save.save(
+            copy.deepcopy(spec["draft"]), config_path=config, state_dir=state,
+            actor=SAVE_ACTOR, request_id=f"probe-fixture-{name}",
+            expected_revision=expected, now=SAVE_NOW)
+        if result["status"] != "saved":
+            raise AssertionError(f"{name}: save refused: {result}")
+        return {"path": config, "result": result, "bytes": config.read_bytes()}
 
     @classmethod
     def setUpClass(cls):
-        payload = [{"name": name, **{k: v for k, v in spec.items()
-                                     if k in ("dns", "rdap", "args", "responses", "cert",
-                                              "needs_ipv6", "probe_args", "probe_only",
-                                              "dispatch_config", "now")}}
-                   for name, spec in SCENARIOS.items()]
+        cls.saved = {}
         with tempfile.TemporaryDirectory() as tmp:
+            for name, spec in SCENARIOS.items():
+                if "draft" in spec:
+                    cls.saved[name] = cls.save_config(Path(tmp), name, spec)
+            payload = [{"name": name, **{k: v for k, v in spec.items()
+                                         if k in ("dns", "rdap", "args", "responses", "cert",
+                                                  "needs_ipv6", "probe_args", "probe_only",
+                                                  "dispatch_config", "now", "dispatch_runs")}}
+                       for name, spec in SCENARIOS.items()]
+            for entry in payload:
+                if entry["name"] in cls.saved:
+                    entry["dispatch_config_file"] = str(cls.saved[entry["name"]]["path"])
             scenarios, out = Path(tmp) / "scenarios.json", Path(tmp) / "out.json"
             scenarios.write_text(json.dumps(payload))
             subprocess.run(["unshare", "-rnm", sys.executable, "-I", str(SANDBOX),
                             str(scenarios), str(out)], check=True, timeout=600)
             cls.results = json.loads(out.read_text())
+            for saved in cls.saved.values():
+                saved["after"] = saved["path"].read_bytes()
 
     def check_scenario(self, name):
         spec, result = SCENARIOS[name], self.results[name]
@@ -331,6 +412,109 @@ class FixtureScenarios(unittest.TestCase):
         self.assertEqual(doc["next_slots"], {
             "dns": minutes, "https": minutes,
             "tls": [f"2026-11-25T{h}:00:00Z" for h in (11, 12, 13)]})
+
+    def saved_runs(self, name):
+        """The saved config (parsed) and, per dispatcher run, the documents
+        for DOMAIN and for any other domain."""
+        saved, runs = self.saved[name], self.results[name]["runs"]
+        self.assertEqual(saved["after"], saved["bytes"], "the dispatcher left the file as saved")
+        self.assertEqual([r["now"] for r in runs],
+                         [s["now"] for s in SCENARIOS[name]["dispatch_runs"]])
+        out = []
+        for run in runs:
+            self.assertEqual(run["rc"], 0, run["stderr"])
+            self.assertNotIn(" ERROR ", run["stderr"])
+            mine = [d for d in run["documents"] if d["domain"] == DOMAIN]
+            others = [d for d in run["documents"] if d["domain"] != DOMAIN]
+            self.assertEqual(len(mine), 1, f"{run['now']}: one probe run per minute "
+                                           f"(all due checks share it)\n{run['stderr']}")
+            for doc in run["documents"]:
+                self.assertEqual(observation_contract.validate(doc), [], doc["domain"])
+                self.assertEqual((doc["slot"], doc["config_revision"], doc["probe_label"]),
+                                 (run["now"], saved["result"]["revision"], "local"))
+            out.append((run, mine[0], others))
+        return json.loads(saved["bytes"]), out
+
+    def test_saved_all_checks(self):
+        config, runs = self.saved_runs("saved_all_checks")
+        # What the save wrote: the seeded domain kept, revision 41 -> 42,
+        # every check enabled with the wizard's default schedule.
+        self.assertEqual(self.saved["saved_all_checks"]["result"]["revision"], 42)
+        self.assertEqual((config["revision"], [d["domain"] for d in config["domains"]]),
+                         (42, [SEED_DOMAIN, DOMAIN]))
+        self.assertEqual(config["domains"][0], SEED_CONFIG["domains"][0])
+        self.assertEqual(config["domains"][1]["checks"],
+                         {c: {"enabled": True, "schedule": domain_setup.DEFAULT_SCHEDULES[c]}
+                          for c in CHECKS})
+
+        # Each minute ran exactly the checks whose saved schedule is due.
+        self.assertEqual([doc["checks"] for _, doc, _ in runs], [
+            ["dns", "https", "tls", "registration"],   # 09:00
+            ["dns", "https"],                          # 09:01
+            ["dns", "https", "http"],                  # 09:15
+            ["dns", "https", "mail_dns"]])             # 09:30
+        self.assertEqual({c for _, doc, _ in runs for c in doc["checks"]}, set(CHECKS))
+        for _, doc, _ in runs:
+            self.assertEqual(doc["endpoints"], [DOMAIN, WWW])
+            self.assertEqual({o["check"] for o in doc["observations"]}, set(doc["checks"]))
+        # The seeded domain ran alongside, with only its enabled checks.
+        for _, _, others in runs:
+            self.assertEqual([(d["domain"], d["checks"]) for d in others],
+                             [(SEED_DOMAIN, ["dns", "https"])])
+
+        # Next slots follow the saved schedules.
+        every_minute = lambda hh, mm: [minute(f"{hh}:{mm + k:02d}") for k in (1, 2, 3)]  # noqa: E731
+        self.assertEqual(runs[0][1]["next_slots"], {
+            "dns": every_minute("09", 0), "https": every_minute("09", 0),
+            "tls": [minute(f"{h}:00") for h in (10, 11, 12)],
+            "registration": [minute("09:00", day) for day in (26, 27, 28)]})
+        self.assertEqual(runs[2][1]["next_slots"]["http"],
+                         [minute(f"{h}:15") for h in (10, 11, 12)])
+        self.assertEqual(runs[3][1]["next_slots"]["mail_dns"],
+                         [minute(f"{h}:30") for h in (10, 11, 12)])
+
+        # Real local results: pass, apex failure (HTTP 503), recovery.
+        first, failed, recovered, last = (rows(doc) for _, doc, _ in runs)
+        for key in [("dns", DOMAIN, None), ("dns", WWW, None), ("https", DOMAIN, LOCAL),
+                    ("tls", DOMAIN, LOCAL), ("tls", WWW, LOCAL), ("registration", DOMAIN, None)]:
+            self.assertEqual(first[key]["outcome"], "PASS", (key, first[key]["reason"]))
+        # No www redirect rule is saved, so www HTTPS is observed, not graded.
+        www = ("https", WWW, LOCAL)
+        for doc_rows in (first, failed):
+            self.assertEqual((doc_rows[www]["outcome"], doc_rows[www]["evidence"]["code"]),
+                             ("OBSERVED", 200), doc_rows[www]["reason"])
+        apex = ("https", DOMAIN, LOCAL)
+        self.assertEqual((failed[apex]["outcome"], failed[apex]["evidence"]["code"]),
+                         ("FAIL", 503), failed[apex]["reason"])
+        self.assertEqual((recovered[apex]["outcome"], recovered[apex]["evidence"]["code"]),
+                         ("PASS", 200), recovered[apex]["reason"])
+        for host in (DOMAIN, WWW):
+            http = recovered["http", host, LOCAL]
+            self.assertEqual((http["outcome"], http["evidence"]["code"]), ("OBSERVED", 200),
+                             http["reason"])
+        self.assertEqual(last["mail_dns", DOMAIN, None]["outcome"], "OBSERVED")
+        self.assertEqual([parity.primary_status(doc) for _, doc, _ in runs],
+                         ["UP", "DOWN", "UP", "UP"])
+        # The gap between 09:01 and 09:15 is reported, not backfilled.
+        self.assertIn(f"{DOMAIN} dns: 13 scheduled slot(s) since {minute('09:01')} were not run",
+                      runs[2][0]["stderr"])
+
+    def test_saved_lifecycle_draft(self):
+        config, runs = self.saved_runs("saved_lifecycle_draft")
+        self.assertEqual(config["revision"], 1)
+        checks = config["domains"][0]["checks"]
+        self.assertEqual({c for c in CHECKS if not checks[c]["enabled"]}, {"http", "mail_dns"})
+        self.assertEqual((checks["http"]["schedule"], checks["mail_dns"]["schedule"]),
+                         ("15 * * * *", "30 * * * *"), "disabled, not unscheduled")
+        # 09:15 and 09:30 are when http and mail_dns would be due.
+        for _, doc, others in runs:
+            self.assertEqual(others, [])
+            self.assertEqual(doc["checks"], ["dns", "https"])
+            self.assertEqual(set(doc["next_slots"]), {"dns", "https"})
+            self.assertFalse([o for o in doc["observations"]
+                              if o["check"] in ("http", "mail_dns")])
+            self.assertEqual(rows(doc)["https", DOMAIN, LOCAL]["outcome"], "PASS")
+            self.assertEqual(parity.primary_status(doc), "UP")
 
     def test_every_scenario_is_tested(self):
         tested = {name[len("test_"):] for name in dir(self) if name.startswith("test_")}

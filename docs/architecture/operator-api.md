@@ -402,6 +402,10 @@ newest 10 `recent`, each with `incident_id`, `domain`, `check`,
 Domain incidents are not in `GET /incidents` yet; acknowledge, close and
 silence for them come with the write slice.
 
+#### `POST /api/v1/operator/domains/setup/preview`
+
+Validate a domain setup draft and preview the next runs for its enabled checks. See the [domain setup API contract](domain-setup-api.md) for request limits, response details, and packaging.
+
 ## What is never returned
 
 Raw registry records (the Agent's public key, enrollment fields),
