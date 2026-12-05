@@ -1,6 +1,6 @@
-# TEMPLATE ONLY (Phase C). Not in packaging/manifests/master.files, not
-# installed and not enabled by any installer. Contract and provisioning:
-# docs/architecture/panel-isolation.md.
+# Packaged with the Master (master.files -> systemd/infraguard-panel.service).
+# The Master installer installs it only with --with-panel, and never enables
+# or starts it. Contract and provisioning: docs/architecture/panel-isolation.md.
 [Unit]
 Description=InfraGuard Master panel (HTTPS, behind sign-in)
 Documentation=file:///usr/local/lib/infraguard-master/master/panel/app.py
@@ -37,7 +37,9 @@ CapabilityBoundingSet=
 AmbientCapabilities=
 ProtectSystem=strict
 ReadWritePaths=/var/lib/infraguard-panel/domain-setup
-ReadWritePaths=-/etc/infraguard-panel/domains
+# The shared domain configuration (domain_config in panel.json); the
+# local probe's dispatcher reads it through infraguard-domain-read.
+ReadWritePaths=/etc/infraguard-domains
 InaccessiblePaths=-/etc/infraguard-master
 InaccessiblePaths=-/var/lib/infraguard-master
 ProtectHome=yes

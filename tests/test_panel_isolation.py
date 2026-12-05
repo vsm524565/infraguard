@@ -241,7 +241,8 @@ class Layout(unittest.TestCase):
         uid, gid = os.geteuid(), os.getegid()
         self.ids = mock.patch.object(isolation, "_ids", return_value=(
             {isolation.PANEL_USER: uid, "root": uid},
-            {isolation.PANEL_GROUP: gid, isolation.NOTIFY_GROUP: gid}))
+            {isolation.PANEL_GROUP: gid, isolation.NOTIFY_GROUP: gid,
+             isolation.DOMAIN_READ_GROUP: gid}))
         self.ids.start()
 
     def tearDown(self):
@@ -288,6 +289,33 @@ class Layout(unittest.TestCase):
         os.symlink("/etc/hostname", journal)
         self.assertEqual(self.result(), ("layout_invalid", "setup_journal"))
 
+    def test_domain_configuration_is_optional_but_exact_when_present(self):
+        os.unlink(self.entries["domains_file"].path)
+        self.assertIsNone(self.result())      # saved domains not written yet
+        os.rmdir(self.entries["domains_dir"].path)
+        self.assertIsNone(self.result())      # provisioned only with --with-panel
+        os.mkdir(self.entries["domains_dir"].path)
+        os.chmod(self.entries["domains_dir"].path, 0o750)
+        self.assertEqual(self.result(), ("layout_invalid", "domains_dir"))   # setgid required
+        os.chmod(self.entries["domains_dir"].path, 0o2750)
+        domains = Path(self.entries["domains_file"].path)
+        for mode, expected in ((0o644, None), (0o640, None),
+                               (0o664, ("layout_invalid", "domains_file")),
+                               (0o646, ("layout_invalid", "domains_file"))):
+            domains.write_text("{}")
+            os.chmod(domains, mode)
+            self.assertEqual(self.result(), expected, oct(mode))
+
+    def test_domain_read_group_needed_only_when_its_entries_exist(self):
+        uid, gid = os.geteuid(), os.getegid()
+        without = ({isolation.PANEL_USER: uid, "root": uid},
+                   {isolation.PANEL_GROUP: gid, isolation.NOTIFY_GROUP: gid})
+        with mock.patch.object(isolation, "_ids", return_value=without):
+            self.assertEqual(self.result(), ("identity_unresolved", "domains_dir owner or group lookup"))
+            os.unlink(self.entries["domains_file"].path)
+            os.rmdir(self.entries["domains_dir"].path)
+            self.assertIsNone(self.result())
+
     def test_owner_and_group_compared(self):
         with mock.patch.object(isolation, "_ids", return_value=(
                 {isolation.PANEL_USER: os.geteuid(), "root": os.geteuid() + 1},
@@ -331,6 +359,39 @@ class Order(unittest.TestCase):
             self.assertIsNone(isolation.check(where))
 
 
+class ConfigConsistency(unittest.TestCase):
+    """panel.json must name the verified layout (GAPS: path mismatch)."""
+
+    GOOD = {"domain_config": "/etc/infraguard-domains/domains.json",
+            "domain_state_dir": "/var/lib/infraguard-panel/domain-setup"}
+
+    def test_fixed_paths_pass(self):
+        self.assertIsNone(isolation.check_config(dict(self.GOOD, origin="https://x")))
+        self.assertEqual((isolation.PRODUCTION.domain_config, isolation.PRODUCTION.domain_state),
+                         tuple(self.GOOD.values()))
+
+    def test_mismatch_or_saving_disabled_refused(self):
+        for key, value in (("domain_config", "/etc/infraguard/domains.json"),
+                           ("domain_config", None),
+                           ("domain_state_dir", "/var/lib/infraguard-master/domain-setup"),
+                           ("domain_state_dir", None),
+                           ("domain_state_dir", "/var/lib/infraguard-panel/domain-setup/")):
+            with self.subTest(key=key, value=value):
+                config = dict(self.GOOD)
+                config[key] = value
+                self.assertEqual(isolation.check_config(config), ("config_mismatch", key))
+
+    def test_enforce_config_exits_2_without_echoing_values(self):
+        with mock.patch.object(isolation.sys, "stderr") as stderr:
+            with self.assertRaises(SystemExit) as raised:
+                isolation.enforce_config(dict(self.GOOD, domain_config="/secret/elsewhere.json"))
+        self.assertEqual(raised.exception.code, 2)
+        written = "".join(c.args[0] for c in stderr.write.call_args_list)
+        self.assertIn("config_mismatch (domain_config)", written)
+        self.assertNotIn("/secret", written)
+        isolation.enforce_config(dict(self.GOOD))   # no exit
+
+
 class NoBypass(unittest.TestCase):
     def test_enforce_takes_nothing_and_uses_production(self):
         self.assertEqual(list(inspect.signature(isolation.enforce).parameters), [])
@@ -355,6 +416,10 @@ class NoBypass(unittest.TestCase):
         self.assertEqual(text.count("isolation.enforce()"), 1)
         main = text[text.index("def main("):]
         self.assertLess(main.index("isolation.enforce()"), main.index("load_config(args.config)"))
+        # The configured paths are checked right after reading, before bind.
+        self.assertEqual(text.count("isolation.enforce_config(config)"), 1)
+        self.assertLess(main.index("load_config(args.config)"), main.index("isolation.enforce_config(config)"))
+        self.assertLess(main.index("isolation.enforce_config(config)"), main.index("build_server("))
         self.assertLess(main.index('args.command == "hash-password"'),
                         main.index("isolation.enforce()"))
         for name in ("channel-status", "alerting.conf", "alerts/"):
@@ -409,10 +474,18 @@ class Templates(unittest.TestCase):
                          "/var/lib/infraguard-panel/domain-setup/notifications")
         self.assertEqual(values["ReadOnlyPaths"], "-/var/lib/infraguard-panel")
 
-    def test_templates_are_not_packaged(self):
-        manifest = (ROOT / "packaging" / "manifests" / "master.files").read_text()
-        self.assertNotIn("isolation", manifest)
-        self.assertNotIn("packaging/panel", manifest)
+    def test_templates_and_panel_are_packaged(self):
+        """Inverted from Phase C ("not packaged"): Master 0.4.9 packages the
+        panel, its check and both templates (installed only with --with-panel)."""
+        lines = (ROOT / "packaging" / "manifests" / "master.files").read_text().splitlines()
+        for line in ("master/panel/isolation.py", "master/panel/app.py", "master/panel_gateway.py",
+                     "installer/panel_setup.sh",
+                     "packaging/panel/infraguard-panel.service -> systemd/infraguard-panel.service",
+                     "packaging/panel/infraguard-alerts.service.d/notifications.conf -> "
+                     "systemd/infraguard-alerts.service.d/notifications.conf"):
+            self.assertIn(line, lines)
+        for static in sorted((PANEL / "static").iterdir()):
+            self.assertIn(f"master/panel/static/{static.name}", lines)
 
     @unittest.skipUnless(shutil.which("systemd-analyze"), "systemd-analyze not installed")
     def test_systemd_analyze_verify_offline(self):
@@ -1015,6 +1088,119 @@ class Namespace(unittest.TestCase):
         production check stops at the missing token (never a pass)."""
         result = self.outcome("production")
         self.assertEqual(result["failure"][0], "token_missing")
+
+
+# The installer's own read check (installer/panel_setup.sh panel_read_check,
+# real setpriv to infraguard-panel) on files as an administrator leaves them.
+# One tree per case: hash-password's root:root 0600 credentials (D1), a
+# hand-installed root:infraguard-panel 0600 key (D2), and the documented modes.
+READ_CHECK = r'''
+set -u
+setup="$1"; base="$2"; P=1001
+log_info() { :; }; log_error() { :; }
+source "$setup"
+for case in documented d1_credentials d2_key; do
+    INFRAGUARD_PANEL_ROOT="$base/$case"; PANEL_ROOT="$INFRAGUARD_PANEL_ROOT"
+    c="$PANEL_ROOT/etc/infraguard-panel"
+    mkdir -p "$c"; chmod 755 "$PANEL_ROOT" "$PANEL_ROOT/etc"; chown 0:$P "$c"; chmod 750 "$c"
+    printf '{"credentials": "/etc/infraguard-panel/credentials.json", "tls_cert": "/etc/infraguard-panel/tls.crt", "tls_key": "/etc/infraguard-panel/tls.key"}\n' > "$c/panel.json"
+    for f in panel.json tls.crt tls.key credentials.json; do
+        [[ -f "$c/$f" ]] || echo x > "$c/$f"; chown 0:$P "$c/$f"; chmod 640 "$c/$f"
+    done
+    chmod 644 "$c/tls.crt"
+    case "$case" in
+        d1_credentials) chown 0:0 "$c/credentials.json"; chmod 600 "$c/credentials.json" ;;
+        d2_key) chmod 600 "$c/tls.key" ;;
+    esac
+    out="$(panel_read_check 2>&1)"; rc=$?
+    printf '%s\t%s\t%s\n' "$case" "$rc" "$(tr '\n' ' ' <<< "$out")"
+done
+'''
+
+
+class InstallerReadCheck(unittest.TestCase):
+    """panel_read_check under a real uid switch: the kernel decides."""
+
+    @classmethod
+    def setUpClass(cls):
+        reason = namespace_unavailable()
+        if reason:
+            raise unittest.SkipTest(reason)
+        cls.tmp = tempfile.mkdtemp(prefix="ig-readcheck-")
+        os.chmod(cls.tmp, 0o755)
+        lib = os.path.join(cls.tmp, "lib")
+        os.mkdir(lib)
+        shutil.copy(ROOT / "installer" / "panel_setup.sh", lib)
+        for name, text in (("read_check.sh", READ_CHECK), ("passwd", PASSWD), ("group", GROUP)):
+            Path(lib, name).write_text(text)
+        os.chmod(lib, 0o755)
+        for name in os.listdir(lib):
+            os.chmod(os.path.join(lib, name), 0o644)
+        script = (f"mount --bind {lib}/passwd /etc/passwd && mount --bind {lib}/group /etc/group"
+                  f" && exec bash {lib}/read_check.sh {lib}/panel_setup.sh {cls.tmp}")
+        run = subprocess.run(["unshare", "--map-auto", "--map-root-user", "--mount",
+                              "sh", "-c", script], capture_output=True, text=True, timeout=300)
+        subprocess.run(["unshare", "--map-auto", "--map-root-user", "rm", "-rf", cls.tmp],
+                       capture_output=True, timeout=120)
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+        if run.returncode != 0:
+            raise AssertionError(f"read-check driver failed (exit {run.returncode}): "
+                                 f"{run.stderr or run.stdout or 'no output'}")
+        cls.results = {}
+        for line in run.stdout.splitlines():
+            case, rc, out = line.split("\t", 2)
+            cls.results[case] = (int(rc), out)
+
+    def test_documented_modes_are_readable_by_the_panel(self):
+        self.assertEqual(self.results["documented"][0], 0, self.results["documented"])
+
+    def test_hash_password_default_root_only_credentials_fail(self):
+        rc, out = self.results["d1_credentials"]
+        self.assertNotEqual(rc, 0)
+        self.assertIn("credentials.json (Permission denied)", out)
+        self.assertNotIn("tls.key", out)
+
+    def test_hand_installed_0600_key_fails(self):
+        rc, out = self.results["d2_key"]
+        self.assertNotEqual(rc, 0)
+        self.assertIn("tls.key (Permission denied)", out)
+        self.assertNotIn("credentials.json", out)
+
+
+class PanelReadFiles(unittest.TestCase):
+    """The installer layout covers every file the panel opens at start with
+    a mode its group can read, and refuses paths the unit cannot see."""
+
+    def installer(self, expression):
+        run = subprocess.run(["bash", "-c", f'source "$1"; {expression}', "_",
+                              str(ROOT / "installer" / "panel_setup.sh")],
+                             capture_output=True, text=True, timeout=30)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        return run.stdout
+
+    def test_read_files_in_layout_are_group_readable(self):
+        import app
+        layout = {}
+        for line in self.installer('printf "%s\\n" "$PANEL_LAYOUT"').splitlines():
+            path, kind, owner, group, mode, match = line.split("|")
+            layout[path] = (owner, group, int(mode, 8), match)
+        self.assertEqual(app.CONFIG_KEYS, {"origin", "credentials", "tls_cert", "tls_key"})
+        for path in ("/etc/infraguard-panel/panel.json", "/etc/infraguard-panel/credentials.json",
+                     "/etc/infraguard-panel/tls.crt", "/etc/infraguard-panel/tls.key"):
+            owner, group, mode, match = layout[path]
+            self.assertEqual((owner, group), ("root", "infraguard-panel"), path)
+            self.assertEqual(mode & 0o440, 0o440, path)
+            self.assertEqual(mode & 0o022, 0, path)
+            self.assertIn(match, ("exact", "read"), path)   # never "mask": keeps root-only modes
+
+    def test_hidden_paths_cover_the_unit_sandbox(self):
+        hidden = self.installer('printf "%s" "$PANEL_HIDDEN_PATHS"').split()
+        pairs = Templates.directives(self, UNIT)
+        values = dict(pairs)
+        self.assertEqual((values["ProtectHome"], values["PrivateTmp"]), ("yes", "yes"))
+        for path in ["/root", "/home", "/run/user", "/tmp", "/var/tmp"] + \
+                [v.lstrip("-") for k, v in pairs if k == "InaccessiblePaths"]:
+            self.assertIn(path, hidden)
 
 
 if __name__ == "__main__":

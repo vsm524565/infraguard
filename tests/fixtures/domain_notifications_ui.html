@@ -1,0 +1,335 @@
+<!doctype html>
+<!--
+  Browser regressions for the panel's domain notifications runtime evidence
+  (master/panel/static/domain-notifications*.js). Run by
+  tests/test_domain_notifications_ui.py, which serves this page and the real
+  static files (under ./static/) from a loopback server and loads it in
+  headless Chrome. The modules get a fake notifications client, a fake
+  monotonic clock and manual timers, so every case is deterministic.
+  The page writes {"total", "failed", "failures", "errors"} as JSON into
+  #result; "PENDING" there means the module never finished.
+-->
+<html><head><meta charset="utf-8"><title>notifications runtime regressions</title>
+<link rel="icon" href="data:,">
+<script>
+  // Classic script: installed before any module runs, so load and runtime
+  // errors are captured even when the module itself never starts.
+  window.__harnessErrors = [];
+  window.addEventListener('error', ev => {
+    window.__harnessErrors.push(`error: ${ev.message || (ev.target && ev.target.src) || 'resource failed to load'}`);
+  }, true);
+  window.addEventListener('unhandledrejection', ev => {
+    window.__harnessErrors.push(`unhandled rejection: ${ev.reason && ev.reason.stack || ev.reason}`);
+  });
+</script>
+</head>
+<body>
+<main id="screen"></main>
+<pre id="result">PENDING</pre>
+<script type="module" onerror="window.__harnessErrors.push('error: harness module failed to load')">
+import { createDomainNotificationsController } from './static/domain-notifications.js';
+import { effectiveRuntime, freshUntil, describeRuntimeEvidence } from './static/domain-notifications-client.js';
+
+const results = [];
+const out = document.getElementById('result');
+const screen = document.getElementById('screen');
+
+function el(tag, props = {}, ...children) {   // same semantics as panel.js
+  const node = document.createElement(tag);
+  for (const [key, val] of Object.entries(props)) {
+    if (val === undefined || val === null || val === false) continue;
+    if (key === 'class') node.className = val;
+    else if (key === 'dataset') Object.assign(node.dataset, val);
+    else if (key.startsWith('on') && typeof val === 'function') node.addEventListener(key.slice(2).toLowerCase(), val);
+    else if (key === 'hidden' && val === true) node.hidden = true;
+    else if (key === 'disabled' && val === true) node.disabled = true;
+    else if (key === 'selected' && val === true) node.selected = true;
+    else if (key === 'open' && val === true) node.open = true;
+    else node.setAttribute(key, String(val));
+  }
+  for (const child of children.flat()) {
+    if (child === undefined || child === null || child === false) continue;
+    node.append(typeof child === 'string' ? document.createTextNode(child) : child);
+  }
+  return node;
+}
+const pill = (label, cls) => el('span', { class: `pill ${(cls || label || 'open').toLowerCase()}` }, label);
+
+function makeClock(start = 1000000) {
+  let now = start; let seq = 0; const timers = new Map();
+  return {
+    now: () => now,
+    setTimeout: (fn, ms) => { const id = ++seq; timers.set(id, { at: now + ms, fn }); return id; },
+    clearTimeout: id => { timers.delete(id); },
+    pending: () => timers.size,
+    async advance(ms) {
+      const target = now + ms;
+      for (;;) {
+        const due = [...timers.entries()].filter(([, t]) => t.at <= target).sort((a, b) => a[1].at - b[1].at)[0];
+        if (!due) break;
+        timers.delete(due[0]); now = due[1].at; due[1].fn(); await flush();
+      }
+      now = target; await flush();
+    }
+  };
+}
+const flush = () => new Promise(r => setTimeout(r, 0));
+
+function runtime(over = {}) {
+  return { integrated: true, evidence: 'fresh', generated_at: 1767000000, age_seconds: 10, alerting_enabled: true,
+    adoption: 'current', hold: null, adopted_revision: 2, delivery: 'no_recent_failure', reason: null,
+    failing_since: null, dropped_at: null, queued: 0, earlier_queued: 0, ...over };
+}
+function settings(rev = 2, rt = runtime()) {
+  return { kind: 'settings', domain: 'example.com', revision: rev, configured: true,
+    settings: { mode: 'telegram', connection: 'default' }, destination: { kind: 'global', masked: null, verified: false },
+    destinationConfigured: true,
+    capabilities: { modes: ['none', 'telegram'], connections: ['default'], destinationActions: ['keep', 'global', 'replace'], deliveryTest: false },
+    runtime: rt };
+}
+
+function makeClient(gets) {
+  const saves = [];
+  const queue = [...gets];
+  return {
+    saves, queue,
+    saveResult: { kind: 'network' },
+    async get() { const next = queue.shift(); if (next instanceof Error) throw next; return next; },
+    async save(domain, body) { saves.push(body); return this.saveResult; }
+  };
+}
+
+function setup(gets, clock = makeClock()) {
+  const announced = [];
+  const client = makeClient(gets);
+  const ctl = createDomainNotificationsController({
+    notifyClient: client, onSaved: () => { announced.push('SAVED'); }, el, pill,
+    announce: m => announced.push(m), screen, getLastDomainsHash: () => '#/domains', clock
+  });
+  return { ctl, client, clock, announced };
+}
+
+const card = () => screen.querySelector('.notify-runtime');
+const text = () => card().textContent;
+function state() {
+  const c = card();
+  return { evidence: c.dataset.evidence, text: c.textContent };
+}
+function check(name, cond, detail = '') { results.push({ name, ok: Boolean(cond), detail: cond ? '' : detail }); }
+
+async function test(name, fn) {
+  screen.replaceChildren();
+  try { await fn(); } catch (err) { results.push({ name: `${name} (threw)`, ok: false, detail: String(err && err.stack || err) }); }
+}
+
+function makeEdit() {   // choose Replace + type a chat id, as a user would
+  const radio = screen.querySelector('input[name="notify-dest-action"][value="replace"]');
+  radio.checked = true; radio.dispatchEvent(new Event('change'));
+  const input = screen.querySelector('#notify-chat-id');
+  input.value = '-1001234567890'; input.dispatchEvent(new Event('input'));
+}
+const button = label => [...screen.querySelectorAll('button')].find(b => b.textContent === label);
+const review = async () => { screen.querySelector('form').requestSubmit(); await flush(); };
+
+// ---------------------------------------------------------------- pure helpers
+await test('pure', async () => {
+  const rt = runtime({ age_seconds: 10 });
+  check('fresh at receipt', effectiveRuntime(rt, 0, 0).evidence === 'fresh');
+  check('fresh until 109000 ms (true age < 120 s)', effectiveRuntime(rt, 0, 109000).evidence === 'fresh'
+    && effectiveRuntime(rt, 0, 109000).age_seconds === 119);
+  const exp = effectiveRuntime(rt, 0, 109001);
+  check('stale at 109001 ms', exp.evidence === 'stale' && exp.expired === true && exp.age_seconds === 119);
+  check('expired claims withdrawn', exp.adoption === 'unknown' && exp.delivery === 'unknown' && exp.queued === null
+    && exp.earlier_queued === null && exp.adopted_revision === null && exp.alerting_enabled === null);
+  check('freshUntil', freshUntil(rt, 0) === 109000 && freshUntil(runtime({ evidence: 'stale' }), 0) === null);
+  check('age 120 at receipt is already expired', effectiveRuntime(runtime({ age_seconds: 120 }), 0, 0).evidence === 'stale');
+  check('clock going backwards expires', effectiveRuntime(rt, 5000, 4999).evidence === 'stale');
+  check('non-finite now expires', effectiveRuntime(rt, 0, NaN).evidence === 'stale');
+  for (const ev of ['stale', 'missing', 'unreadable', 'invalid', 'future', 'unavailable']) {
+    const non = { ...runtime(), evidence: ev, adoption: 'unknown', delivery: 'unknown' };
+    check(`never upgrade ${ev}`, effectiveRuntime(non, 0, 0) === non && effectiveRuntime(non, 0, -1e9) === non);
+  }
+  const d = describeRuntimeEvidence(exp, 2);
+  check('expired description', d.adoptionPill.label === 'Adoption: unknown' && d.deliveryPill.label === 'Delivery: unknown'
+    && /expired on this page/.test(d.evidenceDetail), JSON.stringify(d));
+});
+
+// ---------------------------------------------------------------- expiry while visible
+await test('expiry', async () => {
+  const { ctl, clock, announced } = setup([settings()]);
+  await ctl.render('example.com');
+  let s = state();
+  check('expiry: fresh at load', s.evidence === 'fresh' && /Adopted rev 2/.test(s.text) && /No recent failure/.test(s.text)
+    && /Current destination queued: 0/.test(s.text), s.text);
+  makeEdit();
+  const input = screen.querySelector('#notify-chat-id');
+  input.focus();
+  await clock.advance(109000);
+  s = state();
+  check('expiry: still fresh at 109.000 s (true age < 120 s)', s.evidence === 'fresh' && /Adopted rev 2/.test(s.text), s.text);
+  check('expiry: age wording is "when displayed"', /10s old when displayed/.test(s.text), s.text);
+  await clock.advance(1);
+  s = state();
+  check('expiry: stale at 109.001 s', s.evidence === 'stale', s.text);
+  check('expiry: claims withdrawn', /Adoption: unknown/.test(s.text) && /Delivery: unknown/.test(s.text)
+    && !/Adopted rev/.test(s.text) && !/No recent failure/.test(s.text) && !/queued/.test(s.text), s.text);
+  check('expiry: announced', announced.some(m => /over 120 seconds old/.test(m)));
+  check('expiry: draft and focus kept', screen.querySelector('#notify-chat-id') === input && input.value === '-1001234567890'
+    && document.activeElement === input);
+  check('expiry: no timer left', clock.pending() === 0, String(clock.pending()));
+  await review();
+  s = state();
+  check('expiry: review redraw stays stale', s.evidence === 'stale' && /Adoption: unknown/.test(s.text), s.text);
+  check('expiry: review still offers save', Boolean(button('Save preferences')));
+  button('Back to edit').click(); await flush();
+  check('expiry: back to edit stays stale', state().evidence === 'stale');
+  await clock.advance(3600000);
+  check('expiry: never upgraded later', state().evidence === 'stale');
+});
+
+// ---------------------------------------------------------------- leave and re-enter
+await test('reenter', async () => {
+  const { ctl, clock } = setup([settings()]);
+  let leave = new AbortController();
+  await ctl.render('example.com', leave.signal);
+  check('reenter: fresh', state().evidence === 'fresh');
+  makeEdit();
+  leave.abort();
+  check('reenter: timer cancelled on leave', clock.pending() === 0, String(clock.pending()));
+  screen.replaceChildren();
+  await clock.advance(50000);
+  leave = new AbortController();
+  await ctl.render('example.com', leave.signal);
+  let s = state();
+  check('reenter before expiry: aged, still fresh', s.evidence === 'fresh' && /60s old/.test(s.text), s.text);
+  check('reenter: draft preserved', screen.querySelector('#notify-chat-id').value === '-1001234567890');
+  check('reenter: expiry rescheduled', clock.pending() === 1);
+  leave.abort(); screen.replaceChildren();
+  await clock.advance(60000);
+  leave = new AbortController();
+  await ctl.render('example.com', leave.signal);
+  s = state();
+  check('reenter after expiry: stale, claims unknown', s.evidence === 'stale' && /Adoption: unknown/.test(s.text)
+    && !/Adopted rev/.test(s.text), s.text);
+  check('reenter after expiry: no timer', clock.pending() === 0, String(clock.pending()));
+  check('reenter after expiry: draft preserved', screen.querySelector('#notify-chat-id').value === '-1001234567890');
+});
+
+// ---------------------------------------------------------------- navigation redraws recompute the age
+await test('redraw', async () => {
+  const { ctl, clock, announced } = setup([settings()]);
+  await ctl.render('example.com');
+  makeEdit();
+  await clock.advance(100000);
+  await review();
+  let s = state();
+  check('redraw: review shows aged evidence', s.evidence === 'fresh' && /110s old when displayed/.test(s.text), s.text);
+  await clock.advance(9000);
+  button('Back to edit').click(); await flush();
+  s = state();
+  check('redraw: edit shows 119s, still fresh', s.evidence === 'fresh' && /119s old when displayed/.test(s.text), s.text);
+  await clock.advance(1);
+  check('redraw: expires at the boundary after redraws', state().evidence === 'stale');
+  check('redraw: exactly one expiry announcement', announced.filter(m => /over 120 seconds old/.test(m)).length === 1);
+  await review();
+  check('redraw: review after expiry stays stale, no new timer', state().evidence === 'stale' && clock.pending() === 0);
+});
+
+// ---------------------------------------------------------------- non-fresh at load is never upgraded
+await test('nonfresh', async () => {
+  const { ctl, clock } = setup([settings(2, { ...runtime(), evidence: 'stale', age_seconds: 300, adoption: 'unknown',
+    delivery: 'unknown', adopted_revision: null, alerting_enabled: null, queued: null, earlier_queued: null })]);
+  await ctl.render('example.com');
+  check('nonfresh: stale shown', state().evidence === 'stale' && clock.pending() === 0);
+  await clock.advance(1000);
+  check('nonfresh: stays stale', state().evidence === 'stale');
+});
+
+// ---------------------------------------------------------------- failed refreshes and recovery
+const FAILURES = [
+  ['network', { kind: 'network' }],
+  ['thrown network error', new TypeError('Failed to fetch')],
+  ['401', { kind: 'error', status: 401, code: 'unauthenticated', message: 'Sign in.' }],
+  ['403', { kind: 'error', status: 403, code: 'forbidden', message: 'Forbidden.' }],
+  ['503', { kind: 'error', status: 503, code: 'preferences_unreadable', message: 'Unreadable.' }],
+  ['invalid', { kind: 'invalid', status: 200 }]
+];
+for (const [label, failure] of FAILURES) {
+  await test(`failure ${label}`, async () => {
+    const { ctl, client, clock, announced } = setup([settings(), failure, settings(2, runtime({ age_seconds: 5, adopted_revision: 2 }))]);
+    await ctl.render('example.com');
+    makeEdit();
+    await clock.advance(30000);
+    button('Refresh status').click(); await flush(); await flush();
+    const s = state();
+    check(`${label}: evidence unavailable`, s.evidence === 'unavailable', s.text);
+    check(`${label}: claims unknown, no queue counts`, /Adoption: unknown/.test(s.text) && /Delivery: unknown/.test(s.text)
+      && !/queued/.test(s.text), s.text);
+    const banner = screen.querySelector('.notify-refresh-failed');
+    check(`${label}: failure banner`, banner && /Status refresh failed/.test(banner.textContent), banner ? banner.textContent : 'none');
+    const hist = screen.querySelector('.notify-historical');
+    check(`${label}: prior snapshot only as history`, hist && /Historical only/.test(hist.textContent)
+      && /received 30s ago/.test(hist.textContent) && /Adopted rev 2/.test(hist.textContent), hist ? hist.textContent : 'none');
+    check(`${label}: no pill claims adoption`, ![...card().querySelectorAll('.pill')].some(p => /Adopted|No recent failure/.test(p.textContent)));
+    check(`${label}: no expiry timer while unavailable`, clock.pending() === 0);
+    check(`${label}: draft kept`, screen.querySelector('#notify-chat-id').value === '-1001234567890');
+    check(`${label}: announced unavailable`, announced.some(m => /runtime evidence is unavailable/.test(m)));
+    await review();
+    check(`${label}: review also unavailable`, state().evidence === 'unavailable' && Boolean(screen.querySelector('.notify-historical')));
+    check(`${label}: save still possible`, Boolean(button('Save preferences')));
+    button('Back to edit').click(); await flush();
+    button('Refresh status').click(); await flush(); await flush();
+    const r = state();
+    check(`${label}: recovery fresh`, r.evidence === 'fresh' && /5s old/.test(r.text) && /Adopted rev 2/.test(r.text), r.text);
+    check(`${label}: recovery clears failure`, !screen.querySelector('.notify-refresh-failed') && !screen.querySelector('.notify-historical'));
+    check(`${label}: recovery reschedules expiry`, clock.pending() === 1);
+    await clock.advance(114001);
+    check(`${label}: recovered evidence expires too`, state().evidence === 'stale');
+    check(`${label}: all GETs used`, client.queue.length === 0);
+  });
+}
+
+// ---------------------------------------------------------------- unresolved retry bytes survive expiry and failures
+await test('retry', async () => {
+  const { ctl, client, clock } = setup([settings(), { kind: 'network' }, settings(3)]);
+  await ctl.render('example.com');
+  makeEdit();
+  await review();
+  button('Save preferences').click(); await flush(); await flush();
+  check('retry: first save sent', client.saves.length === 1);
+  const first = client.saves[0];
+  check('retry: unresolved offers retry', Boolean(button('Retry save')));
+  await clock.advance(200000);
+  check('retry: expired while unresolved', state().evidence === 'stale');
+  button('Back to edit').click(); await flush();
+  button('Refresh status').click(); await flush(); await flush();
+  check('retry: refresh failed while unresolved', state().evidence === 'unavailable');
+  button('Refresh status').click(); await flush(); await flush();
+  check('retry: refresh recovered (now rev 3)', state().evidence === 'fresh');
+  await review();
+  client.saveResult = { kind: 'duplicate', domain: 'example.com', revision: 3 };
+  const retry = button('Retry save');
+  check('retry: retry still offered after expiry/failure/drift', Boolean(retry));
+  retry.click(); await flush(); await flush();
+  check('retry: exact same bytes resent', client.saves.length === 2 && client.saves[1] === first, JSON.stringify(client.saves));
+});
+
+// ---------------------------------------------------------------- drift seen earlier still blocks a new save after a failure
+await test('drift', async () => {
+  const { ctl, clock } = setup([settings(2), settings(3), { kind: 'network' }]);
+  await ctl.render('example.com');
+  makeEdit();
+  button('Refresh status').click(); await flush(); await flush();
+  button('Refresh status').click(); await flush(); await flush();
+  check('drift: unavailable after failure', state().evidence === 'unavailable');
+  await review();
+  check('drift: new save still blocked (reload required)', !button('Save preferences') && Boolean(button('Reload current settings'))
+    && /now revision 3/.test(screen.textContent));
+  await clock.advance(1);
+});
+
+const failed = results.filter(r => !r.ok);
+out.textContent = JSON.stringify({ total: results.length, failed: failed.length, failures: failed, errors: window.__harnessErrors }, null, 1);
+out.dataset.done = '1';
+</script>
+</body></html>

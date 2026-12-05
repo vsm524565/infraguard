@@ -8,6 +8,13 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LAUNCHER="$ROOT/packaging/install-master.sh"
+# The package directory the launcher expects is named after its own
+# MASTER_VERSION; read it instead of repeating a release number here.
+VERSION="$(sed -n 's/^MASTER_VERSION="\([0-9][0-9.]*\)"$/\1/p' "$LAUNCHER")"
+if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+    echo "FAIL: cannot read MASTER_VERSION from $LAUNCHER" >&2
+    exit 1
+fi
 
 WORK="$(mktemp -d)"
 trap 'rm -rf -- "$WORK"' EXIT
@@ -67,27 +74,29 @@ MOCK
 chmod +x "$WORK/bin/curl"
 
 # Construct a harmless installer fixture.
-mkdir -p "$WORK/payload/infraguard-master-0.4.8/installer"
+mkdir -p "$WORK/payload/infraguard-master-$VERSION/installer"
 
-cat > "$WORK/payload/infraguard-master-0.4.8/installer/install.sh" <<'MOCK'
+cat > "$WORK/payload/infraguard-master-$VERSION/installer/install.sh" <<'MOCK'
 #!/usr/bin/env bash
 printf 'EXECUTED\n' >> "$MOCK_EXECUTION_LOG"
 printf '%s\n' "$MASTER_PACKAGE_SHA256" > "$MOCK_RECEIVED_SHA"
+printf '%s\n' "$@" > "$MOCK_RECEIVED_ARGS"
 MOCK
 
-chmod +x "$WORK/payload/infraguard-master-0.4.8/installer/install.sh"
+chmod +x "$WORK/payload/infraguard-master-$VERSION/installer/install.sh"
 
 MOCK_ARCHIVE="$WORK/package.tar.gz"
 export MOCK_ARCHIVE
 
 tar -czf "$MOCK_ARCHIVE" \
     -C "$WORK/payload" \
-    infraguard-master-0.4.8
+    infraguard-master-$VERSION
 
 EXPECTED_SHA="$(sha256sum "$MOCK_ARCHIVE" | awk '{print $1}')"
 
 export MOCK_EXECUTION_LOG="$WORK/executed.log"
 export MOCK_RECEIVED_SHA="$WORK/received-sha.txt"
+export MOCK_RECEIVED_ARGS="$WORK/received-args.txt"
 
 export MASTER_PACKAGE_URL="http://mock.local"
 export PATH="$WORK/bin:$PATH"
@@ -108,10 +117,11 @@ fail() {
 run_case() {
     local description="$1"
     local expected="$2"
+    shift 2
 
-    rm -f "$MOCK_EXECUTION_LOG" "$MOCK_RECEIVED_SHA"
+    rm -f "$MOCK_EXECUTION_LOG" "$MOCK_RECEIVED_SHA" "$MOCK_RECEIVED_ARGS"
 
-    if bash "$TEST_LAUNCHER" > "$WORK/output.log" 2>&1; then
+    if bash "$TEST_LAUNCHER" "$@" > "$WORK/output.log" 2>&1; then
         result="success"
     else
         result="failure"
@@ -143,6 +153,20 @@ if [[ -f "$MOCK_EXECUTION_LOG" ]] &&
 else
     fail "Trusted checksum forwarded to installer"
 fi
+
+# Options reach the installer unchanged (it parses them strictly), only
+# after the checksum was verified.
+run_case "Correct checksum accepted with installer options" success \
+    --with-panel --panel-origin "https://p.example.com:8443" "two words"
+if [[ "$(cat "$MOCK_RECEIVED_ARGS")" == $'--with-panel\n--panel-origin\nhttps://p.example.com:8443\ntwo words' ]]; then
+    pass "Installer options forwarded unchanged"
+else
+    fail "Installer options forwarded unchanged: $(cat "$MOCK_RECEIVED_ARGS")"
+fi
+
+export MASTER_PACKAGE_SHA256="$(printf '0%.0s' {1..64})"
+run_case "Incorrect checksum rejected even with installer options" failure --with-panel
+export MASTER_PACKAGE_SHA256="$EXPECTED_SHA"
 
 # All invalid cases must fail before installer execution.
 export MASTER_PACKAGE_SHA256=""

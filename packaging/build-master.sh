@@ -9,12 +9,24 @@ set -o pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-MASTER_VERSION="0.4.8"
+MASTER_VERSION="0.4.9"
 PACKAGE_NAME="infraguard-master-${MASTER_VERSION}.tar.gz"
 
-BUILD_DIR="$PROJECT_ROOT/packaging/build"
+# INFRAGUARD_BUILD_OUTPUT_DIR (tests): build into that existing directory
+# only. Nothing is written under packaging/ and nothing is published.
+BUILD_ONLY_DIR="${INFRAGUARD_BUILD_OUTPUT_DIR:-}"
+if [[ -n "$BUILD_ONLY_DIR" ]]; then
+    if [[ "$BUILD_ONLY_DIR" != /* || ! -d "$BUILD_ONLY_DIR" || -L "$BUILD_ONLY_DIR" ]]; then
+        echo "ERROR: INFRAGUARD_BUILD_OUTPUT_DIR must be an existing absolute directory." >&2
+        exit 1
+    fi
+    BUILD_DIR="$BUILD_ONLY_DIR/build"
+    OUTPUT_FILE="$BUILD_ONLY_DIR/$PACKAGE_NAME"
+else
+    BUILD_DIR="$PROJECT_ROOT/packaging/build"
+    OUTPUT_FILE="$PROJECT_ROOT/packaging/$PACKAGE_NAME"
+fi
 PACKAGE_ROOT="$BUILD_DIR/infraguard-master-${MASTER_VERSION}"
-OUTPUT_FILE="$PROJECT_ROOT/packaging/$PACKAGE_NAME"
 DIST_DIR="$PROJECT_ROOT/packaging/dist-master"
 MANIFEST_FILE="$PROJECT_ROOT/packaging/manifests/master.files"
 
@@ -26,7 +38,8 @@ if ! [[ "$SOURCE_DATE_EPOCH" =~ ^[0-9]+$ ]]; then
 fi
 
 rm -rf "$BUILD_DIR"
-mkdir -p "$PACKAGE_ROOT" "$DIST_DIR"
+mkdir -p "$PACKAGE_ROOT"
+[[ -n "$BUILD_ONLY_DIR" ]] || mkdir -p "$DIST_DIR"
 
 if [[ ! -f "$MANIFEST_FILE" ]]; then
     echo "ERROR: Master package manifest not found: $MANIFEST_FILE" >&2
@@ -119,6 +132,13 @@ while IFS= read -r manifest_line; do
     fi
 
 done < "$MANIFEST_FILE"
+
+if [[ -n "$BUILD_ONLY_DIR" ]]; then
+    rm -rf "$BUILD_DIR"
+    echo "Master package built (not published): $OUTPUT_FILE"
+    sha256sum "$OUTPUT_FILE"
+    exit 0
+fi
 
 # A published version is immutable: its checksum may already be in use.
 # Rebuilding it from the same sources gives the same bytes; different

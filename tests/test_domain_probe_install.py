@@ -23,7 +23,13 @@ STUBS = {
     "userdel": 'echo "userdel $*" >> "$STUB_LOG/calls"',
     "getent": 'grep -qx "${@: -1}" "$STUB_LOG/users" 2>/dev/null',
     "chown": 'echo "chown $*" >> "$STUB_LOG/calls"',
+    "usermod": 'echo "usermod $*" >> "$STUB_LOG/calls"; echo "${@: -2:1}" >> "$STUB_LOG/member-${@: -1}"',
+    # id -nG USER: the groups usermod added; anything else is the real id.
+    "id": 'if [[ "$1" == "-nG" ]]; then echo "$2" $(cat "$STUB_LOG/member-$2" 2>/dev/null); '
+          'else exec /usr/bin/id "$@"; fi',
 }
+
+SHARED = "/etc/infraguard-domains"
 
 
 class Installer(unittest.TestCase):
@@ -145,6 +151,79 @@ class Installer(unittest.TestCase):
         self.assertFalse(self.path("/etc/infraguard-domain-probe").exists())
         self.assertFalse(self.path("/var/lib/infraguard-domain-probe").exists())
         self.assertIn("userdel infraguard-probe", self.calls())
+
+    def shared_config(self, group=True):
+        """What a Master installed with --with-panel provides."""
+        if group:
+            with open(self.log / "users", "a") as users:
+                users.write("infraguard-domain-read\n")
+        shared = self.path(SHARED)
+        shared.mkdir(parents=True)
+        (shared / "domains.json").write_text(json.dumps({
+            "schema": "infraguard.domain-config", "schema_version": 1, "revision": 3,
+            "timezone": "UTC", "domains": [{"domain": "example.com"}]}) + "\n")
+        return shared
+
+    def cron_config_dir(self):
+        cron = self.path("/etc/cron.d/infraguard-domain-probe").read_text()
+        return [line for line in cron.splitlines() if line.startswith("INFRAGUARD_CONFIG_DIR=")]
+
+    def test_default_install_reads_its_own_configuration(self):
+        self.assertEqual(self.install().returncode, 0)
+        self.assertEqual(self.cron_config_dir(), ["INFRAGUARD_CONFIG_DIR=/etc/infraguard-domain-probe"])
+        self.assertFalse(any(c.startswith("usermod") for c in self.calls()))
+
+    def test_domains_dir_reads_the_panel_configuration(self):
+        self.shared_config()
+        result = self.run_installer("install", "--master-url", "http://192.0.2.10:8080",
+                                    "--domains-dir", SHARED)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.cron_config_dir(), [f"INFRAGUARD_CONFIG_DIR={SHARED}"])
+        self.assertIn("usermod -a -G infraguard-domain-read infraguard-probe", self.calls())
+        self.assertFalse(self.path("/etc/infraguard-domain-probe/domains.json").exists())
+        self.assertIn("--domain example.com", result.stdout)
+
+        # A later install without the option keeps it and says so; the
+        # membership is not added twice.
+        again = self.run_installer("install")
+        self.assertEqual(again.returncode, 0, again.stderr)
+        self.assertIn(f"Kept INFRAGUARD_CONFIG_DIR={SHARED}", again.stdout)
+        self.assertEqual(self.cron_config_dir(), [f"INFRAGUARD_CONFIG_DIR={SHARED}"])
+        self.assertEqual(sum(c.startswith("usermod") for c in self.calls()), 1)
+
+        # Switching back is explicit and needs the probe's own configuration.
+        back = self.run_installer("install", "--domains-dir", "/etc/infraguard-domain-probe")
+        self.assertEqual(back.returncode, 2)
+        self.assertIn("first install needs --master-url and --domain", back.stderr)
+        back = self.run_installer("install", "--master-url", "http://192.0.2.10:8080",
+                                  "--domain", "vivekshyamm.com",
+                                  "--domains-dir", "/etc/infraguard-domain-probe")
+        self.assertEqual(back.returncode, 0, back.stderr)
+        self.assertEqual(self.cron_config_dir(), ["INFRAGUARD_CONFIG_DIR=/etc/infraguard-domain-probe"])
+
+    def test_domains_dir_refusals(self):
+        cron = self.path("/etc/cron.d/infraguard-domain-probe")
+        cases = [
+            (2, "absolute, normalized", ["--domains-dir", "etc/x"]),
+            (2, "absolute, normalized", ["--domains-dir", "/etc/../tmp"]),
+            (2, "with --domains-dir the panel manages", ["--domains-dir", SHARED, "--domain", "example.com"]),
+            (2, "with --domains-dir the panel manages", ["--domains-dir", SHARED, "--timezone", "UTC"]),
+            (2, "--domains-dir needs a value", ["--domains-dir"]),
+        ]
+        for code, expected, extra in cases:
+            with self.subTest(extra=extra):
+                result = self.run_installer("install", "--master-url", "http://192.0.2.10:8080", *extra)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertIn(expected, result.stderr)
+        result = self.run_installer("install", "--master-url", "http://192.0.2.10:8080", "--domains-dir", SHARED)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("install the Master with --with-panel first", result.stderr)
+        self.shared_config(group=True)
+        (self.path(SHARED) / "domains.json").unlink()
+        result = self.run_installer("install", "--master-url", "http://192.0.2.10:8080", "--domains-dir", SHARED)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("save a domain in the panel first", result.stderr)
+        self.assertFalse(cron.exists())
 
     def test_installed_dispatcher_runs(self):
         self.assertEqual(self.install().returncode, 0)
