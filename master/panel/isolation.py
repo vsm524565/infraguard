@@ -19,13 +19,16 @@ identity, that the alerting bot token cannot be opened. Checks, in order:
              open that succeeds fails.
 4. layout    the provisioned panel paths: type (lstat, links refused),
              owner, group and mode. Provisioning creates them; this
-             module creates nothing.
+             module creates nothing. The shared domain configuration
+             (/etc/infraguard-domains) is checked when it exists.
 5. acl       no extended access ACL and no default ACL on the relevant
              parents and the layout. Unsupported or inconclusive
              inspection fails.
 
 Any failure prints one line, a stable code and a non-secret detail (an
-errno name, an entry name or a fixed path), and exits 2. There is no
+errno name, an entry name or a fixed path), and exits 2. After the
+configuration is read, check_config() also refuses a panel.json whose
+domain_config or domain_state_dir differs from this layout. There is no
 environment variable, option or argument that skips or redirects the
 production check: tests call check() with their own layout().
 Contract: docs/architecture/panel-isolation.md.
@@ -44,6 +47,7 @@ PANEL_USER = "infraguard-panel"
 PANEL_GROUP = "infraguard-panel"
 MASTER_GROUP = "infraguard-master"
 NOTIFY_GROUP = "infraguard-notify-read"
+DOMAIN_READ_GROUP = "infraguard-domain-read"   # the panel's domain configuration readers
 EXIT_CODE = 2
 
 PROBE_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC
@@ -57,7 +61,7 @@ ACL_BASE_TAGS = {0x01, 0x04, 0x20}     # user::, group::, other::
 UNSUPPORTED = {errno.EOPNOTSUPP, getattr(errno, "ENOTSUP", errno.EOPNOTSUPP)}
 
 Entry = namedtuple("Entry", "name path kind owner group mode exact optional")
-Layout = namedtuple("Layout", "token alerts status acl_paths entries")
+Layout = namedtuple("Layout", "token alerts status acl_paths entries domain_config domain_state")
 
 
 def _ancestors(path):
@@ -78,6 +82,7 @@ def layout(etc="/etc", var_lib="/var/lib"):
     panel_state = join(var_lib, "infraguard-panel")
     setup = join(panel_state, "domain-setup")
     notes = join(setup, "notifications")
+    domains = join(etc, "infraguard-domains")
     entries = (
         Entry("panel_config", join(etc, "infraguard-panel"), "dir", "root", PANEL_GROUP,
               0o750, True, False),
@@ -94,6 +99,13 @@ def layout(etc="/etc", var_lib="/var/lib"):
               NOTIFY_GROUP, 0o600, False, True),
         Entry("notifications_journal", join(notes, "notifications-audit.jsonl"), "file",
               PANEL_USER, NOTIFY_GROUP, 0o640, False, True),
+        # Written by the panel, read by the local probe's dispatcher (the
+        # only member of the read group). New files get 0644 from the
+        # writer, existing ones keep their mode; the setgid bit gives them
+        # the group. Optional: provisioning creates it with --with-panel.
+        Entry("domains_dir", domains, "dir", PANEL_USER, DOMAIN_READ_GROUP, 0o2750, True, True),
+        Entry("domains_file", join(domains, "domains.json"), "file", PANEL_USER,
+              DOMAIN_READ_GROUP, 0o644, False, True),
     )
     acl_paths = []
     for path, optional in ([(p, False) for p in _ancestors(etc) + _ancestors(var_lib)]
@@ -102,7 +114,8 @@ def layout(etc="/etc", var_lib="/var/lib"):
         if path not in [p for p, _ in acl_paths]:
             acl_paths.append((path, optional))
     return Layout(join(master_conf, "alerting.conf"), join(master_state, "alerts"),
-                  join(master_state, "alerts", "channel-status.json"), tuple(acl_paths), entries)
+                  join(master_state, "alerts", "channel-status.json"), tuple(acl_paths), entries,
+                  join(domains, "domains.json"), setup)
 
 
 PRODUCTION = layout()
@@ -197,11 +210,19 @@ def check_secondary(name, path):
 # ----------------------------------------------------------------------
 
 def _ids():
+    """(users, groups) by name, or None when a required one is missing. The
+    domain read group is optional here: it is required only when an entry
+    owned by it exists (check_layout)."""
     try:
-        return ({PANEL_USER: pwd.getpwnam(PANEL_USER).pw_uid, "root": 0},
-                {name: grp.getgrnam(name).gr_gid for name in (PANEL_GROUP, NOTIFY_GROUP)})
+        users = {PANEL_USER: pwd.getpwnam(PANEL_USER).pw_uid, "root": 0}
+        groups = {name: grp.getgrnam(name).gr_gid for name in (PANEL_GROUP, NOTIFY_GROUP)}
     except KeyError:
         return None
+    try:
+        groups[DOMAIN_READ_GROUP] = grp.getgrnam(DOMAIN_READ_GROUP).gr_gid
+    except KeyError:
+        pass
+    return users, groups
 
 
 def check_layout(entries):
@@ -218,6 +239,8 @@ def check_layout(entries):
             return ("layout_missing", entry.name)
         except OSError as error:
             return ("layout_inconclusive", f"{entry.name} {_errno_name(error.errno)}")
+        if entry.owner not in users or entry.group not in groups:
+            return ("identity_unresolved", f"{entry.name} owner or group lookup")
         kind = stat.S_ISDIR if entry.kind == "dir" else stat.S_ISREG
         mode = stat.S_IMODE(info.st_mode)
         if (not kind(info.st_mode)
@@ -279,6 +302,25 @@ def check(where=PRODUCTION, status_file=STATUS_FILE):
     for path, optional in where.acl_paths:
         failure = failure or check_acl(path, optional)
     return failure
+
+
+def check_config(config, where=PRODUCTION):
+    """None when panel.json names exactly this layout's domain configuration
+    and state directory, else ("config_mismatch", key). Saving cannot be
+    turned off this way: both keys are required."""
+    for key, expected in (("domain_config", where.domain_config),
+                          ("domain_state_dir", where.domain_state)):
+        if config.get(key) != expected:
+            return ("config_mismatch", key)
+    return None
+
+
+def enforce_config(config):
+    """check_config() for the production layout. Exits 2 on a mismatch."""
+    failure = check_config(config)
+    if failure is not None:
+        print(f"panel: {describe(failure)}", file=sys.stderr, flush=True)
+        raise SystemExit(EXIT_CODE)
 
 
 def describe(failure):

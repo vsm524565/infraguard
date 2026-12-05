@@ -20,6 +20,14 @@
 #                                             as the infraguard-probe user,
 #                                             logged with logger (journal or syslog)
 #
+# --domains-dir DIR (same host as a Master installed with --with-panel):
+# the dispatcher reads DIR/domains.json, the configuration the panel saves
+# (/etc/infraguard-domains), instead of its own. The probe user joins
+# infraguard-domain-read, the only group that may read it. The choice is
+# kept in the cron entry: a later install without the option keeps it, and
+# --domains-dir /etc/infraguard-domain-probe switches back. A probe on
+# another host is never repointed by the Master.
+#
 # uninstall removes the cron entry and the programs and keeps the rest;
 # --purge also removes the configuration, key, state and user.
 #
@@ -35,6 +43,7 @@ CONFIG_DIR="/etc/infraguard-domain-probe"
 STATE_DIR="/var/lib/infraguard-domain-probe"
 CRON_FILE="/etc/cron.d/infraguard-domain-probe"
 PROBE_USER="infraguard-probe"
+DOMAIN_READ_GROUP="infraguard-domain-read"
 PROGRAMS=(domain-dispatch.sh schedule.sh spool.sh domain-probe.sh domain-submit.py)
 
 die() {
@@ -100,22 +109,47 @@ write_if_missing() {
 
 cmd_install() {
     local master_url="" probe_id="local-1" domain="" marker="" include_www=true zone="UTC" marker_set=0
+    local domains_dir="" zone_set=0 www_set=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --master-url) [[ $# -ge 2 ]] || die 2 "--master-url needs a value"; master_url="$2"; shift 2 ;;
             --probe-id) [[ $# -ge 2 ]] || die 2 "--probe-id needs a value"; probe_id="$2"; shift 2 ;;
             --domain) [[ $# -ge 2 ]] || die 2 "--domain needs a value"; domain="${2,,}"; shift 2 ;;
             --marker) [[ $# -ge 2 ]] || die 2 "--marker needs a value"; marker="$2"; marker_set=1; shift 2 ;;
-            --no-www) include_www=false; shift ;;
-            --timezone) [[ $# -ge 2 ]] || die 2 "--timezone needs a value"; zone="$2"; shift 2 ;;
+            --no-www) include_www=false; www_set=1; shift ;;
+            --timezone) [[ $# -ge 2 ]] || die 2 "--timezone needs a value"; zone="$2"; zone_set=1; shift 2 ;;
+            --domains-dir) [[ $# -ge 2 ]] || die 2 "--domains-dir needs a value"; domains_dir="$2"; shift 2 ;;
             *) die 2 "unknown option: $1" ;;
         esac
     done
 
+    if [[ -n "$domains_dir" ]]; then
+        [[ "$domains_dir" =~ ^(/[A-Za-z0-9._-]+)+$ && "$domains_dir" != *"/."* ]] ||
+            die 2 "--domains-dir must be an absolute, normalized directory path"
+    elif [[ -f "$PREFIX$CRON_FILE" ]]; then
+        domains_dir="$(sed -n 's/^INFRAGUARD_CONFIG_DIR=//p' "$PREFIX$CRON_FILE")"
+        [[ -z "$domains_dir" || "$domains_dir" == "$CONFIG_DIR" ]] ||
+            say "Kept INFRAGUARD_CONFIG_DIR=$domains_dir (use --domains-dir to change it)"
+    fi
+    domains_dir="${domains_dir:-$CONFIG_DIR}"
+    local shared=0
+    [[ "$domains_dir" != "$CONFIG_DIR" ]] && shared=1
+    if ((shared)) && [[ -n "$domain$marker" || $zone_set -eq 1 || $www_set -eq 1 ]]; then
+        die 2 "--domain, --marker, --no-www and --timezone apply to the probe's own domains.json; with --domains-dir the panel manages the domains"
+    fi
+
     local first_install=1
-    [[ -e "$PREFIX$CONFIG_DIR/domain-probe.conf" && -e "$PREFIX$CONFIG_DIR/domains.json" ]] && first_install=0
+    if [[ -e "$PREFIX$CONFIG_DIR/domain-probe.conf" ]] &&
+       { ((shared)) || [[ -e "$PREFIX$CONFIG_DIR/domains.json" ]]; }; then
+        first_install=0
+    fi
     if ((first_install)); then
-        [[ -n "$master_url" && -n "$domain" ]] || die 2 "first install needs --master-url and --domain"
+        if ((shared)); then
+            [[ -n "$master_url" ]] || die 2 "first install needs --master-url"
+        else
+            [[ -n "$master_url" && -n "$domain" ]] ||
+                die 2 "first install needs --master-url and --domain (or --domains-dir on a Master with the panel)"
+        fi
     fi
     [[ -z "$master_url" || "$master_url" =~ ^https?://[A-Za-z0-9.-]+(:[0-9]{1,5})?$ ]] ||
         die 2 "--master-url must look like http://host:8080 (no path)"
@@ -149,17 +183,29 @@ cmd_install() {
         die 1 "cannot create $STATE_DIR"
 
     local config
-    config="$(jq -n --arg d "$domain" --arg tz "$zone" --arg m "$marker" --argjson www "$include_www" '
-        {schema: "infraguard.domain-config", schema_version: 1, revision: 1, timezone: $tz,
-         probe_label: "local",
-         domains: [{domain: $d, include_www: $www} + (if $m == "" then {} else {marker: $m} end)]}')"
-    if write_if_missing "$PREFIX$CONFIG_DIR/domains.json" 0640 "root:$PROBE_USER" "$config"$'\n'; then
-        :
-    elif [[ -n "$domain$marker" || "$zone" != UTC || "$include_www" == false ]]; then
-        say "  (--domain, --marker, --no-www and --timezone apply to a new domains.json only; edit it to change them)"
+    if ((shared)); then
+        getent group "$DOMAIN_READ_GROUP" >/dev/null 2>&1 ||
+            die 1 "group $DOMAIN_READ_GROUP not found: install the Master with --with-panel first"
+        [[ -f "$PREFIX$domains_dir/domains.json" && ! -L "$PREFIX$domains_dir/domains.json" ]] ||
+            die 1 "$domains_dir/domains.json not found: save a domain in the panel first"
+        if [[ " $(id -nG "$PROBE_USER" 2>/dev/null) " != *" $DOMAIN_READ_GROUP "* ]]; then
+            usermod -a -G "$DOMAIN_READ_GROUP" "$PROBE_USER" ||
+                die 1 "cannot add $PROBE_USER to $DOMAIN_READ_GROUP"
+            say "Added $PROBE_USER to $DOMAIN_READ_GROUP (reads $domains_dir)"
+        fi
+    else
+        config="$(jq -n --arg d "$domain" --arg tz "$zone" --arg m "$marker" --argjson www "$include_www" '
+            {schema: "infraguard.domain-config", schema_version: 1, revision: 1, timezone: $tz,
+             probe_label: "local",
+             domains: [{domain: $d, include_www: $www} + (if $m == "" then {} else {marker: $m} end)]}')"
+        if write_if_missing "$PREFIX$CONFIG_DIR/domains.json" 0640 "root:$PROBE_USER" "$config"$'\n'; then
+            :
+        elif [[ -n "$domain$marker" || "$zone" != UTC || "$include_www" == false ]]; then
+            say "  (--domain, --marker, --no-www and --timezone apply to a new domains.json only; edit it to change them)"
+        fi
     fi
-    INFRAGUARD_CONFIG_DIR="$PREFIX$CONFIG_DIR" "$PREFIX$PROGRAM_DIR/domain-dispatch.sh" validate ||
-        die 1 "$CONFIG_DIR/domains.json is not valid; fix it and run install again"
+    INFRAGUARD_CONFIG_DIR="$PREFIX$domains_dir" "$PREFIX$PROGRAM_DIR/domain-dispatch.sh" validate ||
+        die 1 "$domains_dir/domains.json is not valid; fix it and run install again"
 
     write_if_missing "$PREFIX$CONFIG_DIR/domain-probe.conf" 0640 "root:$PROBE_USER" \
         "MASTER_URL=$master_url"$'\n'"PROBE_ID=$probe_id"$'\n'"PRIVATE_KEY=$CONFIG_DIR/domain-probe.key"$'\n' ||
@@ -180,7 +226,7 @@ cmd_install() {
 # The dispatcher decides which checks are due from domains.json.
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-INFRAGUARD_CONFIG_DIR=$CONFIG_DIR
+INFRAGUARD_CONFIG_DIR=$domains_dir
 INFRAGUARD_STATE_DIR=$STATE_DIR
 INFRAGUARD_DOMAIN_PROBE_CONF=$CONFIG_DIR/domain-probe.conf
 INFRAGUARD_DOMAIN_SUBMITTER=$PROGRAM_DIR/domain-submit.py
@@ -199,7 +245,7 @@ INFRAGUARD_DOMAIN_SUBMITTER=$PROGRAM_DIR/domain-submit.py
     id="$(sed -n 's/^PROBE_ID=//p' "$PREFIX$CONFIG_DIR/domain-probe.conf")"
     say ""
     say "Register it on the Master (copy the .pub file there first):"
-    say "  sudo -u infraguard-master /usr/local/lib/infraguard-master/master/domain-probes.sh add $id --public-key domain-probe.pub --domain $(jq -r '[.domains[].domain] | join(" --domain ")' "$PREFIX$CONFIG_DIR/domains.json")"
+    say "  sudo -u infraguard-master /usr/local/lib/infraguard-master/master/domain-probes.sh add $id --public-key domain-probe.pub --domain $(jq -r '[.domains[].domain] | join(" --domain ")' "$PREFIX$domains_dir/domains.json")"
     say "Until then the Master refuses its results (403); they stay in the spool for up to 24 hours."
     say "Logs: journalctl -t infraguard-domain-probe (or /var/log/syslog, /var/log/messages)"
 }
@@ -227,7 +273,7 @@ main() {
     case "${1:-}" in
         install) shift; cmd_install "$@" ;;
         uninstall) shift; cmd_uninstall "$@" ;;
-        *) die 2 "usage: install-probe.sh install --master-url URL --domain NAME [...] | uninstall [--purge]" ;;
+        *) die 2 "usage: install-probe.sh install --master-url URL (--domain NAME [...] | --domains-dir DIR) | uninstall [--purge]" ;;
     esac
 }
 

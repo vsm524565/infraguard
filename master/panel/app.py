@@ -680,6 +680,7 @@ def main(argv=None):
             return 0
         isolation.enforce()     # fail closed before any configuration is read
         config = load_config(args.config)
+        isolation.enforce_config(config)   # the paths provisioning verified, before bind
         server = build_server(config, tls_context(config["tls_cert"], config["tls_key"]))
     except (OSError, ValueError, ssl.SSLError) as error:
         print(f"app.py: {error}", file=sys.stderr)

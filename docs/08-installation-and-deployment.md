@@ -188,6 +188,44 @@ Settings are in `/etc/infraguard-master/alerting.conf` (root:infraguard-master, 
 
 On the first run after installing, alerting opens incidents for whatever is wrong at that moment and sends them once; it does not replay older history. If a Telegram group is converted to a supergroup, its chat ID changes; the journal then names the new ID, and `infraguard-alerts setup` fixes it.
 
+### Web panel (Master 0.4.9 and later, opt-in)
+
+The panel is installed only when asked: options after `./install-master.sh` go to the installer unchanged, and it refuses any it does not know. Without `--with-panel` the installation is exactly as before.
+
+```bash
+sudo MASTER_PACKAGE_URL="http://<package-server>:8001" \
+     MASTER_PACKAGE_SHA256="<sha256 printed by build-master.sh>" \
+     ./install-master.sh --with-panel \
+         --panel-origin https://panel.example.com:8443 \
+         --panel-tls-cert /root/panel.crt --panel-tls-key /root/panel.key
+# Sign-in credentials: the password is asked for, never given as an option.
+# hash-password writes a private root:root 0600 file; the panel reads it as
+# infraguard-panel, so finish with its owner and mode and check it:
+sudo python3 /usr/local/lib/infraguard-master/master/panel/app.py hash-password \
+     --credentials /etc/infraguard-panel/credentials.json
+sudo chown root:infraguard-panel /etc/infraguard-panel/credentials.json
+sudo chmod 0640 /etc/infraguard-panel/credentials.json
+sudo setpriv --reuid=infraguard-panel --regid=infraguard-panel --clear-groups --no-new-privs \
+     test -r /etc/infraguard-panel/credentials.json && echo 'credentials readable by the panel'
+sudo systemctl enable --now infraguard-panel.service    # when you are ready
+```
+
+| Option | Meaning |
+|---|---|
+| `--with-panel` | Provision the panel (account `infraguard-panel`, groups `infraguard-notify-read` and `infraguard-domain-read`, `/etc/infraguard-panel`, `/var/lib/infraguard-panel`, `/etc/infraguard-domains`, the unit and the alerts drop-in) |
+| `--panel-origin URL` | The https origin browsers use; required the first time |
+| `--panel-tls-cert FILE` / `--panel-tls-key FILE` | PEM pair, copied into `/etc/infraguard-panel`; required the first time, replaces the copies when given again |
+| `--panel-listen ADDRESS` | Listen address of a new `panel.json` (default `127.0.0.1`, loopback only) |
+
+- **Never started by the installer.** `infraguard-panel.service` is installed but not enabled or started; credentials are created with `hash-password` (passwords and tokens are never accepted as options).
+- **Files the panel reads** (`panel.json`, `tls.key`, `credentials.json`) end as `root:infraguard-panel 0640` (`tls.crt` 0644), also when an earlier, hand-installed copy was root-only (0600): the installer opens each one as `infraguard-panel` before it finishes, and an unreadable one fails the installation and is named. Credentials or TLS files that an existing `panel.json` names elsewhere are used in place and never moved, re-owned or widened; they must not be under `/root`, `/home`, `/tmp`, `/var/tmp`, `/run/user`, `/etc/infraguard-master` or `/var/lib/infraguard-master` (the panel service cannot see those), and must be readable by `infraguard-panel`.
+- **Reruns and upgrades** keep `panel.json`, the credentials and the TLS copies (contents unchanged). A different `--panel-origin` or `--panel-listen` is refused: edit `/etc/infraguard-panel/panel.json` instead. Stop a running panel before upgrading with `--with-panel`.
+- **Existing preferences** from an earlier, hand-installed panel (its `domain_state_dir`, or `/var/lib/infraguard-master/domain-setup`) are moved to `/var/lib/infraguard-panel/domain-setup` with their journals, under their locks. A verified copy of the old store and its configuration is kept in `/var/lib/infraguard-master-installer/recovery/panel.*` (0700; remove it when no longer needed). The old store is deleted only if, under its locks again, it is unchanged since the copy; otherwise the installer warns and keeps it for you to reconcile. Ambiguous or colliding stores stop the installation before anything changes. Details: [Panel token isolation](architecture/panel-isolation.md).
+- **Local domain probe.** The panel saves domains to `/etc/infraguard-domains/domains.json`. A probe on the same host reads it after `sudo ./install-probe.sh install --domains-dir /etc/infraguard-domains` (its account joins `infraguard-domain-read`). A probe on another host is not changed.
+- **Failure** rolls the whole Master installation back, panel files, owners and modes included; created accounts and groups, the old store and the backup under `/var/lib/infraguard-master-installer/recovery/` are kept.
+- **SELinux** (AlmaLinux, enforcing): the installer restores the default file contexts on the panel paths and adds no policy. Checked on an AlmaLinux 10.3 enforcing guest: installation, migration and rollback, start, sign-in and saves work with default labels and no AVC denials. The panel runs as `unconfined_service_t`, so SELinux does not confine it; token isolation comes from file permissions and the unit sandbox. AlmaLinux 9 was not checked. Keep SELinux enforcing and check `ausearch -m avc -ts recent` after starting the panel.
+- **Verify** as root: `setpriv --reuid=infraguard-panel --regid=infraguard-panel --groups=infraguard-operator --bounding-set=-all --no-new-privs python3 -I /usr/local/lib/infraguard-master/master/panel/isolation.py` prints `isolation check passed`.
+
 ## Deployment Principles
 
 Do not manually extract production packages, copy production files, locate installers inside extracted archives, or restart the package HTTP servers.

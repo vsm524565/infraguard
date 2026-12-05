@@ -7,7 +7,7 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
-MASTER_VERSION="0.4.8"
+MASTER_VERSION="0.4.9"
 MASTER_PACKAGE_URL="${MASTER_PACKAGE_URL:-}"
 
 if [[ "$EUID" -ne 0 ]]; then
@@ -83,6 +83,8 @@ fi
 
 echo "Starting InfraGuard Master installation..."
 
+# Options (for example --with-panel) go to the installer unchanged; it
+# parses them strictly and refuses anything it does not know.
 MASTER_PACKAGE_URL="$MASTER_PACKAGE_URL" \
 MASTER_PACKAGE_SHA256="$MASTER_PACKAGE_SHA256" \
-    "$INSTALLER_DIR/installer/install.sh"
+    "$INSTALLER_DIR/installer/install.sh" "$@"

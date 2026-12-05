@@ -13,8 +13,10 @@ INFRAGUARD_STATE_DIR="/var/lib/infraguard-master-installer"
 export INFRAGUARD_STATE_DIR
 
 source "$SCRIPT_DIR/time_sync.sh"
+# Opt-in panel provisioning (--with-panel). Sourcing defines functions only.
+source "$SCRIPT_DIR/panel_setup.sh"
 
-MASTER_VERSION="${MASTER_VERSION:-0.4.8}"
+MASTER_VERSION="${MASTER_VERSION:-0.4.9}"
 
 MASTER_USER="infraguard-master"
 MASTER_GROUP="infraguard-master"
@@ -1476,6 +1478,11 @@ rollback_master_transaction() {
         result=1
     fi
 
+    # Panel files, owners and modes (--with-panel); the source store is kept.
+    if [[ "${PANEL_SETUP_STARTED:-false}" == "true" ]]; then
+        panel_rollback || result=1
+    fi
+
     # Remove configuration introduced by a failed fresh installation.
     if [[ "$MASTER_CONFIG_WAS_PRESENT" == "false" ]]; then
         if [[ -L "$config_file" ]]; then
@@ -2552,6 +2559,11 @@ run_step() {
 
 
 cleanup() {
+    # Panel (--with-panel): delete a migrated source only after success.
+    if [[ "${PANEL_SETUP_STARTED:-false}" == "true" ]]; then
+        panel_finish "$INSTALL_RESULT"
+    fi
+
     # Only remove staging created by this installer instance.
     local expected_staging="$MASTER_INSTALL_DIR.new.$$"
     local expected_backup="$MASTER_INSTALL_DIR.backup.$$"
@@ -2613,6 +2625,72 @@ cleanup() {
 }
 
 
+usage() {
+    cat <<'EOF'
+Usage: install.sh [--with-panel [--panel-origin URL] [--panel-tls-cert FILE --panel-tls-key FILE]
+                  [--panel-listen ADDRESS]]
+
+Without options: install or upgrade the Master (unchanged behavior).
+--with-panel         also provision the web panel (dedicated account, layout,
+                     preference migration, units). The panel service is never
+                     enabled or started by the installer.
+--panel-origin URL   https origin of the panel; required the first time.
+--panel-tls-cert/--panel-tls-key FILE
+                     PEM certificate and key, copied into /etc/infraguard-panel;
+                     required the first time, replaces the copies later.
+--panel-listen ADDR  listen address of a new panel.json (default 127.0.0.1).
+Passwords and tokens are never accepted as options: create the panel
+credentials with "app.py hash-password" after installation.
+EOF
+}
+
+# Strict: unknown options, missing values, repeats and panel options without
+# --with-panel are refused before anything is changed.
+parse_installer_args() {
+    local option seen=" "
+    while (( $# )); do
+        option="$1"
+        if [[ "$seen" == *" $option "* ]]; then
+            echo "ERROR: $option given more than once." >&2
+            return 2
+        fi
+        case "$option" in
+            --with-panel)
+                PANEL_ENABLED="true"
+                shift
+                ;;
+            --panel-origin|--panel-listen|--panel-tls-cert|--panel-tls-key)
+                if (( $# < 2 )) || [[ -z "$2" || "$2" == -* ]]; then
+                    echo "ERROR: $option needs a value." >&2
+                    return 2
+                fi
+                case "$option" in
+                    --panel-origin) PANEL_ORIGIN="$2" ;;
+                    --panel-listen) PANEL_LISTEN="$2" ;;
+                    --panel-tls-cert) PANEL_TLS_CERT_SOURCE="$2" ;;
+                    --panel-tls-key) PANEL_TLS_KEY_SOURCE="$2" ;;
+                esac
+                shift 2
+                ;;
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            *password*|*token*|*secret*)
+                echo "ERROR: $option: passwords and tokens are never accepted on the command line." >&2
+                return 2
+                ;;
+            *)
+                echo "ERROR: unknown option: $option" >&2
+                usage >&2
+                return 2
+                ;;
+        esac
+        seen+="$option "
+    done
+    panel_validate_options || return 2
+}
+
 main() {
     trap cleanup EXIT
 
@@ -2629,6 +2707,11 @@ main() {
 
     run_step "Checking prerequisites" \
         check_prerequisites || return $?
+
+    if [[ "$PANEL_ENABLED" == "true" ]]; then
+        run_step "Checking panel prerequisites" \
+            panel_preflight || return $?
+    fi
 
     run_step "Bootstrapping host time synchronization" \
         bootstrap_time_sync || return $?
@@ -2662,6 +2745,11 @@ main() {
 
     run_step "Installing Master systemd unit" \
         install_systemd_unit || return $?
+
+    if [[ "$PANEL_ENABLED" == "true" ]]; then
+        run_step "Setting up the panel" \
+            panel_setup || return $?
+    fi
 
     run_step "Applying SELinux file labels" \
         apply_selinux_labels || return $?
@@ -2709,4 +2797,5 @@ main() {
     offer_alert_setup
 }
 
-main "$@"
+parse_installer_args "$@" || exit 2
+main
