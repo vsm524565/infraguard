@@ -372,6 +372,9 @@ details.check-item[open] summary { border-bottom: 1px solid var(--line); backgro
 .edit-readonly { background: var(--surface-2); color: var(--muted); cursor: default; }
 .edit-diff-changed { background: rgba(168, 213, 255, 0.05); }
 .edit-preserved dd { color: var(--muted); }
+.notify-fieldset { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin: 0; }
+.notify-fieldset legend { padding: 0 6px; font-weight: 600; font-size: 13px; color: var(--muted); }
+.notify-radio-group { display: grid; gap: 8px; margin-top: 6px; }
 @media (max-width: 720px) {
   .setup-check-row { grid-template-columns: 1fr 1fr; }
   .setup-check-row > :first-child { grid-column: 1 / -1; }

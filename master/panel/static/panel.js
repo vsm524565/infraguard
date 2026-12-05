@@ -8,6 +8,8 @@ import { createSetupPreviewClient } from './domain-setup-client.js';
 import { createSetupSaveClient } from './domain-save-client.js';
 import { createDomainEditClient } from './domain-edit-client.js';
 import { createDomainEditController } from './domain-edit.js';
+import { createDomainNotificationsClient } from './domain-notifications-client.js';
+import { createDomainNotificationsController } from './domain-notifications.js';
 
 const AGENTS_PAGE_SIZE = 4;
 const INCIDENTS_PAGE_SIZE = 3;
@@ -157,6 +159,15 @@ function parseRoute() {
         };
       }
       return { view: 'domain_edit', nav: 'domains', domain: parts[1] };
+    }
+    if (parts[2] === 'notifications') {
+      if (parts.length !== 3 || rawQuery) {
+        return {
+          view: 'invalid_route', nav: 'domains', status: 404, code: 'not_found',
+          message: 'Unknown Domain notifications route.', backHref: lastDomainsHash, backLabel: 'Back to Domains'
+        };
+      }
+      return { view: 'domain_notifications', nav: 'domains', domain: parts[1] };
     }
     const tab = parts.length === 2 ? 'overview' : parts[2];
     if (!['overview', 'checks', 'incidents'].includes(tab)) {
@@ -431,32 +442,32 @@ async function renderIncidentDetail(incidentId, signal) {
 // ?fixture preview and the read-only harness they answer "not available".
 const saveClient = createSetupSaveClient({ fixture: client.isFixtureMode });
 const editClient = createDomainEditClient({ fixture: client.isFixtureMode });
+const notifyClient = createDomainNotificationsClient({ fixture: client.isFixtureMode });
+
+async function afterDomainWrite(result, onView, action, quietMsg) {
+  let observed = domains.isObserved(result.domain);
+  if (!observed && onView) {
+    try { observed = (await client.getDomain(result.domain, {})).status === 200; } catch { observed = false; }
+  }
+  domains.noteSaved({ ...result, action }, { filterList: !observed });
+  if (onView) {
+    window.location.hash = observed ? `#/domains/${encodeURIComponent(result.domain)}` : (lastDomainsHash = '#/domains?limit=100');
+  } else {
+    announce(quietMsg);
+  }
+}
 
 const domainEdit = createDomainEditController({
   editClient,
   saveClient,
-  onEdited: async (result, onEditView) => {
-    let observed = domains.isObserved(result.domain);
-    if (!observed && onEditView) {
-      try {
-        const probe = await client.getDomain(result.domain, {});
-        observed = probe.status === 200;
-      } catch {
-        observed = false;
-      }
-    }
-    domains.noteSaved({ ...result, action: 'updated' }, { filterList: !observed });
-    if (onEditView) {
-      if (observed) {
-        window.location.hash = `#/domains/${encodeURIComponent(result.domain)}`;
-      } else {
-        lastDomainsHash = '#/domains?limit=100';
-        window.location.hash = lastDomainsHash;
-      }
-    } else {
-      announce(`${result.domain} schedules updated (revision ${result.revision}).`);
-    }
-  },
+  onEdited: (result, onView) => afterDomainWrite(result, onView, 'updated', `${result.domain} schedules updated (revision ${result.revision}).`),
+  el, pill, announce, screen,
+  getLastDomainsHash: () => lastDomainsHash
+});
+
+const domainNotifications = createDomainNotificationsController({
+  notifyClient,
+  onSaved: (result, onView) => afterDomainWrite(result, onView, 'notifications', `${result.domain} notification preferences saved (revision ${result.revision}).`),
   el, pill, announce, screen,
   getLastDomainsHash: () => lastDomainsHash
 });
@@ -486,7 +497,8 @@ const domains = createDomainsController({
   getLastDomainsHash: () => lastDomainsHash,
   setLastDomainsHash: h => { lastDomainsHash = h; },
   hasSetupDraft: () => domainSetup.hasDraft(),
-  hasEditDraft: domain => domainEdit.hasDraft(domain)
+  hasEditDraft: domain => domainEdit.hasDraft(domain),
+  hasNotifyDraft: domain => domainNotifications.hasDraft(domain)
 });
 
 async function runRoute({ append = null } = {}) {
@@ -495,8 +507,8 @@ async function runRoute({ append = null } = {}) {
   const { signal } = activeController;
 
   const route = parseRoute();
-  const routeKey = route.view === 'domain_detail' ? `domain_detail:${route.domain}`
-    : (route.view === 'domain_edit' ? `domain_edit:${route.domain}` : route.view);
+  const routeKey = ['domain_detail', 'domain_edit', 'domain_notifications'].includes(route.view)
+    ? `${route.view}:${route.domain}` : route.view;
   const sameDomain = route.view === 'domain_detail' && routeKey === lastRouteKey;
   lastRouteKey = routeKey;
   updateNav(route.nav);
@@ -520,6 +532,9 @@ async function runRoute({ append = null } = {}) {
       if (outcome && outcome.focusTarget === 'heading') focusHeading();
     } else if (route.view === 'domain_edit') {
       const outcome = await domainEdit.render(route.domain, signal);
+      if (outcome && outcome.focusTarget === 'heading') focusHeading();
+    } else if (route.view === 'domain_notifications') {
+      const outcome = await domainNotifications.render(route.domain, signal);
       if (outcome && outcome.focusTarget === 'heading') focusHeading();
     } else if (route.view === 'domain_detail') {
       const outcome = await domains.renderDetail(route.domain, route.tab, route.rawQuery, sameDomain, signal);

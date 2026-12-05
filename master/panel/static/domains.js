@@ -5,7 +5,7 @@
 // yet are listed as "Awaiting first observation" rows. That overlay comes from the saved
 // configuration file, so it survives a reload; a row disappears once observations exist.
 
-export function createDomainsController({ client, saveClient = null, el, pill, fmtTime, announce, screen, getLastDomainsHash, setLastDomainsHash, hasSetupDraft = () => false, hasEditDraft = () => false }) {
+export function createDomainsController({ client, saveClient = null, el, pill, fmtTime, announce, screen, getLastDomainsHash, setLastDomainsHash, hasSetupDraft = () => false, hasEditDraft = () => false, hasNotifyDraft = () => false }) {
   // Maps `${limitStr}\0${opaqueCursor}` -> previous opaque cursor (null for page 1).
   // Populated only when stepping forward via server-returned next_cursor, so a cold
   // cursor link knows its previous cursor is unknown and offers "First page" instead.
@@ -23,6 +23,13 @@ export function createDomainsController({ client, saveClient = null, el, pill, f
 
   function renderSavedNotice(notice) {
     if (!notice) return null;
+    if (notice.action === 'notifications') {
+      const head = notice.kind === 'duplicate'
+        ? `${notice.domain} notification preferences were already saved by this request (revision ${notice.revision}). `
+        : `${notice.domain} notification preferences saved (revision ${notice.revision}). `;
+      return el('section', { class: 'banner info', role: 'status' }, el('div', {},
+        el('strong', {}, head), 'Saving sends no Telegram message and does not test delivery; open Notifications to check runtime adoption.'));
+    }
     if (notice.action === 'updated') {
       const head = notice.kind === 'duplicate'
         ? `${notice.domain} schedules were already updated by this request (configuration revision ${notice.revision}). `
@@ -44,7 +51,10 @@ export function createDomainsController({ client, saveClient = null, el, pill, f
         el('span', { class: 'subline' }, `Configured (revision ${revision}); no probe report yet`),
         el('span', { class: 'subline' },
           el('a', { class: 'link', href: `#/domains/${encodeURIComponent(name)}/edit` },
-            hasEditDraft(name) ? 'Continue schedule edit' : 'Edit schedules'))),
+            hasEditDraft(name) ? 'Continue schedule edit' : 'Edit schedules'),
+          ' · ',
+          el('a', { class: 'link', href: `#/domains/${encodeURIComponent(name)}/notifications` },
+            hasNotifyDraft(name) ? 'Continue notifications' : 'Notifications'))),
       el('td', { role: 'cell', 'data-label': 'Primary HTTPS & Freshness' },
         el('div', { class: 'pill-row' }, pill('Awaiting first observation', 'awaiting')),
         el('span', { class: 'subline' }, 'No HTTPS observation received yet')),
@@ -578,7 +588,9 @@ export function createDomainsController({ client, saveClient = null, el, pill, f
       el('div', { class: 'actions' },
         el('p', { class: 'muted tabular' }, d.last_observation ? `Probe: ${d.last_observation.probe_label} · Last obs ${fmtTime(d.last_observation.slot)}` : 'Awaiting first observation'),
         canEdit ? el('a', { class: 'btn primary', href: `#/domains/${encodeURIComponent(d.domain)}/edit` },
-          hasEditDraft(d.domain) ? 'Continue schedule edit' : 'Edit schedules') : null
+          hasEditDraft(d.domain) ? 'Continue schedule edit' : 'Edit schedules') : null,
+        canEdit ? el('a', { class: 'btn', href: `#/domains/${encodeURIComponent(d.domain)}/notifications` },
+          hasNotifyDraft(d.domain) ? 'Continue notifications' : 'Notifications') : null
       )
     );
 
