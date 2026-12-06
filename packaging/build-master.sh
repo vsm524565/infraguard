@@ -9,7 +9,7 @@ set -o pipefail
 
 PROJECT_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
-MASTER_VERSION="0.4.9"
+MASTER_VERSION="0.4.10"
 PACKAGE_NAME="infraguard-master-${MASTER_VERSION}.tar.gz"
 
 # INFRAGUARD_BUILD_OUTPUT_DIR (tests): build into that existing directory

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 
-# InfraGuard Master: opt-in panel installation (--with-panel, Master 0.4.9).
+# InfraGuard Master: opt-in panel installation (--with-panel, Master 0.4.10).
 #
 # Runs the real installer/panel_setup.sh and the installer's option parser
 # against a temporary root (INFRAGUARD_PANEL_ROOT) and a package built by
@@ -33,8 +33,8 @@ check() {  # check NAME COMMAND...
 echo "=== PACKAGE ==="
 mkdir -p "$WORK/build"
 if INFRAGUARD_BUILD_OUTPUT_DIR="$WORK/build" bash "$ROOT/packaging/build-master.sh" > "$WORK/build.log" 2>&1; then
-    tar -xzf "$WORK/build/infraguard-master-0.4.9.tar.gz" -C "$WORK/build"
-    PACKAGE="$WORK/build/infraguard-master-0.4.9"
+    tar -xzf "$WORK/build/infraguard-master-0.4.10.tar.gz" -C "$WORK/build"
+    PACKAGE="$WORK/build/infraguard-master-0.4.10"
     pass "Package builds into a temporary directory (nothing published)"
 else
     fail "Package build: $(tail -3 "$WORK/build.log")"
@@ -67,11 +67,11 @@ print(" ".join(sorted(os.path.relpath(m.__file__, root) for n, m in sys.modules.
       if n not in before and getattr(m, "__file__", None) and m.__file__.startswith(root))))' 2>&1)"
 check "The packaged panel imports from the package only ($closure)" \
     grep -q "master/panel/app.py" <<< "$closure"
-check "VERSION is 0.4.9 in the package, builder, installer and bootstrap" bash -c "
-    [[ \"\$(cat '$PACKAGE/VERSION')\" == 0.4.9 ]] &&
-    grep -qx 'MASTER_VERSION=\"0.4.9\"' '$ROOT/packaging/build-master.sh' &&
-    grep -qx 'MASTER_VERSION=\"\${MASTER_VERSION:-0.4.9}\"' '$INSTALLER' &&
-    grep -qx 'MASTER_VERSION=\"0.4.9\"' '$ROOT/packaging/install-master.sh'"
+check "VERSION is 0.4.10 in the package, builder, installer and bootstrap" bash -c "
+    [[ \"\$(cat '$PACKAGE/VERSION')\" == 0.4.10 ]] &&
+    grep -qx 'MASTER_VERSION=\"0.4.10\"' '$ROOT/packaging/build-master.sh' &&
+    grep -qx 'MASTER_VERSION=\"\${MASTER_VERSION:-0.4.10}\"' '$INSTALLER' &&
+    grep -qx 'MASTER_VERSION=\"0.4.10\"' '$ROOT/packaging/install-master.sh'"
 check "Bootstrap forwards its options; published copy identical" bash -c "
     grep -q 'installer/install.sh\" \"\\\$@\"' '$ROOT/packaging/install-master.sh' &&
     cmp -s '$ROOT/packaging/install-master.sh' '$ROOT/packaging/dist-master/install-master.sh'"
