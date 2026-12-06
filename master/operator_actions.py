@@ -43,9 +43,9 @@ LOCK_WAIT = 5.0          # seconds, monotonic
 LOCK_POLL = 0.05
 # Declared request body limit per action: a close reason of 160 code
 # points still fits when every one is an escaped astral character.
-MAX_BODY_BYTES = {"acknowledge": 1024, "close": 2048}
+MAX_BODY_BYTES = {"acknowledge": 1024, "close": 2048, "silence": 2048}
 MAX_ACTION_BYTES = MAX_BODY_BYTES["acknowledge"]
-REASON_MAX = 160         # code points, after trimming
+REASON_MAX = operator_view.REASON_MAX   # code points, after trimming
 MEDIA_TYPE = "application/json"
 REVISION_RE = re.compile(r"[0-9a-f]{16}")
 AUDIT_FILE = "operator-actions.jsonl"
@@ -141,6 +141,25 @@ def parse_close(content_type, body):
         return None, failure(400, "invalid_request",
                              f"reason must be 1 to {REASON_MAX} printable characters after trimming.")
     return (data["revision"], reason), None
+
+
+def parse_silence(content_type, body):
+    """(revision, reason, minutes) or a (status, body) refusal: exactly
+    {"revision": "<16 lowercase hex>", "reason": "<1-160 printable>",
+    "minutes": <JSON integer 5-1440>}."""
+    data, refusal = _parse_body(content_type, body, {"revision", "reason", "minutes"},
+                                '{"revision": "...", "reason": "...", "minutes": N}')
+    if refusal:
+        return None, refusal
+    reason = normalize_reason(data["reason"])
+    if reason is None:
+        return None, failure(400, "invalid_request",
+                             f"reason must be 1 to {REASON_MAX} printable characters after trimming.")
+    minutes = data["minutes"]
+    low, high = operator_view.MUTE_MINUTES
+    if not isinstance(minutes, int) or isinstance(minutes, bool) or not low <= minutes <= high:
+        return None, failure(400, "invalid_request", f"minutes must be a whole number from {low} to {high}.")
+    return (data["revision"], reason, minutes), None
 
 
 # -------------------------------------------------------------------- lock
@@ -457,3 +476,53 @@ def _close_locked(alerts, incident_id, revision, reason, uid, now):
     return api(200, changed=True, incident_id=incident_id, revision=new_revision,
                condition=condition, lifecycle="closed", audit=audit, commit=commit,
                **_closure(record))
+
+
+def silence(state_dir, incident_id, revision, reason, minutes, uid, now=None):
+    """(status, body) for silencing one active occurrence's notifications
+    for `minutes` (parse_silence), from now (server time, under the
+    lock). Closed or acknowledged active incidents are eligible; a
+    recovered one is not."""
+    return _run(state_dir, uid, _silence_locked, incident_id, revision, reason, minutes, now=now)
+
+
+def _silence_locked(alerts, incident_id, revision, reason, minutes, uid, now):
+    path, data, record, refusal = _current(alerts, incident_id)
+    if refusal:
+        return refusal
+
+    current = revision_of(data)
+    if record.get("state") != "open":
+        return failure(409, "incident_recovered",
+                       "The incident has recovered; there is nothing to silence.",
+                       revision=current)
+    mute = operator_view.mute_of(record, now)
+    if mute is not None and mute["reason"] == reason and mute["minutes"] == minutes:
+        return api(200, changed=False, incident_id=incident_id, revision=current,
+                   incident_silence=operator_view.incident_silence(record, now), audit="not_written")
+    if revision != current:
+        return failure(409, "stale_revision",
+                       "The incident changed since it was read; read it again.",
+                       revision=current)
+
+    previous = operator_view.iso(mute["until"]) if mute is not None else None
+    actor = {"uid": uid, "user": username(uid)}
+    record["mute_until"] = now + minutes * 60
+    record["muted_at"] = now
+    record["muted_by"] = actor
+    record["mute_reason"] = reason
+    record["mute_minutes"] = minutes
+    new_data = json.dumps(record, separators=(",", ":")).encode("utf-8")
+    commit = replace_record(path, new_data)     # OSError before the replace: 503, unchanged
+    new_revision = revision_of(new_data)
+    view = operator_view.incident_silence(record, now)
+
+    audit = append_audit(alerts, {
+        "action": "silence", "incident_id": incident_id,
+        "uid": uid, "user": actor["user"], "at": operator_view.iso(now),
+        "revision_before": current, "revision_after": new_revision,
+        "reason": reason, "minutes": minutes,
+        "previous_until": previous, "until": view["until"],
+    })
+    return api(200, changed=True, incident_id=incident_id, revision=new_revision,
+               incident_silence=view, audit=audit, commit=commit)

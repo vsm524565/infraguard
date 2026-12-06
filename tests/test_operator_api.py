@@ -186,12 +186,12 @@ class ContractTests(ApiTestCase):
         self.assertEqual((status, body["error"]["code"]), (503, "state_unavailable"))
 
     def test_other_writes_are_refused(self):
-        # Only POST to an incident's acknowledge action is a write.
+        # Only POST to an incident's acknowledge, close or silence action is a write.
         cases = [(method, f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}/{action}")
-                 for method in ("PUT", "PATCH", "DELETE") for action in ("acknowledge", "close")]
+                 for method in ("PUT", "PATCH", "DELETE") for action in ("acknowledge", "close", "silence")]
         cases += [("POST", target) for target in (
             "/api/v1/operator/agents", f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}",
-            f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}/silence", "/api/v1/operator/domains")]
+            f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}/unsilence", "/api/v1/operator/domains")]
         for method, target in cases:
             with self.subTest(method=method, target=target):
                 status, body, response = self.call(method, target, body=b"{}")
@@ -598,6 +598,84 @@ class CloseApiTests(ApiTestCase):
         with patch.object(operator_api, "peer_uid", return_value=None):
             self.assertEqual(self.post(self.target, json.dumps({"revision": rev, "reason": "x"}).encode())[0], 403)
         self.assertEqual(self.record.read_bytes(), data)
+
+
+class SilenceApiTests(ApiTestCase):
+    """POST /incidents/{id}/silence over the socket: routing, the 2 KiB
+    body limit, parsing, the answer and the read-back."""
+
+    current = CloseApiTests.current
+    post = CloseApiTests.post
+
+    def setUp(self):
+        super().setUp()
+        (self.state / "alerts" / "run.lock").touch()
+        (self.state / "alerts" / "audit").mkdir()
+        self.record = self.state / "alerts" / "incidents" / "open" / f"{fx.INCIDENT_DISK}.json"
+        self.target = f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}/silence"
+
+    def body(self, **fields):
+        return json.dumps(dict({"revision": self.current(), "reason": "swap", "minutes": 30}, **fields)).encode()
+
+    def test_silence_then_read_it_back(self):
+        status, body = self.post(self.target, self.body(reason="  disk swap  "))
+        self.assertEqual((status, body["changed"], body["audit"], body["commit"]), (200, True, "recorded", "durable"))
+        silence = body["incident_silence"]
+        self.assertEqual((silence["reason"], silence["minutes"], silence["muted_by"]["uid"]),
+                         ("disk swap", 30, os.getuid()))
+        incident = self.get(f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}")[1]["incident"]
+        self.assertEqual((incident["incident_silence"], incident["revision"], incident["condition"],
+                          incident["lifecycle"]), (silence, body["revision"], "active", "open"))
+        active = self.get("/api/v1/operator/incidents?condition=active")[1]["incidents"]
+        row = next(r for r in active if r["incident_id"] == fx.INCIDENT_DISK)
+        self.assertEqual(row["incident_silence"], silence)
+
+    def test_160_escaped_astral_characters_fit_the_silence_limit(self):
+        body = self.body(reason="\U0001F600" * 160)
+        self.assertGreater(len(body), 1024)
+        self.assertLessEqual(len(body), 2048)
+        status, answer = self.post(self.target, body)
+        self.assertEqual((status, answer["incident_silence"]["reason"]), (200, "\U0001F600" * 160))
+
+    def test_silence_body_limit_is_2048_bytes(self):
+        body = self.body()
+        status, answer = self.post(self.target, body + b" " * (2048 - len(body)))
+        self.assertEqual((status, answer.get("changed")), (200, True))
+        data = self.record.read_bytes()
+        # Declared over the limit, sent headers only: the answer comes before
+        # any body is written, so there is no split send to race.
+        status, answer, _ = self.call("POST", f"/api/v1/operator/incidents/{fx.INCIDENT_OFFLINE}/silence",
+                                      headers={"Content-Length": "2049"})
+        self.assertEqual((status, answer["error"]["code"]), (413, "invalid_request"))
+        self.assertIn("2048", answer["error"]["message"])
+        self.assertEqual(self.record.read_bytes(), data)
+
+    def test_refusals_leave_the_record_unchanged(self):
+        data = self.record.read_bytes()
+        rev = self.current()
+        cases = [
+            ("bad id", "/api/v1/operator/incidents/NOT-AN-ID/silence", {}, 400),
+            ("query", self.target + "?minutes=5", {}, 400),
+            ("4 minutes", self.target, {"minutes": 4}, 400),
+            ("1441 minutes", self.target, {"minutes": 1441}, 400),
+            ("minutes a bool", self.target, {"minutes": True}, 400),
+            ("minutes a float", self.target, {"minutes": 30.0}, 400),
+            ("minutes a string", self.target, {"minutes": "30"}, 400),
+            ("161 characters", self.target, {"reason": "x" * 161}, 400),
+            ("control character", self.target, {"reason": "a\tb"}, 400),
+            ("extra member", self.target, {"uid": 0}, 400),
+            ("stale", self.target, {"revision": "0" * 16}, 409),
+            ("recovered", f"/api/v1/operator/incidents/{fx.INCIDENT_CRON}/silence", {}, 409),
+        ]
+        for name, target, fields, expected in cases:
+            with self.subTest(name):
+                payload = json.dumps(dict({"revision": rev, "reason": "swap", "minutes": 30}, **fields)).encode()
+                self.assertEqual(self.post(target, payload)[0], expected)
+        self.assertEqual(self.post(self.target, self.body(), "text/plain")[0], 415)
+        with patch.object(operator_api, "peer_uid", return_value=None):
+            self.assertEqual(self.post(self.target, self.body())[0], 403)
+        self.assertEqual(self.record.read_bytes(), data)
+        self.assertFalse((self.state / "alerts" / "audit" / "operator-actions.jsonl").exists())
 
 
 class SocketTests(ApiTestCase):

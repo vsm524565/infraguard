@@ -212,5 +212,77 @@ class CloseCliTests(ApiTestCase):
                 self.assertEqual(self.run_cli(*args)[0], 2)
 
 
+class SilenceCliTests(ApiTestCase):
+
+    run_cli = CliTests.run_cli
+    revision = CloseCliTests.revision
+
+    def setUp(self):
+        super().setUp()
+        (self.state / "alerts" / "run.lock").touch()
+        (self.state / "alerts" / "audit").mkdir()
+
+    def test_silence_json_is_the_api_answer_and_a_repeat_is_a_no_op(self):
+        rev = self.revision()
+        args = ("silence", fx.INCIDENT_DISK, "--revision", rev, "--minutes", "30", "--reason", "disk swap", "--json")
+        code, out, _ = self.run_cli(*args)
+        body = json.loads(out)
+        self.assertEqual((code, body["changed"], body["incident_silence"]["minutes"], body["revision"]),
+                         (0, True, 30, self.revision()))
+        api = self.get(f"/api/v1/operator/incidents/{fx.INCIDENT_DISK}")[1]["incident"]["incident_silence"]
+        self.assertEqual(body["incident_silence"], api)                    # CLI and API agree
+        code, out, _ = self.run_cli(*args)
+        self.assertEqual((code, json.loads(out)["changed"]), (0, False))
+
+    def test_readable_silence_incident_and_list(self):
+        code, out, _ = self.run_cli("silence", fx.INCIDENT_DISK, "--revision", self.revision(),
+                                    "--minutes", "45", "--reason", "swap")
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith(f"Silenced {fx.INCIDENT_DISK} until "), out)
+        self.assertIn("(45 min)", out)
+        self.assertIn("stays listed as active", out)
+        _, again, _ = self.run_cli("silence", fx.INCIDENT_DISK, "--revision", self.revision(),
+                                   "--minutes", "45", "--reason", "swap")
+        self.assertIn("Already silenced by", again)
+        _, incident, _ = self.run_cli("incident", fx.INCIDENT_DISK)
+        self.assertIn("Silenced   until ", incident)
+        self.assertIn(": swap", incident)
+        _, listing, _ = self.run_cli("incidents")
+        self.assertIn("incident until ", listing)
+
+    def test_a_refused_duration_exits_1_and_a_stale_one_names_the_current_revision(self):
+        code, out, err = self.run_cli("silence", fx.INCIDENT_DISK, "--revision", self.revision(),
+                                      "--minutes", "4", "--reason", "swap")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn("minutes must be a whole number from 5 to 1440", err)
+        code, out, err = self.run_cli("silence", fx.INCIDENT_DISK, "--revision", "0" * 16,
+                                      "--minutes", "30", "--reason", "swap")
+        self.assertEqual((code, out), (1, ""))
+        self.assertIn(f"(current revision {self.revision()})", err)
+
+    def test_the_cli_sends_minutes_as_a_json_integer_and_the_reason_as_utf8(self):
+        sent = []
+        real = cli.UnixHTTPConnection.request
+
+        def capture(connection, method, target, body=None, headers=None):
+            sent.append(body)
+            return real(connection, method, target, body=body, headers=headers or {})
+
+        with patch.object(cli.UnixHTTPConnection, "request", capture):
+            self.run_cli("silence", fx.INCIDENT_DISK, "--revision", self.revision(), "--minutes", "30",
+                         "--reason", "caf\u00e9")
+        body = json.loads(sent[-1])
+        self.assertEqual((type(body["minutes"]), body["minutes"]), (int, 30))
+        self.assertIn("caf\u00e9".encode("utf-8"), sent[-1])
+
+    def test_revision_minutes_and_reason_are_required_and_minutes_is_a_number(self):
+        for args in (["silence", fx.INCIDENT_DISK, "--minutes", "30", "--reason", "x"],
+                     ["silence", fx.INCIDENT_DISK, "--revision", "0" * 16, "--reason", "x"],
+                     ["silence", fx.INCIDENT_DISK, "--revision", "0" * 16, "--minutes", "30"],
+                     ["silence", fx.INCIDENT_DISK, "--revision", "0" * 16, "--minutes", "half", "--reason", "x"]):
+            with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(self.run_cli(*args)[0], 2)
+
+
 if __name__ == "__main__":
     unittest.main()

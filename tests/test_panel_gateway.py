@@ -271,12 +271,18 @@ class Refusals(unittest.TestCase):
                 headers = self.refused(f"{PREFIX}/incidents/{fx.INCIDENT_DISK}", 405,
                                        "method_not_allowed", method=method)
                 self.assertIn(("Allow", "GET"), headers)
-        self.refused(f"{PREFIX}/incidents/{fx.INCIDENT_DISK}/close", 405, "method_not_allowed",
-                     method="POST")
+        for action in ("acknowledge", "close", "silence"):
+            with self.subTest(action=action):
+                headers = self.refused(f"{PREFIX}/incidents/{fx.INCIDENT_DISK}/{action}", 405,
+                                       "method_not_allowed", method="POST",
+                                       headers=[("Content-Type", "application/json"),
+                                                ("Content-Length", "2")])
+                self.assertIn(("Allow", "GET"), headers)
 
     def test_action_paths_and_unlisted_routes(self):
         for target in (f"{PREFIX}/incidents/{fx.INCIDENT_DISK}/acknowledge",
                        f"{PREFIX}/incidents/{fx.INCIDENT_DISK}/close",
+                       f"{PREFIX}/incidents/{fx.INCIDENT_DISK}/silence",
                        f"{PREFIX}/domains/{DOMAIN}/checks",
                        f"{PREFIX}/agents/",
                        f"{PREFIX}/",

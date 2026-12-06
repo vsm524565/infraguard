@@ -75,7 +75,7 @@ QUERY_KEYS = {
     "alerting": set(),
 }
 BRIDGE_ROUTES = {"domains", "domain"}
-ACTION_RE = re.compile(re.escape(PREFIX) + r"/incidents/([^/]+)/(acknowledge|close)/?")
+ACTION_RE = re.compile(re.escape(PREFIX) + r"/incidents/([^/]+)/(acknowledge|close|silence)/?")
 PREVIEW_RE = re.compile(re.escape(PREFIX) + r"/domains/setup/preview/?")
 PREVIEW = "preview"
 
@@ -200,10 +200,10 @@ def error(status, code, message):
 
 def action_target(target):
     """For a POST target: (incident ID, action, None) for an incident
-    action (acknowledge or close), (None, PREVIEW, None) for the domain
-    setup preview, (None, action, refusal) for a malformed one, (None,
-    None, None) for any other path (refused with 405 by the caller). An
-    over-long target is refused before matching."""
+    action (acknowledge, close or silence), (None, PREVIEW, None) for the
+    domain setup preview, (None, action, refusal) for a malformed one,
+    (None, None, None) for any other path (refused with 405 by the
+    caller). An over-long target is refused before matching."""
     if len(target) > MAX_TARGET_LENGTH:
         return None, None, error(414, "invalid_request", "Request target too long.")
     parts = urlsplit(target)
@@ -343,8 +343,8 @@ class OperatorHandler(BaseHTTPRequestHandler):
             return
         self.close_connection = True
         self.send_body(*error(405, "method_not_allowed",
-                              "Only GET, and POST to an incident's acknowledge or close action "
-                              "or to the domain setup preview, are accepted."))
+                              "Only GET, and POST to an incident's acknowledge, close or silence "
+                              "action or to the domain setup preview, are accepted."))
 
     def do_POST(self):
         incident_id, action, refusal = action_target(self.path)
@@ -377,6 +377,15 @@ class OperatorHandler(BaseHTTPRequestHandler):
         content_type, body = self.headers.get("Content-Type"), b"".join(chunks)
         if action == PREVIEW:
             self.send_body(*preview(content_type, body))
+            return
+        if action == "silence":
+            parsed, refusal = operator_actions.parse_silence(content_type, body)
+            if refusal is not None:
+                self.send_body(*refusal)
+                return
+            revision, reason, minutes = parsed
+            self.send_body(*operator_actions.silence(
+                self.server.state_dir, incident_id, revision, reason, minutes, self.peer))
             return
         if action == "close":
             parsed, refusal = operator_actions.parse_close(content_type, body)

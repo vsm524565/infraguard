@@ -118,6 +118,72 @@ def close_reason(raw):
     return reason if isinstance(reason, str) else None
 
 
+MUTE_MINUTES = (5, 1440)   # a silence lasts 5 minutes to 24 hours
+MUTE_FIELDS = ("mute_until", "muted_at", "muted_by", "mute_reason", "mute_minutes")
+REASON_MAX = 160           # code points of a stored close or silence reason
+UID_MAX = 2 ** 32 - 1      # a Linux user ID
+
+
+def _number(value):
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def stored_reason(value):
+    """True for a reason as the operator actions store it: printable
+    (str.isprintable()), already trimmed of spaces, 1 to REASON_MAX code
+    points (operator_actions.normalize_reason)."""
+    return (isinstance(value, str) and value.isprintable() and value == value.strip(" ")
+            and 1 <= len(value) <= REASON_MAX)
+
+
+def _mute_actor(actor):
+    """The recorded actor of a silence, {"uid", "user"}, or None unless
+    it is exactly as the action writes it: a user ID in range and a user
+    name that is a string or null."""
+    if not isinstance(actor, dict):
+        return None
+    uid, user = actor.get("uid"), actor.get("user")
+    if not isinstance(uid, int) or isinstance(uid, bool) or not 0 <= uid <= UID_MAX:
+        return None
+    if user is not None and not isinstance(user, str):
+        return None
+    return {"uid": uid, "user": user}
+
+
+def mute_of(raw, now):
+    """The operator's silence of this occurrence while it is in force:
+    {"until", "muted_at" (epoch), "muted_by", "reason", "minutes"}, or None.
+
+    The one rule for the view, the silence action and the alert engine
+    (alert_engine.muted): all five fields as the action writes them
+    (MUTE_FIELDS), 5 to 1440 whole minutes, the expiry equal to the start
+    plus the duration, and the start no later than now and the expiry
+    later than now. Both times are therefore within 24 hours of now:
+    an extreme, non-finite or future value is not a silence, so the
+    notification is sent and every time can be formatted (iso)."""
+    if not isinstance(raw, dict) or not _number(now) or not now == now:
+        return None
+    until, at, minutes = raw.get("mute_until"), raw.get("muted_at"), raw.get("mute_minutes")
+    reason, actor = raw.get("mute_reason"), _mute_actor(raw.get("muted_by"))
+    if not (_number(until) and _number(at) and isinstance(minutes, int) and not isinstance(minutes, bool)
+            and MUTE_MINUTES[0] <= minutes <= MUTE_MINUTES[1]
+            and at <= now < until                     # false for NaN; bounds both times
+            and abs(until - at - minutes * 60) < 0.001
+            and stored_reason(reason) and actor is not None):
+        return None
+    return {"until": until, "muted_at": at, "muted_by": actor, "reason": reason, "minutes": minutes}
+
+
+def incident_silence(raw, now):
+    """The API's incident_silence: the mute in force on an active
+    occurrence, with UTC times, or None."""
+    mute = mute_of(raw, now) if raw.get("state") == "open" else None
+    if mute is None:
+        return None
+    return {"until": iso(mute["until"]), "muted_at": iso(mute["muted_at"]), "muted_by": mute["muted_by"],
+            "reason": mute["reason"], "minutes": mute["minutes"]}
+
+
 def condition_of(raw):
     return "active" if raw.get("state") == "open" else "recovered"
 
@@ -447,7 +513,11 @@ class OperatorView:
             "closed_at": iso(raw.get("closed_at")) if is_closed(raw) else None,
             "closed_by": closed_by(raw),
             "close_reason": close_reason(raw),
+            # Notifications for every incident of this server (or all
+            # servers): the Agent and wildcard silences of alerts/silences.json.
             "silenced_until": iso(silenced),
+            # This occurrence's own silence, while in force (silence action).
+            "incident_silence": incident_silence(raw, self.now),
             "notified": bool(raw.get("notified")),
             "reported_late": bool(raw.get("late")),
             "flapping": bool(raw.get("flapping")),

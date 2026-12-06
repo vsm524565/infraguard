@@ -28,6 +28,7 @@ import alert_config  # noqa: E402
 import alert_engine  # noqa: E402
 import alert_telegram  # noqa: E402
 import operator_actions  # noqa: E402
+import operator_view  # noqa: E402
 from diagnostic_storage import DiagnosticStorage  # noqa: E402
 
 TOKEN = "123456789:" + "A" * 35
@@ -1347,6 +1348,267 @@ class CloseTests(AlertingTestCase):
         (new,) = self.all_records()
         self.assertNotEqual(new["id"], closed_id)
         self.assertEqual(new["opened_at"], T0 + 300)        # the known limit: old time, new ID
+
+
+class SilenceTests(AlertingTestCase):
+    """The engine and the operator's silence of one occurrence (operator
+    contract, "Silence an incident"): every newly generated event of the
+    occurrence is held back while it is in force, only an unsent opening
+    is sent after it, nothing else is replayed, queued deliveries and
+    domain or Master notices are untouched, and a reopening clears it."""
+
+    def setUp(self):
+        super().setUp()
+        self.settings = self.make_settings(ALERT_REMINDER_INTERVAL="3600")
+        (self.state / "alerts" / "audit").mkdir()
+
+    path = CloseTests.path
+    record = CloseTests.record
+    all_records = CloseTests.all_records
+    disk = CloseTests.disk
+
+    def silence(self, at, minutes=60, kind="disk", reason="planned work"):
+        incident = next(i for i in self.open_incidents() if i["kind"] == kind)
+        revision = hashlib.sha256(self.path(incident["id"]).read_bytes()).hexdigest()[:16]
+        status, body = operator_actions.silence(self.state, incident["id"], revision, reason, minutes, 4242, now=at)
+        self.assertEqual((status, body["changed"]), (200, True))
+        return incident["id"]
+
+    def notified_warning(self):
+        self.disk(T0 + 60, "OK", "WARNING", "85")
+        self.run_engine(T0 + 70)
+        self.run_engine(T0 + 700)                            # past the 600 s WARNING hold: sent
+        self.assertEqual(len(self.sent()), 1)
+
+    # -- the eight events --------------------------------------------
+
+    def test_open_is_held_while_silenced_and_sent_after_it_expires(self):
+        self.disk(T0 + 60, "OK", "WARNING", "85")
+        self.run_engine(T0 + 70)                             # recorded; the WARNING hold runs
+        incident_id = self.silence(T0 + 80, minutes=30)
+        self.run_engine(T0 + 700)                            # hold over, silenced: not sent
+        self.assertEqual((self.sent(), self.record(incident_id)["notified"]), ([], False))
+        self.run_engine(T0 + 80 + 1800)                      # expired: the opening goes out now
+        self.assertEqual(len(self.sent()), 1)
+        self.assertIn("[WARNING]", self.sent()[0])
+
+    def test_escalation_is_dropped_and_not_replayed(self):
+        self.notified_warning()
+        self.silence(T0 + 720, minutes=10)
+        self.disk(T0 + 750, "WARNING", "CRITICAL", "97")
+        self.run_engine(T0 + 760)
+        self.run_engine(T0 + 720 + 600 + 10)                 # after expiry
+        self.assertEqual(len(self.sent()), 1)                # no escalation, then or later
+        self.assertEqual(self.all_records()[0]["severity"], "CRITICAL")
+
+    def test_reminder_is_held_while_silenced(self):
+        self.notified_warning()
+        self.silence(T0 + 720, minutes=1440)
+        self.run_engine(T0 + 700 + 3600 + 10)                # a reminder is due
+        self.run_engine(T0 + 700 + 7200 + 10)
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_resolved_while_silenced_is_dropped_and_not_replayed(self):
+        self.notified_warning()
+        incident_id = self.silence(T0 + 720, minutes=10)
+        self.disk(T0 + 750, "WARNING", "OK", "40")
+        self.run_engine(T0 + 760)
+        self.run_engine(T0 + 720 + 600 + 10)
+        self.assertEqual(len(self.sent()), 1)
+        self.assertEqual(self.record(incident_id)["state"], "resolved")
+
+    def test_over_is_dropped(self):
+        self.disk(T0 + 60, "OK", "WARNING", "85")
+        self.run_engine(T0 + 70)
+        self.silence(T0 + 80, minutes=60)
+        self.disk(T0 + 900, "WARNING", "OK", "40")           # lasted past the hold, never sent
+        self.run_engine(T0 + 910)
+        self.run_engine(T0 + 80 + 3600 + 10)
+        self.assertEqual(self.sent(), [])
+
+    def test_reported_late_is_dropped(self):
+        self.settings = self.make_settings(ALERT_CHANNELS="", ALERT_REMINDER_INTERVAL="3600")
+        self.disk(T0 + 60, "OK", "CRITICAL", "97", delayed=True)
+        self.run_engine(T0 + 70)                             # no channel: recorded, not sent
+        self.settings = self.make_settings(ALERT_REMINDER_INTERVAL="3600")
+        self.silence(T0 + 80, minutes=60)
+        self.disk(T0 + 90, "CRITICAL", "OK", "40", delayed=True)
+        self.run_engine(T0 + 100)
+        self.assertEqual(self.sent(), [])
+
+    def reopen(self, at, previous="OK", new="CRITICAL"):
+        self.disk(at, previous, new, "97" if new == "CRITICAL" else "40")
+        self.run_engine(at + 5)
+
+    def test_flapping_raised_while_silenced_is_dropped_and_the_reopening_clears_the_silence(self):
+        self.disk(T0 + 60, "OK", "CRITICAL", "97")
+        self.run_engine(T0 + 70)                             # CRITICAL: sent at once
+        for at in (T0 + 100, T0 + 200, T0 + 300, T0 + 400):  # OK, reopen, OK, reopen
+            self.reopen(at, *(("CRITICAL", "OK") if (at - T0) % 200 else ("OK", "CRITICAL")))
+        incident_id = self.silence(T0 + 410, minutes=60)
+        sent = len(self.sent())
+        self.reopen(T0 + 500, "CRITICAL", "OK")              # resolved while silenced: dropped
+        self.reopen(T0 + 600)                                # third reopening: flapping, still silenced
+        record = self.record(incident_id)
+        self.assertTrue(record["flapping"])
+        self.assertEqual(len(self.sent()), sent)
+        self.assertFalse(any("[FLAPPING]" in text for text in self.sent()))
+        self.assertEqual([f for f in alert_engine.MUTE_FIELDS if f in record], [])   # cleared by the reopening
+
+    def test_stable_is_dropped(self):
+        self.disk(T0 + 60, "OK", "CRITICAL", "97")
+        self.run_engine(T0 + 70)
+        for at in (T0 + 100, T0 + 200, T0 + 300, T0 + 400, T0 + 500, T0 + 600):
+            self.reopen(at, *(("CRITICAL", "OK") if (at - T0) % 200 else ("OK", "CRITICAL")))
+        self.assertTrue(self.all_records()[0]["flapping"])
+        self.silence(T0 + 610, minutes=60)                   # after the last reopening
+        sent = len(self.sent())
+        self.run_engine(T0 + 600 + 1800 + 10)                # stable for 30 min: notice due
+        self.assertFalse(self.all_records()[0]["flapping"])
+        self.assertEqual(len(self.sent()), sent)
+
+    # -- what a silence does not touch ---------------------------------
+
+    def test_an_ordinary_reopening_starts_unsilenced(self):
+        self.notified_warning()
+        incident_id = self.silence(T0 + 720, minutes=1440)
+        self.disk(T0 + 750, "WARNING", "OK", "40")
+        self.run_engine(T0 + 760)
+        self.disk(T0 + 800, "OK", "CRITICAL", "97")          # back within 30 min: same ID
+        self.run_engine(T0 + 810)
+        record = self.record(incident_id)
+        self.assertEqual((record["state"], [f for f in alert_engine.MUTE_FIELDS if f in record]), ("open", []))
+        self.assertTrue(any("[CRITICAL]" in text for text in self.sent()))
+
+    def test_a_new_occurrence_after_a_closed_recovery_starts_unsilenced(self):
+        self.disk(T0 + 60, "OK", "CRITICAL", "97")
+        self.run_engine(T0 + 70)
+        incident_id = self.silence(T0 + 80, minutes=1440)
+        revision = hashlib.sha256(self.path(incident_id).read_bytes()).hexdigest()[:16]
+        operator_actions.close(self.state, incident_id, revision, "replaced", 4242, now=T0 + 90)
+        self.disk(T0 + 600, "CRITICAL", "OK", "40")
+        self.disk(T0 + 900, "OK", "CRITICAL", "98")
+        self.run_engine(T0 + 910)
+        old, new = self.all_records()
+        self.assertEqual((old["id"], new["id"] != incident_id), (incident_id, True))
+        self.assertEqual([f for f in alert_engine.MUTE_FIELDS if f in new], [])
+        self.assertTrue(any("disk / at 98%" in text for text in self.sent()))
+
+    def test_a_queued_delivery_is_still_sent(self):
+        self.telegram.replies = [(500, {"ok": False, "description": "busy"})]   # first attempt fails
+        self.disk(T0 + 60, "OK", "CRITICAL", "97")
+        self.run_engine(T0 + 70)                             # queued, not delivered
+        self.assertEqual(self.sent(), [])
+        self.silence(T0 + 80, minutes=60)
+        self.run_engine(T0 + 70 + 31)                        # the retry goes out despite the silence
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_domain_and_master_notices_are_not_held(self):
+        self.notified_warning()
+        self.silence(T0 + 720, minutes=1440)
+        pending = self.state / "domain" / "notifications" / "pending"
+        pending.mkdir(parents=True)
+        (pending / "0001.json").write_text(json.dumps({"event": "opened", "incident_id": "example.com",
+                                                       "text": "example.com is DOWN", "created": T0 + 730}))
+        self.run_engine(T0 + 740)
+        self.assertTrue(any("example.com is DOWN" in text for text in self.sent()))
+
+    def test_routed_domain_notices_are_not_held(self):
+        # Integration with per-domain routing (main after 72f7e80): a note
+        # naming its domain goes to that domain's chat, a legacy one to the
+        # global chat, while an Agent occurrence is silenced.
+        import domain_notifications
+        custom = "-1004445556667"
+        store = self.state / "domain-setup" / "notifications"
+        store.mkdir(parents=True)
+        (store / domain_notifications.STORE_FILE).write_text(json.dumps({
+            "schema": domain_notifications.SCHEMA, "schema_version": 1,
+            "domains": {"example.com": {"revision": 1, "mode": "telegram", "connection": "default",
+                                        "destination": {"kind": "chat", "chat_id": custom}}}}))
+        self.notified_warning()
+        incident_id = self.silence(T0 + 720, minutes=1440)
+        self.disk(T0 + 725, "WARNING", "CRITICAL", "97")       # held: the occurrence is silenced
+        pending = self.state / "domain" / "notifications" / "pending"
+        pending.mkdir(parents=True)
+        for name, item in (("0001.json", {"domain": "example.com", "text": "example.com is DOWN"}),
+                           ("0002.json", {"text": "legacy.com is DOWN"})):
+            (pending / name).write_text(json.dumps(dict(item, event="opened", incident_id=name,
+                                                        created=T0 + 730)))
+        self.run_engine(T0 + 740)
+        delivered = list(zip(self.telegram.chats, self.telegram.sent))
+        self.assertTrue(any(chat == custom and "example.com is DOWN" in text for chat, text in delivered),
+                        delivered)
+        self.assertTrue(any(chat == CHAT and "legacy.com is DOWN" in text for chat, text in delivered),
+                        delivered)
+        self.assertFalse(any("CRITICAL" in text for _, text in delivered), delivered)
+        self.assertEqual(list(pending.iterdir()), [])
+        self.assertEqual(self.record(incident_id)["mute_minutes"], 1440)
+
+    def test_agent_and_wildcard_silences_keep_their_meaning(self):
+        self.disk(T0 + 60, "OK", "WARNING", "85")
+        self.run_engine(T0 + 70)
+        incident_id = self.silence(T0 + 80, minutes=10)
+        silences = self.state / "alerts" / "silences.json"
+        for target in (AGENT, "*"):
+            with self.subTest(target=target):
+                silences.write_text(json.dumps({"silences": [{"agent_id": target, "until": iso(T0 + 7200)}]}))
+                self.run_engine(T0 + 80 + 600 + 10)          # own silence expired, server still silenced
+                self.assertEqual(self.sent(), [])
+        silences.unlink()
+        self.run_engine(T0 + 80 + 600 + 20)
+        self.assertEqual(len(self.sent()), 1)
+        self.assertEqual(self.record(incident_id)["mute_reason"], "planned work")   # kept through saves
+
+    def test_malformed_or_legacy_silence_fields_do_not_hold_anything(self):
+        self.disk(T0 + 60, "OK", "WARNING", "85")
+        self.run_engine(T0 + 70)
+        incident_id = self.open_incidents()[0]["id"]
+        record = self.record(incident_id)
+        record.update({"mute_until": "tomorrow", "muted_at": T0 + 80, "mute_minutes": 60,
+                       "muted_by": {"uid": 1}, "mute_reason": "x"})
+        self.path(incident_id).write_text(json.dumps(record))
+        self.run_engine(T0 + 700)
+        self.assertEqual(len(self.sent()), 1)
+
+    def test_extreme_or_future_silence_values_do_not_hold_anything(self):
+        # Each would hold the opening for ever (or for years) if accepted.
+        cases = {
+            "far future": {"mute_until": 10 ** 18 + 3600, "muted_at": 10 ** 18},
+            "beyond 64 bits": {"mute_until": 2 ** 64 + 3600, "muted_at": 2 ** 64},
+            "infinite": {"mute_until": float("inf"), "muted_at": float("inf")},
+            "start after the run": {"mute_until": T0 + 7200 + 3600, "muted_at": T0 + 7200},
+            "reason with a control character": {"mute_reason": "planned\x00work"},
+            "uid over 32 bits": {"muted_by": {"uid": 2 ** 32, "user": None}},
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                self.doCleanups()                                      # a fresh state and outbox
+                self.setUp()
+                self.disk(T0 + 60, "OK", "WARNING", "85")
+                self.run_engine(T0 + 70)
+                incident_id = self.silence(T0 + 80, minutes=60)        # a real silence first
+                record = dict(self.record(incident_id), **change)
+                self.path(incident_id).write_text(json.dumps(record))
+                self.run_engine(T0 + 700)                              # hold over: sent despite the fields
+                self.assertEqual(len(self.sent()), 1, self.sent())
+                self.assertTrue(self.record(incident_id)["notified"])
+
+    def test_the_engine_rule_matches_the_view_rule(self):
+        good = {"mute_until": T0 + 1800, "muted_at": T0, "mute_minutes": 30,
+                "muted_by": {"uid": 7, "user": None}, "mute_reason": "r", "state": "open"}
+        variants = [{}, {"mute_until": "x"}, {"mute_minutes": 4}, {"mute_minutes": 1441}, {"mute_minutes": True},
+                    {"mute_until": T0 + 1801}, {"muted_by": {"uid": True}}, {"muted_by": "x"}, {"mute_reason": ""},
+                    {"mute_reason": None}, {"muted_at": None},
+                    {"mute_until": 10 ** 18 + 1800, "muted_at": 10 ** 18},
+                    {"mute_until": float("inf"), "muted_at": float("inf")}, {"mute_until": float("nan")},
+                    {"mute_until": T0 + 3600, "muted_at": T0 + 1800},
+                    {"muted_by": {"uid": -1}}, {"muted_by": {"uid": 2 ** 32}}, {"muted_by": {"uid": 7, "user": 7}},
+                    {"mute_reason": "a\tb"}, {"mute_reason": " r"}, {"mute_reason": "x" * 161}]
+        for change in variants:
+            for now in (T0 + 1799, T0 + 1800):
+                with self.subTest(change=change, now=now):
+                    raw = dict(good, **change)
+                    self.assertEqual(alert_engine.muted(raw, now), operator_view.mute_of(raw, now) is not None)
 
 
 class BootstrapTests(AlertingTestCase):

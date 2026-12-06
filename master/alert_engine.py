@@ -41,6 +41,7 @@ from pathlib import Path
 
 import alert_domain_routing as routing
 import alert_telegram
+import operator_view
 
 OK, WARNING, CRITICAL = "OK", "WARNING", "CRITICAL"
 RANK = {OK: 0, WARNING: 1, CRITICAL: 2}
@@ -170,6 +171,17 @@ def closed(incident):
     operator_actions.close; the same rule as operator_view.is_closed)."""
     value = incident.get("closed_at")
     return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+MUTE_FIELDS = operator_view.MUTE_FIELDS
+
+
+def muted(incident, now):
+    """True while an operator's silence of this occurrence is in force
+    (set by operator_actions.silence). The rule is operator_view.mute_of,
+    shared with the view and the action: anything malformed, extreme or
+    in the future counts as not silenced, so the alert is sent."""
+    return operator_view.mute_of(incident, now) is not None
 
 
 def is_number(value):
@@ -987,6 +999,12 @@ class AlertEngine:
                          f"{len(incident['reopen_times'])} times in the last hour. Further changes "
                          "are not sent until it is stable for 30 min.")
 
+        # A silence covers one episode, like an acknowledgement: the new one
+        # is not silenced. Cleared after the flapping notice, which the
+        # silence in force when it is raised still covers.
+        for field in MUTE_FIELDS:
+            incident.pop(field, None)
+
     def _resolve(self, incident, when, late, removed=False):
         incident["state"] = "resolved"
         incident["resolved_at"] = when
@@ -1127,13 +1145,16 @@ class AlertEngine:
 
     def _notify(self, incident, event, text):
         """Queue a notification for an incident. False when it is not
-        sent (no channel, the Agent is silenced, or it is offline): the
-        incident then stays un-notified and is sent once that changes.
+        sent (no channel, the Agent is silenced, this occurrence is
+        silenced, or it is offline): the incident then stays un-notified
+        and is sent once that changes. Only an unsent opening is sent
+        later; other events not sent are not replayed.
 
         While a server is offline, its OFFLINE alert says what matters;
         new problems, escalations and reminders for its components wait
         until it is back, and are sent then if still open."""
-        if not self.settings.channels or self._silenced(incident["agent_id"]):
+        if (not self.settings.channels or self._silenced(incident["agent_id"])
+                or muted(incident, self.now)):
             return False
 
         if (event in ("open", "escalated", "reminder") and incident["kind"] != "liveness"

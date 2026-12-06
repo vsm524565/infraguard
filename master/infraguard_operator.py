@@ -10,12 +10,16 @@
     infraguard-operator domain DOMAIN [--json]
     infraguard-operator acknowledge INCIDENT_ID --revision REVISION [--json]
     infraguard-operator close INCIDENT_ID --revision REVISION --reason TEXT [--json]
+    infraguard-operator silence INCIDENT_ID --revision REVISION --minutes N
+                                --reason TEXT [--json]
 
-acknowledge and close need the revision shown by `incident INCIDENT_ID`:
-they are refused (stale_revision, incident_closed) if the incident
-changed since, and are never retried automatically. Read the incident
-again and decide. A close reason is kept in the incident record and the
-operator audit log: never put credentials in it.
+acknowledge, close and silence need the revision shown by `incident
+INCIDENT_ID`: they are refused (stale_revision, incident_closed) if the
+incident changed since, and are never retried automatically. Read the
+incident again and decide. silence stops this occurrence's notifications
+for N minutes (5 to 1440) from now; a new silence replaces it. Close and
+silence reasons are kept in the incident record and the operator audit
+log: never put credentials in them.
 
 Talks to the operator API over its Master-local socket
 (INFRAGUARD_OPERATOR_SOCKET, default /run/infraguard-operator/operator.sock),
@@ -87,7 +91,7 @@ def target_for(args):
         return with_query(f"{PREFIX}/domains", limit=args.limit, cursor=args.cursor)
     if args.command == "domain":
         return f"{PREFIX}/domains/{quote(args.id, safe='')}"
-    if args.command in ("acknowledge", "close"):
+    if args.command in ("acknowledge", "close", "silence"):
         return f"{PREFIX}/incidents/{quote(args.id, safe='')}/{args.command}"
     return f"{PREFIX}/incidents/{quote(args.id, safe='')}"
 
@@ -98,6 +102,8 @@ def body_for(args):
         return {"revision": args.revision}
     if args.command == "close":
         return {"revision": args.revision, "reason": args.reason}
+    if args.command == "silence":
+        return {"revision": args.revision, "reason": args.reason, "minutes": args.minutes}
     return None
 
 
@@ -150,13 +156,23 @@ def show_agent(body):
     return "\n".join(lines)
 
 
+def silenced_cell(i):
+    """Server-wide silence and this incident's own, whichever is set."""
+    cells = []
+    if i.get("silenced_until"):
+        cells.append(f"until {i['silenced_until']}")
+    if i.get("incident_silence"):
+        cells.append(f"incident until {i['incident_silence']['until']}")
+    return ", ".join(cells) or None
+
+
 def show_incidents(body):
     incidents = body["incidents"]
     if not incidents:
         return "No incidents."
     rows = [(i["severity"], i["hostname"], what_of(i),
              i["condition"], i["lifecycle"], i["condition_since"],
-             i["silenced_until"] and f"until {i['silenced_until']}", i["incident_id"])
+             silenced_cell(i), i["incident_id"])
             for i in incidents]
     out = table(rows, ["SEVERITY", "HOST", "WHAT", "CONDITION", "LIFECYCLE",
                        "SINCE (UTC)", "SILENCED", "ID"])
@@ -179,6 +195,8 @@ def show_incident(body):
            f" by {acknowledger(i.get('acknowledged_by'))} at {i['acknowledged_at']}"
            if i.get("acknowledged_at") else "")
         + (f", silenced until {i['silenced_until']}" if i["silenced_until"] else ""),
+        *([f"Silenced   until {s['until']} ({s['minutes']} min) by {acknowledger(s.get('muted_by'))}"
+           f" at {s['muted_at']}: {cell(s.get('reason'))}"] if (s := i.get("incident_silence")) else []),
         f"Notified   {'yes' if i['notified'] else 'no'}"
         + (", reported late" if i["reported_late"] else "")
         + (", flapping" if i["flapping"] else ""),
@@ -300,10 +318,25 @@ def show_close(body):
             f" (revision {body['revision']}); nothing changed.")
 
 
+def show_silence(body):
+    s = body.get("incident_silence") or {}
+    who = acknowledger(s.get("muted_by"))
+    if body.get("changed"):
+        lines = [f"Silenced {body['incident_id']} until {cell(s.get('until'))} ({cell(s.get('minutes'))} min)"
+                 f" as {who} (revision {body['revision']}). It stays listed as active."]
+        if body.get("audit") != "recorded":
+            lines.append("Warning: the audit record could not be written (the silence stands).")
+        if body.get("commit") != "durable":
+            lines.append("Warning: the change may not survive a crash (directory sync failed).")
+        return "\n".join(lines)
+    return (f"Already silenced by {who} until {cell(s.get('until'))} with this reason and duration"
+            f" (revision {body['revision']}); nothing changed.")
+
+
 SHOW = {"agents": show_agents, "agent": show_agent,
         "incidents": show_incidents, "incident": show_incident,
         "domains": show_domains, "domain": show_domain,
-        "acknowledge": show_acknowledge, "close": show_close}
+        "acknowledge": show_acknowledge, "close": show_close, "silence": show_silence}
 
 
 def parser():
@@ -341,7 +374,15 @@ def parser():
     close.add_argument("--reason", required=True,
                        help="why (1-160 printable characters; kept in the record and audit log, no credentials)")
 
-    for each in (agents, agent, incidents, incident, domains, domain, acknowledge, close):
+    silence = sub.add_parser("silence", help="stop this incident's notifications for a while "
+                                             "(needs its current revision)")
+    silence.add_argument("id", metavar="INCIDENT_ID")
+    silence.add_argument("--revision", required=True, help="the revision shown by `incident INCIDENT_ID`")
+    silence.add_argument("--minutes", required=True, type=int, help="how long, from now: 5 to 1440")
+    silence.add_argument("--reason", required=True,
+                         help="why (1-160 printable characters; kept in the record and audit log, no credentials)")
+
+    for each in (agents, agent, incidents, incident, domains, domain, acknowledge, close, silence):
         each.add_argument("--json", action="store_true", help="print the API's JSON answer")
     return p
 

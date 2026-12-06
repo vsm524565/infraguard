@@ -296,6 +296,35 @@ class IncidentTests(ViewTestCase):
         self.assertEqual(by_id[fx.INCIDENT_OFFLINE]["silenced_until"], fx.iso(fx.NOW + 3600))
         self.assertIsNone(by_id[fx.INCIDENT_DISK]["silenced_until"])  # its silence expired
 
+    def mute(self, incident_id, **fields):
+        path = self.state / "alerts" / "incidents" / "open" / f"{incident_id}.json"
+        record = json.loads(path.read_text())
+        record.update(dict({"mute_until": fx.NOW + 1800, "muted_at": fx.NOW, "mute_minutes": 30,
+                            "muted_by": {"uid": 1001, "user": "ops"}, "mute_reason": "swap"}, **fields))
+        path.write_text(json.dumps(record))
+
+    def test_incident_silence_and_server_silence_are_separate(self):
+        self.mute(fx.INCIDENT_OFFLINE)                       # its server is silenced too
+        by_id = {i["incident_id"]: i for i in self.view.incidents()["incidents"]}
+        offline = by_id[fx.INCIDENT_OFFLINE]
+        self.assertEqual(offline["silenced_until"], fx.iso(fx.NOW + 3600))     # Agent silence unchanged
+        self.assertEqual(offline["incident_silence"], {
+            "until": fx.iso(fx.NOW + 1800), "muted_at": fx.iso(fx.NOW),
+            "muted_by": {"uid": 1001, "user": "ops"}, "reason": "swap", "minutes": 30})
+        self.assertIsNone(by_id[fx.INCIDENT_DISK]["incident_silence"])          # no silence of its own
+        self.assertEqual(self.view.incident(fx.INCIDENT_OFFLINE)["incident"]["incident_silence"],
+                         offline["incident_silence"])
+
+    def test_incident_silence_only_while_in_force_and_on_an_active_occurrence(self):
+        self.mute(fx.INCIDENT_DISK)
+        self.mute(fx.INCIDENT_CRON)                          # recovered
+        self.assertIsNotNone(OperatorView(self.state, now=fx.NOW + 1799).incident(fx.INCIDENT_DISK)["incident"]["incident_silence"])
+        self.assertIsNone(OperatorView(self.state, now=fx.NOW + 1800).incident(fx.INCIDENT_DISK)["incident"]["incident_silence"])
+        self.assertIsNone(self.view.incident(fx.INCIDENT_CRON)["incident"]["incident_silence"])
+        self.assertIsNone(self.view.incident(fx.INCIDENT_OLD)["incident"]["incident_silence"])   # history, none
+        self.mute(fx.INCIDENT_DISK, mute_until="later")
+        self.assertIsNone(self.view.incident(fx.INCIDENT_DISK)["incident"]["incident_silence"])
+
     def test_revision_changes_with_the_incident(self):
         before = self.view.incident(fx.INCIDENT_DISK)["incident"]["revision"]
         path = self.state / "alerts" / "incidents" / "open" / f"{fx.INCIDENT_DISK}.json"

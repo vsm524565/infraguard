@@ -141,7 +141,7 @@ Storage under `/var/lib/infraguard-master/alerts/`:
 | `cursor.json` | how far each source file has been read |
 | `commit.json` | only while a run is saving: everything that run changed, completed by the next run if it stopped (operator API, "Saving a run") |
 | `state.json` | time of the last run (Master outage report, below) |
-| `silences.json` | maintenance silences (written by the operator view) |
+| `silences.json` | maintenance silences of an Agent or every server (an administrator's file; the operator service cannot write it) |
 
 ## Noise control
 
@@ -169,10 +169,21 @@ timing out).
   notification per incident, labelled as reported late, with both times
   if it already ended. No hold time applies, since the incident is
   already history.
-- **Maintenance silencing.** The admin silences one Agent, or the whole
-  fleet, for a duration. Incidents are still recorded, but no
-  notifications are sent. When the silence ends, one summary lists what
-  is still open.
+- **Maintenance silencing.** An entry in `alerts/silences.json` silences
+  one Agent (`agent_id`), or every server (`*`), until a UTC time.
+  Domain notifications have no Agent: `*` covers them, as does an entry
+  whose `agent_id` is the literal `domain`. Incidents are still recorded,
+  but no notification is sent for them meanwhile. For Agent incidents, an
+  opening not sent goes out after the silence, if the problem is still
+  active; any other notification held back is not sent later. Domain
+  notifications are not dropped: they wait in the domain pending queue
+  (at most 200, and the 24-hour age limit applies) and are sent after the
+  silence ([domain monitoring](domain-master.md#notifications)). There is
+  no summary at the end.
+- **Silencing one occurrence.** An operator can silence one active
+  incident for 5 minutes to 24 hours, with a reason (operator API,
+  `silence`). The same rules apply to that occurrence only; already
+  queued notifications are still delivered, and a reopening clears it.
 - **Many at once.** If more than 20 notifications are queued for a
   channel in one run (for example the whole fleet offline because of a
   network fault), one summary is sent instead ("37 Agents offline: …"),

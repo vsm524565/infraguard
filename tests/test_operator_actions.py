@@ -28,6 +28,7 @@ sys.path.insert(0, str(ROOT / "tests"))
 
 import operator_actions  # noqa: E402
 import operator_fixtures as fx  # noqa: E402
+import operator_view  # noqa: E402
 from operator_view import OperatorView  # noqa: E402
 
 UID = os.getuid()
@@ -611,6 +612,310 @@ class CloseRequestTests(unittest.TestCase):
                 _, refusal = self.parse(body)
                 self.assertEqual(refusal[0], 400)
         self.assertEqual(self.parse({"revision": rev, "reason": "x"}, "text/plain")[1][0], 415)
+
+
+class SilenceTests(ActionTestCase):
+    """operator_actions.silence: a per-occurrence silence on an active
+    incident, with the close path's lock, journal fence, revision, audit
+    and durability rules."""
+
+    REASON = "planned disk swap, ticket 42"
+
+    def do_silence(self, incident_id=fx.INCIDENT_DISK, minutes=30, reason=REASON, rev=None, uid=UID,
+                   now=fx.NOW + 120):
+        if rev is None:
+            rev = revision(self.open_dir / f"{incident_id}.json")
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            status, body = operator_actions.silence(self.state, incident_id, rev, reason, minutes, uid, now=now)
+        self.stderr = err.getvalue()
+        return status, body
+
+    def record(self, incident_id=fx.INCIDENT_DISK):
+        return json.loads((self.open_dir / f"{incident_id}.json").read_text())
+
+    def test_silences_an_active_incident_with_the_peer_actor_and_one_audit_event(self):
+        before = revision(self.disk)
+        status, body = self.do_silence(minutes=30, now=fx.NOW + 120)
+        until = operator_view.iso(fx.NOW + 120 + 1800)
+        self.assertEqual((status, body["changed"], body["audit"], body["commit"], body["revision"]),
+                         (200, True, "recorded", "durable", revision(self.disk)))
+        self.assertEqual(body["incident_silence"], {
+            "until": until, "muted_at": operator_view.iso(fx.NOW + 120),
+            "muted_by": {"uid": UID, "user": operator_actions.username(UID)},
+            "reason": self.REASON, "minutes": 30})
+        record = self.record()
+        self.assertEqual((record["mute_until"], record["muted_at"], record["mute_minutes"], record["mute_reason"]),
+                         (fx.NOW + 120 + 1800, fx.NOW + 120, 30, self.REASON))
+        (event,) = self.audit_lines()
+        self.assertEqual({k: event[k] for k in ("action", "incident_id", "uid", "minutes", "reason",
+                                                "previous_until", "until", "revision_before", "revision_after")},
+                         {"action": "silence", "incident_id": fx.INCIDENT_DISK, "uid": UID, "minutes": 30,
+                          "reason": self.REASON, "previous_until": None, "until": until,
+                          "revision_before": before, "revision_after": body["revision"]})
+        self.assertEqual(event["at"], operator_view.iso(fx.NOW + 120))
+
+    def test_bounds_5_and_1440_minutes(self):
+        for minutes, incident in ((5, fx.INCIDENT_DISK), (1440, fx.INCIDENT_OFFLINE)):
+            with self.subTest(minutes=minutes):
+                status, body = self.do_silence(incident, minutes=minutes, now=fx.NOW)
+                self.assertEqual((status, body["incident_silence"]["until"]),
+                                 (200, operator_view.iso(fx.NOW + minutes * 60)))
+
+    def test_closed_or_acknowledged_active_incidents_are_eligible(self):
+        operator_actions.acknowledge(self.state, fx.INCIDENT_DISK, revision(self.disk), UID, now=fx.NOW)
+        operator_actions.close(self.state, fx.INCIDENT_DISK, revision(self.disk), "replaced", UID, now=fx.NOW)
+        status, body = self.do_silence()
+        self.assertEqual((status, body["changed"]), (200, True))
+        self.assertEqual(self.record()["close_reason"], "replaced")     # closure kept
+
+    def test_a_recovered_incident_is_refused_unchanged(self):
+        path = self.open_dir / f"{fx.INCIDENT_CRON}.json"
+        data = path.read_bytes()
+        status, body = self.do_silence(fx.INCIDENT_CRON, rev="0" * 16)
+        self.assertEqual((status, body["error"]["code"], body["revision"]),
+                         (409, "incident_recovered", revision(path)))
+        self.assertEqual((path.read_bytes(), self.audit_lines()), (data, []))
+
+    def test_identical_unexpired_retry_is_a_no_op_even_with_a_stale_revision(self):
+        old = revision(self.disk)
+        _, first = self.do_silence(rev=old, now=fx.NOW)
+        data = self.disk.read_bytes()
+        status, body = self.do_silence(rev=old, now=fx.NOW + 600)          # same reason and minutes
+        self.assertEqual((status, body["changed"], body["audit"], body["revision"]),
+                         (200, False, "not_written", revision(self.disk)))
+        self.assertEqual(body["incident_silence"], first["incident_silence"])   # original actor, time, expiry
+        self.assertNotIn("commit", body)
+        self.assertEqual((self.disk.read_bytes(), len(self.audit_lines())), (data, 1))
+
+    def test_another_reason_or_duration_needs_the_current_revision_and_replaces_the_silence(self):
+        old = revision(self.disk)
+        _, first = self.do_silence(minutes=30, rev=old, now=fx.NOW)
+        for change in ({"minutes": 60}, {"reason": "another reason"}):
+            with self.subTest(change):
+                status, body = self.do_silence(**dict({"rev": old, "now": fx.NOW + 60}, **change))
+                self.assertEqual((status, body["error"]["code"], body["revision"]),
+                                 (409, "stale_revision", revision(self.disk)))
+        status, body = self.do_silence(minutes=60, now=fx.NOW + 600)
+        self.assertEqual((status, body["changed"], body["incident_silence"]["until"]),
+                         (200, True, operator_view.iso(fx.NOW + 600 + 3600)))      # from the new time
+        self.assertEqual(self.audit_lines()[-1]["previous_until"], first["incident_silence"]["until"])
+        self.assertEqual(len(self.audit_lines()), 2)
+
+    def test_an_expired_silence_is_not_a_duplicate(self):
+        old = revision(self.disk)
+        self.do_silence(minutes=5, rev=old, now=fx.NOW)
+        status, body = self.do_silence(minutes=5, rev=old, now=fx.NOW + 301)    # expired: stale now
+        self.assertEqual((status, body["error"]["code"]), (409, "stale_revision"))
+        status, body = self.do_silence(minutes=5, now=fx.NOW + 301)
+        self.assertEqual((status, body["changed"]), (200, True))
+        self.assertIsNone(self.audit_lines()[-1]["previous_until"])           # no effective silence before
+
+    def test_unknown_archived_and_unreadable(self):
+        self.assertEqual(self.do_silence(fx.INCIDENT_OLD, rev="0" * 16)[0], 404)
+        self.assertEqual(self.do_silence("e" * 32, rev="0" * 16)[0], 404)
+        self.disk.write_text("{broken")
+        status, body = self.do_silence(rev="0" * 16)
+        self.assertEqual((status, body["error"]["code"]), (503, "state_unavailable"))
+        self.assertEqual((self.disk.read_text(), self.audit_lines()), ("{broken", []))
+
+    def test_a_pending_engine_save_is_503_first(self):
+        (self.alerts / operator_actions.COMMIT_FILE).write_text("{}")
+        data = self.disk.read_bytes()
+        for incident in (fx.INCIDENT_DISK, "e" * 32):
+            with self.subTest(incident):
+                status, body = self.do_silence(incident, rev="0" * 16)
+                self.assertEqual((status, body["error"]["code"]), (503, "state_unavailable"))
+                self.assertIn("completing a save", body["error"]["message"])
+        self.assertEqual((self.disk.read_bytes(), self.audit_lines()), (data, []))
+
+    def test_without_a_verified_uid_403_and_busy_lock_503(self):
+        data = self.disk.read_bytes()
+        self.assertEqual(self.do_silence(uid=None)[0], 403)
+        handle = open(self.alerts / "run.lock", "a")
+        self.addCleanup(handle.close)
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        with patch.object(operator_actions, "LOCK_WAIT", 0.3):
+            status, body = self.do_silence()
+        self.assertEqual((status, body["error"]["code"]), (503, "busy"))
+        self.assertEqual((self.disk.read_bytes(), self.audit_lines()), (data, []))
+
+    def test_concurrent_close_and_silence_change_it_once(self):
+        rev = revision(self.disk)
+        results = []
+        calls = [lambda: operator_actions.close(self.state, fx.INCIDENT_DISK, rev, "replaced", UID, now=fx.NOW),
+                 lambda: operator_actions.silence(self.state, fx.INCIDENT_DISK, rev, "swap", 30, UID, now=fx.NOW)]
+        with contextlib.redirect_stderr(io.StringIO()):
+            threads = [threading.Thread(target=lambda c=c: results.append(c())) for c in calls]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(10)
+        self.assertEqual(sorted((s, b.get("changed", b.get("error", {}).get("code"))) for s, b in results),
+                         [(200, True), (409, "stale_revision")])
+        self.assertEqual(len(self.audit_lines()), 1)
+
+    def test_failure_before_the_replace_leaves_the_record_and_no_audit(self):
+        data = self.disk.read_bytes()
+        with patch.object(operator_actions.os, "replace", side_effect=OSError(28, "No space")):
+            status, body = self.do_silence()
+        self.assertEqual((status, body["error"]["code"]), (503, "state_unavailable"))
+        self.assertEqual((self.disk.read_bytes(), self.audit_lines()), (data, []))
+
+    def test_directory_sync_failure_and_audit_failure_after_the_commit(self):
+        real = operator_actions.fsync_directory
+        with patch.object(operator_actions, "fsync_directory",
+                          side_effect=lambda d: (_ for _ in ()).throw(OSError(5, "I/O")) if Path(d) == self.open_dir else real(d)):
+            status, body = self.do_silence()
+        self.assertEqual((status, body["commit"], body["audit"]), (200, "uncertain", "recorded"))
+        self.audit.unlink()
+        (self.alerts / "audit").rmdir()
+        (self.alerts / "audit").write_text("not a directory")
+        status, body = self.do_silence(fx.INCIDENT_OFFLINE, reason="secret-free reason")
+        self.assertEqual((status, body["changed"], body["audit"]), (200, True, "incomplete"))
+        self.assertIn("ERROR: audit record for silence", self.stderr)
+        self.assertNotIn("secret-free reason", self.stderr)    # reasons stay out of diagnostics
+
+    def test_the_view_shows_the_silence_after_a_restart_until_it_expires(self):
+        _, body = self.do_silence(minutes=30, now=fx.NOW)
+        view = OperatorView(self.state, now=fx.NOW + 60).incident(fx.INCIDENT_DISK)["incident"]
+        self.assertEqual((view["incident_silence"], view["revision"], view["silenced_until"], view["lifecycle"]),
+                         (body["incident_silence"], body["revision"], None, "open"))
+        active = OperatorView(self.state, now=fx.NOW + 60).incidents()["incidents"]
+        self.assertIn(fx.INCIDENT_DISK, [row["incident_id"] for row in active])   # still listed as active
+        later = OperatorView(self.state, now=fx.NOW + 1800).incident(fx.INCIDENT_DISK)["incident"]
+        self.assertIsNone(later["incident_silence"])                              # expired
+
+    def test_malformed_or_legacy_silence_fields_count_as_none(self):
+        base = self.record()
+        cases = {
+            "until a string": {"mute_until": "soon"},
+            "minutes out of range": {"mute_minutes": 2},
+            "minutes a bool": {"mute_minutes": True},
+            "until not start plus duration": {"mute_until": fx.NOW + 99999},
+            "no actor": {"muted_by": None},
+            "empty reason": {"mute_reason": ""},
+        }
+        good = {"mute_until": fx.NOW + 1800, "muted_at": fx.NOW, "mute_minutes": 30,
+                "muted_by": {"uid": 5, "user": "x"}, "mute_reason": self.REASON}
+        for name, change in cases.items():
+            with self.subTest(name):
+                self.disk.write_text(json.dumps(dict(base, **dict(good, **change))))
+                self.assertIsNone(operator_view.mute_of(self.record(), fx.NOW + 60))
+                view = OperatorView(self.state, now=fx.NOW + 60).incident(fx.INCIDENT_DISK)["incident"]
+                self.assertIsNone(view["incident_silence"])
+                status, body = self.do_silence(minutes=30, rev="0" * 16, now=fx.NOW + 60)   # not a duplicate
+                self.assertEqual((status, body["error"]["code"]), (409, "stale_revision"))
+        self.disk.write_text(json.dumps(dict(base, **good)))
+        self.assertIsNotNone(operator_view.mute_of(self.record(), fx.NOW + 60))
+
+    # Records only the Master account can write (hand edits, corruption):
+    # each one is "no silence" for the view, the action and the engine
+    # alike, and no read or write fails on it.
+    NOW = fx.NOW + 60
+    EXTREME = {
+        "far future (consistent)": {"mute_until": 10 ** 18 + 1800, "muted_at": 10 ** 18},
+        "beyond 64 bits": {"mute_until": 2 ** 64 + 1800, "muted_at": 2 ** 64},
+        "huge float": {"mute_until": 1e300, "muted_at": 1e300},
+        "infinite": {"mute_until": float("inf"), "muted_at": float("inf")},
+        "not a number": {"mute_until": float("nan"), "muted_at": fx.NOW},
+        "start in the future": {"mute_until": fx.NOW + 60 + 600 + 1800, "muted_at": fx.NOW + 60 + 600},
+        "negative times": {"mute_until": -1, "muted_at": -1801},
+        "uid negative": {"muted_by": {"uid": -1, "user": None}},
+        "uid over 32 bits": {"muted_by": {"uid": 2 ** 32, "user": None}},
+        "user not a string": {"muted_by": {"uid": 5, "user": 5}},
+        "reason with a control character": {"mute_reason": "disk\nswap"},
+        "reason not trimmed": {"mute_reason": " disk swap"},
+        "reason too long": {"mute_reason": "x" * 161},
+        "reason not a string": {"mute_reason": ["disk"]},
+    }
+    GOOD = {"mute_until": fx.NOW + 1800, "muted_at": fx.NOW, "mute_minutes": 30,
+            "muted_by": {"uid": 5, "user": "x"}, "mute_reason": "disk swap"}
+
+    def test_extreme_or_malformed_values_are_no_silence_and_never_break_reads(self):
+        base = self.record()
+        for name, change in self.EXTREME.items():
+            with self.subTest(name):
+                self.disk.write_text(json.dumps(dict(base, **dict(self.GOOD, **change))))
+                self.assertIsNone(operator_view.mute_of(self.record(), self.NOW))
+                view = OperatorView(self.state, now=self.NOW)
+                self.assertIsNone(view.incident(fx.INCIDENT_DISK)["incident"]["incident_silence"])
+                rows = view.incidents(condition="active")["incidents"]
+                self.assertIsNone(next(r for r in rows if r["incident_id"] == fx.INCIDENT_DISK)
+                                  ["incident_silence"])
+                # Not a duplicate: a stale revision is refused, nothing written.
+                status, body = self.do_silence(minutes=30, reason="disk swap", rev="0" * 16, now=self.NOW)
+                self.assertEqual((status, body["error"]["code"]), (409, "stale_revision"))
+
+    def test_an_extreme_record_is_replaced_with_no_previous_expiry(self):
+        base = self.record()
+        for name in ("far future (consistent)", "infinite", "start in the future"):
+            with self.subTest(name):
+                self.disk.write_text(json.dumps(dict(base, **dict(self.GOOD, **self.EXTREME[name]))))
+                if self.audit.exists():
+                    self.audit.unlink()
+                status, body = self.do_silence(minutes=30, reason="disk swap", now=self.NOW)
+                self.assertEqual((status, body["changed"], body["incident_silence"]["until"]),
+                                 (200, True, operator_view.iso(self.NOW + 1800)))
+                (event,) = self.audit_lines()
+                self.assertIsNone(event["previous_until"])
+                self.assertEqual((self.record()["muted_at"], self.record()["mute_until"]),
+                                 (self.NOW, self.NOW + 1800))
+
+    def test_valid_boundaries_are_unchanged(self):
+        base = self.record()
+        cases = [  # (muted_at, now, in force)
+            (fx.NOW, fx.NOW, True),               # set this instant
+            (fx.NOW, fx.NOW + 1799, True),
+            (fx.NOW, fx.NOW + 1800, False),        # the expiry itself: over
+            (fx.NOW + 0.5, fx.NOW, False),         # starts after now
+            (fx.NOW + 0.25, fx.NOW + 1, True),     # a fractional start, as time.time() gives
+        ]
+        for at, now, expected in cases:
+            with self.subTest(at=at, now=now):
+                record = dict(base, **dict(self.GOOD, muted_at=at, mute_until=at + 1800))
+                self.assertEqual(operator_view.mute_of(record, now) is not None, expected)
+        for user in (None, "ops"):
+            with self.subTest(user=user):
+                record = dict(base, **dict(self.GOOD, muted_by={"uid": 0, "user": user}))
+                self.assertEqual(operator_view.mute_of(record, fx.NOW)["muted_by"], {"uid": 0, "user": user})
+        record = dict(base, **dict(self.GOOD, mute_reason="x" * 160))
+        self.assertIsNotNone(operator_view.mute_of(record, fx.NOW))
+        self.assertEqual(operator_actions.REASON_MAX, operator_view.REASON_MAX)
+
+
+class SilenceRequestTests(unittest.TestCase):
+
+    def parse(self, body, content_type="application/json"):
+        return operator_actions.parse_silence(content_type, json.dumps(body).encode()
+                                              if not isinstance(body, bytes) else body)
+
+    def test_accepted(self):
+        rev = "0123456789abcdef"
+        for minutes in (5, 6, 1439, 1440):
+            with self.subTest(minutes=minutes):
+                self.assertEqual(self.parse({"revision": rev, "reason": "  swap  ", "minutes": minutes}),
+                                 ((rev, "swap", minutes), None))
+        self.assertEqual(self.parse({"revision": rev, "reason": "\U0001F600" * 160, "minutes": 5})[0][1],
+                         "\U0001F600" * 160)
+
+    def test_refused(self):
+        rev = "0123456789abcdef"
+        for minutes in (4, 1441, 0, -5, True, False, 5.0, 30.5, "30", None, [30], 10 ** 30):
+            with self.subTest(minutes=repr(minutes)):
+                _, refusal = self.parse({"revision": rev, "reason": "x", "minutes": minutes})
+                self.assertEqual((refusal[0], refusal[1]["error"]["code"]), (400, "invalid_request"))
+        for reason in ("", "   ", "x" * 161, "line\nbreak", "zero\u200bwidth", 42, None):
+            with self.subTest(reason=repr(reason)[:20]):
+                _, refusal = self.parse({"revision": rev, "reason": reason, "minutes": 30})
+                self.assertEqual(refusal[0], 400)
+        for body in ({"revision": rev, "reason": "x"}, {"revision": rev, "minutes": 30},
+                     {"revision": rev, "reason": "x", "minutes": 30, "uid": 0},
+                     b'{"revision": "0123456789abcdef", "reason": "x", "minutes": 30, "minutes": 60}',
+                     {"revision": "0123456789ABCDEF", "reason": "x", "minutes": 30}):
+            with self.subTest(body=str(body)[:40]):
+                self.assertEqual(self.parse(body)[1][0], 400)
+        self.assertEqual(self.parse({"revision": rev, "reason": "x", "minutes": 30}, "text/plain")[1][0], 415)
 
 
 class RequestBodyTests(unittest.TestCase):

@@ -357,6 +357,54 @@ class SetupPreview(ApiTestCase):
         status, body = self.post(draft, "application/json; charset=utf-8", PREVIEW + "/")
         self.assertEqual((status, body["valid"]), (200, True), body)
 
+    def test_preview_and_incident_silence_share_one_dispatcher(self):
+        # Integration of the incident-silence slice with the preview route:
+        # each POST reaches its own handler only, on one server.
+        (self.state / "alerts" / "run.lock").touch()
+        (self.state / "alerts" / "audit").mkdir()
+        incident = f"{PREFIX}/incidents/{fx.INCIDENT_DISK}"
+        record = self.state / "alerts" / "incidents" / "open" / f"{fx.INCIDENT_DISK}.json"
+        audit = self.state / "alerts" / "audit" / "operator-actions.jsonl"
+        revision = self.get(incident)[1]["incident"]["revision"]
+        silence = json.dumps({"revision": revision, "reason": "disk swap", "minutes": 30}).encode()
+
+        # A silence body sent to the preview is a draft with errors: nothing
+        # is silenced, saved or audited.
+        before = self.snapshot()
+        status, body = self.post(silence)
+        self.assertEqual((status, body["valid"]), (200, False), body)
+        self.assertEqual(set(body), {"api_version", "valid", "errors", "config", "target",
+                                     "notifications", "next_runs"})   # the preview's answer
+        self.assertNotIn("incident_silence", body)
+        self.assert_no_side_effects(before)
+        self.assertIsNone(self.get(incident)[1]["incident"]["incident_silence"])
+
+        # A draft sent to the silence action is refused by the silence
+        # parser before the preview or the record is touched.
+        self.scratch.clear()
+        status, body = self.post({"domain": "example.com"}, target=f"{incident}/silence")
+        self.assertEqual((status, body["error"]["code"]), (400, "invalid_request"))
+        self.assertEqual(self.scratch, [], "a silence request reached the preview")
+        self.assert_no_side_effects(before)
+
+        # The silence itself, then a preview: neither disturbs the other.
+        status, body = self.post(silence, target=f"{incident}/silence")
+        self.assertEqual((status, body["changed"], body["incident_silence"]["minutes"]), (200, True, 30), body)
+        self.assertEqual(self.scratch, [], "the silence reached the preview")
+        self.assertEqual(len(audit.read_text().splitlines()), 1)
+        silenced = record.read_bytes()
+        status, body = self.post({"domain": "example.com"})
+        self.assertEqual((status, body["valid"]), (200, True), body)
+        self.assertEqual(record.read_bytes(), silenced)
+        self.assertEqual(len(audit.read_text().splitlines()), 1)
+
+    def test_the_405_answer_names_both_post_routes(self):
+        status, body, response = self.call("POST", f"{PREFIX}/domains/setup", body=b"{}")
+        self.assertEqual((status, body["error"]["code"]), (405, "method_not_allowed"))
+        self.assertEqual(response.getheader("Allow"), "GET")
+        for word in ("acknowledge", "close", "silence", "preview"):
+            self.assertIn(word, body["error"]["message"])
+
     def test_unverified_peer_is_403(self):
         with patch.object(operator_api, "peer_uid", return_value=None):
             status, body = self.post({"domain": "example.com"})

@@ -1,8 +1,8 @@
 # Operator API contract (version 1)
 
 Status: **installed as a service from Master 0.4.5** (roadmap step 2).
-Reads, plus two writes on incidents: **acknowledge** and **close**.
-Silence follows in its own reviewed slice. Design: "operator, security and application checks" (roadmap steps 2–4, the design notes kept outside the repository).
+Reads, plus three writes on incidents: **acknowledge**, **close** and
+**silence** (one occurrence's notifications, for a bounded time). Design: "operator, security and application checks" (roadmap steps 2–4, the design notes kept outside the repository).
 
 The CLI (`infraguard-operator`) and, later, the web UI use this contract;
 neither reads Master state files directly.
@@ -83,8 +83,8 @@ Errors:
 | 400 | `invalid_request` | Body framing refused: any `Transfer-Encoding` (even empty), more than one `Content-Length`, or a `Content-Length` that is not made of ASCII digits (letters, signs, spaces inside, non-ASCII digits). Answered at once, without reading the body; the connection is closed, so a client still sending may see a connection error |
 | 404 | `not_found` | Unknown Agent, incident or domain, or no such endpoint |
 | 403 | `forbidden` | A write whose caller's user ID the kernel did not give |
-| 405 | `method_not_allowed` | Any method but GET, except POST to an incident's `acknowledge` or `close` action (`Allow: GET`) |
-| 409 | `stale_revision`, `incident_recovered`, `incident_closed` | Acknowledge or close: the incident changed since it was read, has recovered (acknowledge only), or is closed (acknowledge, or close with another reason). The current `revision` is returned beside `error` |
+| 405 | `method_not_allowed` | Any method but GET, except POST to an incident's `acknowledge`, `close` or `silence` action, or to the domain setup preview (`Allow: GET`) |
+| 409 | `stale_revision`, `incident_recovered`, `incident_closed` | Acknowledge, close or silence: the incident changed since it was read, has recovered (acknowledge or silence), or is closed (acknowledge, or close with another reason). The current `revision` is returned beside `error` |
 | 415 | `unsupported_media_type` | A write body that is not `application/json` |
 | 413 | `invalid_request` | A write body over its action's limit (acknowledge 1024 bytes, close 2048 bytes), or a `Content-Length` over 65536, or written with more than five digits even when its value is small (`000002`; one to five digits such as `00002` are read normally). Answered and closed the same way |
 | 414 | `invalid_request` | Request target too long |
@@ -159,12 +159,13 @@ alert engine) or `all` (also the archived history, about 90 days).
 | `lifecycle` | `open`, `acknowledged` or `closed` (the operator's handling; `closed` takes precedence, and acknowledgement metadata is kept) |
 | `acknowledged_at`, `acknowledged_by` | When and by whom (`{"uid", "user"}`, `user` may be `null`) the current episode was acknowledged; `null` when not acknowledged, or for an acknowledgement recorded before these fields existed |
 | `closed_at`, `closed_by`, `close_reason` | When, by whom (`{"uid", "user"}`) and why the occurrence was closed; `null` when not closed |
-| `silenced_until` | End of a notification silence covering this server, or `null` |
+| `silenced_until` | End of a notification silence covering this server (or every server) in `alerts/silences.json`, or `null` |
+| `incident_silence` | This occurrence's own silence while it is in force on an active occurrence: `{"until", "muted_at", "muted_by": {"uid", "user"}, "reason", "minutes"}` (UTC times); `null` when there is none, it has expired, the occurrence has recovered, or its stored fields are not well formed |
 | `notified`, `reported_late`, `flapping` | Alerting state |
 | `source` | `current` or `history` |
 
-Condition, lifecycle and silence are separate: closing an incident does
-not hide a problem that is still active on the server. A closed active
+Condition, lifecycle and silence are separate: closing or silencing an
+incident does not hide a problem that is still active on the server. A closed active
 incident stays in `condition=active` reads, and Agents keep their active
 problems.
 
@@ -348,6 +349,74 @@ new write is a new operator decision.
     run changed. Check it and move it aside; the heartbeat to the outside
     monitor stops meanwhile.
 
+### `POST /api/v1/operator/incidents/{incident_id}/silence`
+
+Holds back this occurrence's notifications for a bounded time. Body:
+exactly `{"revision": "<16 lowercase hex>", "reason": "<text>",
+"minutes": <integer>}` as `application/json`, at most **2048 bytes**,
+framed and time-limited like every request body. No query string. Who
+may call, the lock, the pending-save fence, the revision check,
+durability and `busy`/`state_unavailable` are as for close.
+
+- **Reason:** as for close (printable, trimmed, 1 to 160 code points;
+  stored in the record and the audit log: never put credentials in it).
+- **Minutes:** a JSON integer from 5 to 1440 (24 hours); a bool, a float,
+  a string or anything outside the range is 400. The silence runs from
+  the server's time when the action is applied, under the lock, until
+  that time plus the minutes (UTC).
+- **Eligible:** an active occurrence, acknowledged or not, **closed or
+  not**. A recovered one is refused.
+- **Outcomes, checked in this order:**
+
+| Case | Answer |
+|---|---|
+| The engine's last save is not complete, or its removal cannot be made durable | 503 `state_unavailable` |
+| Not among open incidents (unknown, or archived) | 404 `not_found` |
+| Record present but unreadable | 503 `state_unavailable` |
+| Recovered | 409 `incident_recovered` with the current `revision` |
+| A silence in force with the same (trimmed) reason and minutes | 200, `changed: false`: the original `incident_silence` (actor, time, expiry), the current `revision`, `audit: "not_written"`. Nothing is rewritten, whatever revision was sent. An expired silence never counts |
+| Revision differs | 409 `stale_revision` with the current `revision` |
+| Otherwise | 200, `changed: true`: `incident_id`, the new `revision`, `incident_silence`, `audit`, `commit` |
+
+A different reason or duration replaces the silence (from the server's
+time again) and needs the current revision. There is no endpoint to end
+a silence early in this version; it ends at its expiry. Nothing is ever
+retried automatically.
+
+- **Stored** in the incident record: `mute_until`, `muted_at` (epoch
+  seconds), `muted_by` (`{"uid", "user"}`), `mute_reason`,
+  `mute_minutes`. The view, the action and the engine apply one rule
+  (`operator_view.mute_of`): a silence is in force only when all five are
+  as the action writes them (a UID from 0 to 2^32-1 with a string or
+  `null` user; a printable, trimmed reason of 1 to 160 characters), the
+  minutes are 5 to 1440, the expiry equals the start plus the minutes,
+  the start is not later than now and the expiry is later than now. Both
+  times are therefore within 24 hours of now. Anything else (an extreme,
+  non-finite or future time included) counts as no silence: alerts are
+  sent, reads show `incident_silence: null`, and a new silence is not a
+  duplicate and reports `previous_until: null`.
+- **Audit:** one event for a committed silence: action `silence`,
+  incident ID, UID, user, UTC time, revisions before and after, the
+  normalized reason, the minutes, the expiry of the silence in force
+  before (`previous_until`, `null` if none) and the new expiry
+  (`until`). Conflicts, duplicates and failures before the commit append
+  nothing; diagnostics never contain the reason.
+- **What the engine does:** while the silence is in force, every event
+  it generates for this occurrence is held back: the opening, an
+  escalation, reminders, a flapping or stable notice, the recovery
+  notice, and the reported-late and "already over" notices.
+  - An opening not sent yet goes out after the expiry by the usual
+    rules, if the problem is still active. No other held-back event is
+    sent later, and there is no summary at the end.
+  - Notifications already queued are still delivered; domain, Master and
+    other servers' notifications are not affected; Agent and wildcard
+    silences (`alerts/silences.json`) keep their meaning, and either one
+    holds a notification back.
+  - A reopening of the same occurrence (back within 30 minutes) clears
+    the silence after the flapping notice that reopening may raise,
+    like an acknowledgement; a new occurrence (a fresh ID, for example
+    after a closed recovery) starts without one.
+
 ### Domains
 
 Domain monitoring reads ([domain monitoring on the Master](domain-master.md#read-routes)).
@@ -399,8 +468,9 @@ newest 10 `recent`, each with `incident_id`, `domain`, `check`,
 `reason`) and `timeline` (`event`: `opened`, `severity_changed` or
 `recovered`, with `slot`, `recorded_at`, `detail`).
 
-Domain incidents are not in `GET /incidents` yet; acknowledge, close and
-silence for them come with the write slice.
+Domain incidents are not in `GET /incidents` yet, and acknowledge, close
+and silence act on alert-engine incidents only; domain incidents are not
+covered by them yet.
 
 #### `POST /api/v1/operator/domains/setup/preview`
 
@@ -423,11 +493,13 @@ infraguard-operator domains [--limit N] [--cursor C] [--json]
 infraguard-operator domain DOMAIN [--json]
 infraguard-operator acknowledge INCIDENT_ID --revision REVISION [--json]
 infraguard-operator close INCIDENT_ID --revision REVISION --reason TEXT [--json]
+infraguard-operator silence INCIDENT_ID --revision REVISION --minutes N --reason TEXT [--json]
 ```
 
-`acknowledge` and `close` need the revision `incident INCIDENT_ID` shows.
-On a conflict they exit 1 and name the current revision; they never
-retry. `close` sends its body as UTF-8 JSON.
+`acknowledge`, `close` and `silence` need the revision `incident
+INCIDENT_ID` shows. On a conflict they exit 1 and name the current
+revision; they never retry. `close` and `silence` send their body as
+UTF-8 JSON; `silence` sends the minutes as a JSON integer.
 
 `--json` prints the API's answer unchanged (tested for parity). Exit
 status: 0 success, 1 the API returned an error, 2 usage, 3 the API could
@@ -462,9 +534,8 @@ alerts are still sent.
 
 ## Not in this slice
 
-- Silence (with a bounded expiry and a reason): its own slice. Today
-  `alerts/silences.json` targets Agents, and this service cannot write
-  it.
+- Ending a silence early, and writing Agent or wildcard silences
+  (`alerts/silences.json`, which this service cannot write).
 - Per-key memory of archived closed occurrences (see the known limit of
   close).
 - Removing the group: there is no uninstaller yet; the uninstaller will own that policy.
