@@ -1,0 +1,471 @@
+<!doctype html>
+<!--
+  Browser regression harness for the InfraGuard main read-only UI slice:
+  master/panel/static/panel.js, servers.js, master-status.js, and panel.css.
+  Run by tests/test_panel_main_ui.py over a loopback-only synthetic server
+  in headless Chrome across desktop (1280x800) and mobile (375x812, 390x844).
+  Zero writes, zero production state, zero external origins.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>InfraGuard Main UI Regression Harness</title>
+  <link rel="stylesheet" href="/static/panel.css">
+</head>
+<body>
+  <a class="skip-link" href="#main-content">Skip to main content</a>
+  <div class="layout">
+    <aside>
+      <div>
+        <div class="brand">Infra<span>Guard</span></div>
+        <div class="brand-sub">Master panel · Read-only</div>
+      </div>
+      <nav aria-label="Master panel">
+        <a href="#/servers" data-nav="servers">Servers</a>
+        <a href="#/incidents" data-nav="incidents">Incidents</a>
+        <a href="#/domains" data-nav="domains">Domains</a>
+      </nav>
+      <div class="contract-note">
+        <strong>GET Contract Scope</strong>
+        Synthetic loopback harness.
+      </div>
+    </aside>
+
+    <main id="main-content" tabindex="-1">
+      <header class="top">
+        <div class="top-meta">
+          <span class="pill" id="mode-pill">Read-only · Live gateway</span>
+          <span id="mode-detail">Same-origin GET adapter · Operator API v1</span>
+        </div>
+        <div class="harness">
+          <div id="fixture-controls" class="harness" hidden>
+            <label for="scenario-select">Fixture scenario
+              <select id="scenario-select" aria-label="Synthetic API scenario">
+                <option value="normal">Normal</option>
+              </select>
+            </label>
+          </div>
+          <button type="button" id="refresh-btn">Reload view</button>
+        </div>
+      </header>
+
+      <div id="live-status" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
+      <section id="screen" aria-labelledby="page-title"></section>
+      <pre id="result" style="display:none">PENDING</pre>
+    </main>
+  </div>
+
+  <script type="module">
+    const errors = [];
+    window.addEventListener('error', ev => errors.push(`error: ${ev.message}`));
+    window.addEventListener('unhandledrejection', ev => errors.push(`rejection: ${String(ev.reason)}`));
+
+    const resultEl = document.getElementById('result');
+    const checks = [];
+    const check = (name, cond, detail = '') => {
+      checks.push({ name, ok: Boolean(cond), detail: cond ? '' : String(detail) });
+    };
+
+    const tick = (ms = 20) => new Promise(resolve => setTimeout(resolve, ms));
+    async function waitFor(predicate, label, timeoutMs = 4000) {
+      const start = Date.now();
+      while (Date.now() - start < timeoutMs) {
+        if (predicate()) return true;
+        await tick(15);
+      }
+      checks.push({ name: `wait:${label}`, ok: false, detail: `Timed out waiting for ${label}` });
+      return false;
+    }
+
+    async function setScenario(name) {
+      const r = await fetch(`/__scenario/${encodeURIComponent(name)}`, { cache: 'no-store' });
+      if (r.status !== 200) throw new Error(`scenario ${name} failed: ${r.status}`);
+    }
+
+    async function getCounts() {
+      const r = await fetch('/__counts', { cache: 'no-store' });
+      return r.json();
+    }
+
+    async function goHash(hash) {
+      window.location.hash = hash;
+      await tick(30);
+    }
+
+    function checkNoOverflow(label) {
+      const sw = document.documentElement.scrollWidth;
+      const iw = window.innerWidth;
+      check(`${label}: no horizontal overflow (${sw}<=${iw})`, sw <= iw, `scrollWidth=${sw} innerWidth=${iw}`);
+    }
+
+    function checkReadOnly(label) {
+      const screen = document.getElementById('screen');
+      const forbidden = screen.querySelectorAll('input[type="password"], button[data-action="acknowledge"], button[data-action="close"], button[data-action="silence"], button[data-action="enroll"], button[data-action="remove"]');
+      check(`${label}: zero write/token controls`, forbidden.length === 0, `found=${forbidden.length}`);
+    }
+
+    const params = new URLSearchParams(window.location.search);
+    const frameSpec = params.get('frame');
+    if (frameSpec) {
+      const [fw, fh] = frameSpec.split('x').map(Number);
+      const suite = params.get('suite') || 'mobile375';
+      document.body.style.margin = '0';
+      const iframe = document.createElement('iframe');
+      iframe.style.cssText = `width:${fw}px;height:${fh}px;border:0;display:block;`;
+      iframe.src = `${window.location.pathname}?suite=${encodeURIComponent(suite)}`;
+      document.body.replaceChildren(iframe, resultEl);
+      const poll = setInterval(() => {
+        try {
+          const inner = iframe.contentDocument && iframe.contentDocument.getElementById('result');
+          if (inner && inner.dataset.done === '1') {
+            clearInterval(poll);
+            resultEl.textContent = inner.textContent;
+            resultEl.dataset.done = '1';
+          }
+        } catch (err) {
+          clearInterval(poll);
+          resultEl.textContent = JSON.stringify({ mode: suite, viewport: { width: fw, height: fh }, total: 0, failed: 1, failures: [{ name: 'iframe', detail: String(err) }], errors: [String(err)] });
+          resultEl.dataset.done = '1';
+        }
+      }, 20);
+    } else {
+    // Boot the real panel module
+    await import('/static/panel.js');
+    const { validateAlertingProjection } = await import('/static/master-status.js');
+
+    const mode = params.get('suite') || 'desktop';
+    const AGENT_DB02 = '11111111-1111-4111-8111-111111111101';
+    const AGENT_EDGE02 = '11111111-1111-4111-8111-111111111103';
+    const AGENT_WORKER03 = '11111111-1111-4111-8111-111111111104';
+    const AGENT_WORKER05 = '11111111-1111-4111-8111-111111111106';
+
+    async function runDesktopSuite() {
+      // 1. Nav & initial Servers load
+      await waitFor(() => Boolean(document.getElementById('servers-search')), 'initial servers');
+      const navLinks = [...document.querySelectorAll('nav[aria-label="Master panel"] a[data-nav]')].map(a => a.dataset.nav);
+      check('nav includes master status without editing index.html', navLinks.includes('master'), navLinks.join(','));
+      check('servers loaded-pages banner visible when next_cursor present', Boolean(document.getElementById('servers-loaded-note')));
+      check('servers stale/offline telemetry banner visible', Boolean(document.getElementById('servers-telemetry-banner')));
+      const screenText = document.getElementById('screen').textContent;
+      check('edge-02 shows never_seen and unknown version (no literal null)', screenText.includes('never_seen') && screenText.includes('unknown') && !screenText.includes('vnull'));
+      checkNoOverflow('desktop servers');
+      checkReadOnly('desktop servers');
+
+      // 2. URL-synced search & liveness filters + focus retention
+      const searchEl = document.getElementById('servers-search');
+      const livenessEl = document.getElementById('servers-liveness');
+      searchEl.focus();
+      searchEl.value = 'db';
+      searchEl.dispatchEvent(new Event('input', { bubbles: true }));
+      check('search input stays mounted and focused', document.getElementById('servers-search') === searchEl && document.activeElement === searchEl);
+      check('search syncs to URL hash', window.location.hash === '#/servers?q=db', window.location.hash);
+      check('search filters rows to db-02 only', document.querySelectorAll('#screen tbody tr').length === 1);
+
+      livenessEl.value = 'online';
+      livenessEl.dispatchEvent(new Event('change', { bubbles: true }));
+      check('liveness + q syncs to URL hash', window.location.hash === '#/servers?q=db&liveness=online', window.location.hash);
+
+      // Empty filter match while incomplete NEVER claims no match exists
+      searchEl.value = 'nonexistent-host';
+      searchEl.dispatchEvent(new Event('input', { bubbles: true }));
+      const emptyFilterBox = document.querySelector('.empty-filter-box');
+      check('empty filter message discloses incomplete list (never claims no match)',
+        emptyFilterBox && !emptyFilterBox.hidden && emptyFilterBox.textContent.includes('list is incomplete'));
+      emptyFilterBox.querySelector('button').click();
+      check('Clear filters restores hash and rows', window.location.hash === '#/servers' && document.querySelectorAll('#screen tbody tr').length === 4);
+
+      // 3. Failed later-page pagination keeps page 1, discloses partial list, and recovers on Retry
+      await setScenario('page2_503');
+      document.getElementById('servers-load-more').click();
+      await waitFor(() => Boolean(document.getElementById('servers-page-error')), 'page2 503 error');
+      check('failed page 2 preserves page 1 rows (4) and shows 503 error banner',
+        document.querySelectorAll('#screen tbody tr').length === 4 && document.getElementById('servers-page-error').textContent.includes('HTTP 503'));
+      await setScenario('page2_504');
+      document.getElementById('retry-servers-page').click();
+      await waitFor(() => document.getElementById('servers-page-error').textContent.includes('HTTP 504'), 'page2 504 timeout');
+      check('failed page 2 distinguishes gateway 504 timeout',
+        document.getElementById('servers-page-error').textContent.includes('Gateway timeout (HTTP 504)'));
+
+      // Retry page 2 after recovery -> appends offline worker-04 & unknown worker-05 (6 total)
+      await setScenario('normal');
+      document.getElementById('retry-servers-page').click();
+      await waitFor(() => document.querySelectorAll('#screen tbody tr').length === 6 && !document.getElementById('servers-page-error'), 'page 2 recovered');
+      check('page 2 appends without duplicates (6 rows) and clears page error + partial banner',
+        document.querySelectorAll('#screen tbody tr').length === 6 && !document.getElementById('servers-loaded-note'));
+      const fullListText = document.getElementById('screen').textContent;
+      check('unknown liveness agent (worker-05) rendered verbatim from API',
+        fullListText.includes('worker-05') && fullListText.includes('unknown'));
+
+      // 4. Skip-link activation preserves filtered hash and sends 0 extra GETs
+      const livenessAfterReload = document.getElementById('servers-liveness');
+      livenessAfterReload.value = 'online';
+      livenessAfterReload.dispatchEvent(new Event('change', { bubbles: true }));
+      const countsBeforeSkip = await getCounts();
+      const skip = document.querySelector('.skip-link');
+      skip.focus();
+      skip.click();
+      await tick(30);
+      const countsAfterSkip = await getCounts();
+      check('skip-link focuses #main-content', document.activeElement === document.getElementById('main-content'));
+      check('skip-link preserves filtered hash', window.location.hash === '#/servers?liveness=online', window.location.hash);
+      check('skip-link sends zero extra API GETs', countsAfterSkip.total === countsBeforeSkip.total, JSON.stringify({ before: countsBeforeSkip.total, after: countsAfterSkip.total }));
+
+      // 5. Full Agent detail (db-02) + closed-active & silence pill + changes selector + Escape back
+      await goHash(`#/servers/${AGENT_DB02}`);
+      await waitFor(() => Boolean(document.getElementById('agent-components')), 'db-02 detail');
+      const detailText = document.getElementById('screen').textContent;
+      check('agent detail focuses #page-title', document.activeElement === document.getElementById('page-title'));
+      check('agent detail renders version, enrolled_at, problems', detailText.includes('0.3.13') && detailText.includes('2026-11-10 08:00:00 UTC') && detailText.includes('disk: CRITICAL'));
+      check('agent detail renders all 3 components + metrics', document.querySelectorAll('#agent-components tbody tr').length === 3 && detailText.includes('used_pct=94'));
+      check('agent detail renders recent changes', document.querySelectorAll('#agent-recent-changes li').length === 2 && detailText.includes('pgbouncer'));
+      check('agent detail renders charts placeholder', Boolean(document.getElementById('agent-charts-placeholder')));
+      check('agent detail shows closed-active + incident_silence badge', detailText.includes('Closed while active') && detailText.includes('Silenced until'));
+      checkNoOverflow('desktop db-02 detail');
+      checkReadOnly('desktop db-02 detail');
+
+      // Changes limit selector updates URL hash & refetches
+      const changesSel = document.getElementById('agent-changes-limit');
+      changesSel.value = '50';
+      changesSel.dispatchEvent(new Event('change', { bubbles: true }));
+      await waitFor(() => window.location.hash === `#/servers/${AGENT_DB02}?changes=50`, 'changes=50 hash');
+      await waitFor(() => document.getElementById('screen').textContent.includes('?changes=50'), 'changes=50 fetched');
+      check('changes selector persists ?changes=50 in hash and request', window.location.hash === `#/servers/${AGENT_DB02}?changes=50`);
+
+      // Escape returns to filtered Servers (#/servers?liveness=online)
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+      await waitFor(() => window.location.hash === '#/servers?liveness=online' && Boolean(document.getElementById('servers-liveness')), 'escape back to filtered servers');
+      check('Escape restores filtered Servers hash & select value', document.getElementById('servers-liveness').value === 'online');
+
+      // Stale + delayed, never_seen, and unknown Agent detail
+      await goHash(`#/servers/${AGENT_WORKER03}`);
+      await waitFor(() => Boolean(document.getElementById('agent-liveness-banner')), 'worker-03 stale banner');
+      check('stale agent shows stale telemetry banner & explicit Delayed banner/badges',
+        document.getElementById('agent-liveness-banner').textContent.includes('Telemetry is stale')
+        && Boolean(document.getElementById('agent-delayed-banner'))
+        && document.getElementById('agent-components').textContent.includes('Delayed')
+        && document.getElementById('agent-recent-changes').textContent.includes('Delayed'));
+
+      await goHash(`#/servers/${AGENT_EDGE02}`);
+      await waitFor(() => Boolean(document.getElementById('agent-liveness-banner')), 'edge-02 never_seen banner');
+      check('never_seen agent shows awaiting heartbeat & empty components',
+        document.getElementById('agent-liveness-banner').textContent.includes('Awaiting first heartbeat')
+        && document.getElementById('agent-components').textContent.includes('No component diagnostics'));
+
+      await goHash(`#/servers/${AGENT_WORKER05}`);
+      await waitFor(() => Boolean(document.getElementById('agent-liveness-banner')), 'worker-05 unknown banner');
+      check('unknown liveness agent renders verbatim unknown banner & unknown version',
+        document.getElementById('agent-liveness-banner').textContent.includes('Liveness unknown')
+        && document.getElementById('agent-summary').textContent.includes('unknown'));
+
+      // 6. Partial bounded join disclosure
+      await setScenario('partial_join');
+      await goHash(`#/servers/${AGENT_DB02}`);
+      await waitFor(() => Boolean(document.getElementById('agent-partial-join')), 'partial join banner');
+      check('partial bounded join warning banner rendered with browse link', document.getElementById('agent-partial-join').textContent.includes('Partial incident list'));
+
+      // 7. Split failure (Agent 200, Incidents 503) + inline Retry recovery
+      await setScenario('incidents_503');
+      await goHash(`#/servers/${AGENT_DB02}?changes=10`);
+      await waitFor(() => Boolean(document.getElementById('agent-incidents-error')), 'split incidents 503');
+      check('split failure keeps agent components while showing incidents 503', document.querySelectorAll('#agent-components tbody tr').length === 3 && document.getElementById('agent-incidents-error').textContent.includes('HTTP 503'));
+      await setScenario('normal');
+      document.getElementById('retry-agent-incidents').click();
+      await waitFor(() => !document.getElementById('agent-incidents-error') && document.getElementById('agent-active-incidents').textContent.includes('disk / at 94%'), 'inline retry incidents recovered');
+      check('inline Retry incidents recovers 503 -> 200 without losing components', document.querySelectorAll('#agent-components tbody tr').length === 3);
+
+      // 8. Global loading, empty, 401, 403, 503 -> Retry recovery
+      await setScenario('slow');
+      let sawBusyLoading = false;
+      const screenEl = document.getElementById('screen');
+      const obs = new MutationObserver(() => {
+        if (screenEl.getAttribute('aria-busy') === 'true' && screenEl.textContent.includes('Loading…')) {
+          sawBusyLoading = true;
+        }
+      });
+      obs.observe(screenEl, { attributes: true, attributeFilter: ['aria-busy'], childList: true });
+      window.location.hash = '#/servers?q=slowcheck';
+      await waitFor(() => sawBusyLoading && screenEl.getAttribute('aria-busy') === null && Boolean(document.getElementById('servers-search')), 'slow load lifecycle');
+      obs.disconnect();
+      check('loading state sets aria-busy=true + Loading banner while fetch in flight and clears on 200', sawBusyLoading && screenEl.getAttribute('aria-busy') === null);
+
+      await setScenario('empty');
+      await goHash('#/servers');
+      await waitFor(() => document.getElementById('screen').textContent.includes('No Agents enrolled yet'), 'empty fleet');
+      check('empty 200 renders distinct empty state (no alert)', document.querySelectorAll('#screen [role="alert"]').length === 0);
+
+      await setScenario('unauthorized');
+      await goHash('#/servers?q=auth');
+      await waitFor(() => document.getElementById('screen').textContent.includes('HTTP 401'), '401 state');
+      check('401 renders access-denied alert without Retry button', !document.querySelector('#screen button[data-action="retry"]'));
+
+      await setScenario('forbidden');
+      await goHash('#/servers?q=forb');
+      await waitFor(() => document.getElementById('screen').textContent.includes('HTTP 403'), '403 state');
+      check('403 renders forbidden alert without Retry button', !document.querySelector('#screen button[data-action="retry"]'));
+
+      await setScenario('bad_gateway');
+      await goHash('#/servers?q=gw502');
+      await waitFor(() => document.getElementById('screen').textContent.includes('HTTP 502'), '502 state');
+      check('502 distinguishes bad gateway with Retry',
+        document.getElementById('screen').textContent.includes('Bad gateway (HTTP 502)')
+        && Boolean(document.querySelector('#screen button[data-action="retry"]')));
+
+      await setScenario('timeout');
+      await goHash('#/servers?q=gw504');
+      await waitFor(() => document.getElementById('screen').textContent.includes('HTTP 504'), '504 state');
+      check('504 distinguishes gateway timeout with Retry',
+        document.getElementById('screen').textContent.includes('Gateway timeout (HTTP 504)')
+        && Boolean(document.querySelector('#screen button[data-action="retry"]')));
+
+      await setScenario('unavailable');
+      await goHash('#/servers');
+      await waitFor(() => document.getElementById('screen').textContent.includes('HTTP 503'), '503 state');
+      check('503 distinguishes unavailable state',
+        document.getElementById('screen').textContent.includes('Unavailable (HTTP 503)'));
+      await setScenario('normal');
+      document.querySelector('#screen button[data-action="retry"]').click();
+      await waitFor(() => Boolean(document.getElementById('servers-search')), '503 retry recovered');
+      check('manual Retry recovers 503 -> 200 on Servers', document.querySelectorAll('#screen tbody tr').length === 4);
+
+      // 9. Malformed routes & queries (400 vs 404)
+      for (const [badHash, want] of [
+        ['#/servers/%E0%A4%A', 'HTTP 400'],
+        ['#/servers?foo=bar', 'HTTP 400'],
+        ['#/servers?liveness=bogus', 'HTTP 400'],
+        [`#/servers/${AGENT_DB02}?changes=999`, 'HTTP 400'],
+        [`#/servers/${AGENT_DB02}/extra`, 'HTTP 404'],
+        ['#/servers/99999999-9999-4999-8999-999999999999', 'HTTP 404'],
+        ['#/master?x=1', 'HTTP 400'],
+        ['#/master/extra', 'HTTP 404']
+      ]) {
+        await goHash(badHash);
+        await waitFor(() => document.getElementById('screen').textContent.includes(want), `bad route ${badHash}`);
+        check(`route ${badHash} renders ${want}`, document.getElementById('screen').textContent.includes(want));
+      }
+
+      // 10. Read-only Master alerting status — all 6 evidence states + hold/error + 503 isolation
+      await setScenario('normal');
+      await goHash('#/master');
+      await waitFor(() => Boolean(document.getElementById('master-global-channel')), 'master fresh');
+      const mText = document.getElementById('screen').textContent;
+      check('master fresh shows Enabled, telegram, masked ***7890, No recent failure, isolation note',
+        mText.includes('Enabled') && mText.includes('telegram') && mText.includes('***7890') && mText.includes('No recent failure') && mText.includes('never readable by the panel'));
+      check('master status never exposes raw token or chat ID', !mText.includes('123456789:') && !mText.includes('-1001234567890'));
+      checkNoOverflow('desktop master status');
+      checkReadOnly('desktop master status');
+
+      await setScenario('alerting_config_error');
+      await goHash('#/servers');
+      await waitFor(() => Boolean(document.getElementById('servers-search')), 'switch before config_error');
+      await goHash('#/master');
+      await waitFor(() => Boolean(document.getElementById('master-hold-banner')), 'master config_error + hold');
+      const ceText = document.getElementById('screen').textContent;
+      check('master config_error shows chat_migrated & silenced hold banner', ceText.includes('chat_migrated') && ceText.includes('Config error') && ceText.includes('3 pending notes held'));
+
+      await setScenario('alerting_disabled');
+      await goHash('#/servers');
+      await waitFor(() => Boolean(document.getElementById('servers-search')), 'switch before alerting_disabled');
+      await goHash('#/master');
+      await waitFor(() => Boolean(document.getElementById('master-hold-banner')), 'master disabled');
+      check('master fresh alerting_disabled shows Disabled + hold banner',
+        document.getElementById('screen').textContent.includes('Disabled')
+        && document.getElementById('master-hold-banner').textContent.includes('Alerting disabled'));
+
+      for (const [scen, wantLabel] of [
+        ['alerting_stale', 'Evidence stale'],
+        ['alerting_client_stale', 'Evidence stale'],
+        ['alerting_missing', 'Evidence unknown (missing)'],
+        ['alerting_unreadable', 'Evidence unknown (unreadable)'],
+        ['alerting_invalid', 'Evidence unknown (invalid)'],
+        ['alerting_future', 'Evidence unknown (clock ahead)']
+      ]) {
+        await setScenario(scen);
+        await goHash('#/servers');
+        await waitFor(() => Boolean(document.getElementById('servers-search')), `prep ${scen}`);
+        await goHash('#/master');
+        await waitFor(() => Boolean(document.getElementById('master-evidence-banner')), `banner ${scen}`);
+        const bText = document.getElementById('master-evidence-banner').textContent;
+        check(`master ${scen} renders "${wantLabel}", marks not healthy, and withholds claims`,
+          bText.includes(wantLabel) && bText.includes('not healthy') && !document.getElementById('master-global-channel'), bText);
+      }
+
+      // Gateway 502 / 503 / 504 distinction on alerting/status + isolation from Servers
+      for (const [scen, wantStatus, wantCopy] of [
+        ['alerting_502', 'HTTP 502', 'Bad gateway (HTTP 502)'],
+        ['alerting_504', 'HTTP 504', 'Gateway timeout (HTTP 504)'],
+        ['alerting_503', 'HTTP 503', 'Unavailable (HTTP 503)']
+      ]) {
+        await setScenario(scen);
+        await goHash('#/servers');
+        await waitFor(() => Boolean(document.getElementById('servers-search')), `prep ${scen}`);
+        await goHash('#/master');
+        await waitFor(() => document.getElementById('screen').textContent.includes(wantStatus), `master ${scen}`);
+        check(`master ${scen} distinguishes ${wantStatus} with Retry`,
+          document.getElementById('screen').textContent.includes(wantCopy)
+          && Boolean(document.querySelector('#screen button[data-action="retry"]')));
+      }
+      await goHash('#/servers');
+      await waitFor(() => Boolean(document.getElementById('servers-search')), 'servers ok after master 503');
+      check('Servers remains 200 OK after Master alerting 503', document.querySelectorAll('#screen tbody tr').length === 4);
+
+      // Pure client validator unit check (malformed fresh -> invalid)
+      const badProj = validateAlertingProjection({ api_version: '1', alerting: { evidence: 'fresh', max_age_seconds: 120, generated_at: 'bad' } }, 1700000000);
+      check('validateAlertingProjection degrades malformed fresh to invalid', badProj.evidence === 'invalid' && badProj.global === null);
+    }
+
+    async function runMobileSuite() {
+      await setScenario('normal');
+      await goHash('#/servers?liveness=online');
+      await waitFor(() => Boolean(document.getElementById('servers-search')), 'mobile servers');
+      checkNoOverflow(`mobile-${mode} servers`);
+      checkReadOnly(`mobile-${mode} servers`);
+      check(`mobile-${mode} servers table preserves ARIA roles`,
+        Boolean(document.querySelector('#screen table[role="table"]'))
+        && document.querySelectorAll('#screen th[role="columnheader"]').length === 5);
+
+      await goHash(`#/servers/${AGENT_DB02}`);
+      await waitFor(() => Boolean(document.getElementById('agent-components')), 'mobile db-02');
+      checkNoOverflow(`mobile-${mode} db-02 detail`);
+      checkReadOnly(`mobile-${mode} db-02 detail`);
+      check(`mobile-${mode} detail shows components & changes`,
+        document.querySelectorAll('#agent-components tbody tr').length === 3
+        && document.querySelectorAll('#agent-recent-changes li').length === 2);
+
+      // Browser history.back() restores filtered Servers on mobile
+      window.history.back();
+      await waitFor(() => window.location.hash === '#/servers?liveness=online' && Boolean(document.getElementById('servers-liveness')), 'mobile back to filtered servers');
+      check(`mobile-${mode} Back restores filtered Servers`, document.getElementById('servers-liveness').value === 'online');
+
+      await goHash('#/master');
+      await waitFor(() => Boolean(document.getElementById('master-global-channel')), 'mobile master status');
+      checkNoOverflow(`mobile-${mode} master status`);
+      checkReadOnly(`mobile-${mode} master status`);
+
+      await setScenario('incidents_503');
+      await goHash(`#/servers/${AGENT_DB02}`);
+      await waitFor(() => Boolean(document.getElementById('agent-incidents-error')), 'mobile split 503');
+      checkNoOverflow(`mobile-${mode} split 503`);
+    }
+
+    try {
+      if (mode === 'desktop') await runDesktopSuite();
+      else await runMobileSuite();
+    } catch (err) {
+      errors.push(`suite exception: ${err && err.stack ? err.stack : String(err)}`);
+    }
+
+    const failures = checks.filter(c => !c.ok);
+    resultEl.textContent = JSON.stringify({
+      mode,
+      viewport: { width: window.innerWidth, height: window.innerHeight },
+      total: checks.length,
+      failed: failures.length,
+      failures,
+      errors
+    });
+    resultEl.dataset.done = '1';
+    }
+  </script>
+</body>
+</html>

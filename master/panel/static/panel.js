@@ -2,6 +2,8 @@
 // Views depend strictly on the Operator API v1 client interface with AbortController cancellation.
 
 import { createOperatorClient, REFERENCE_NOW_UTC } from './operator-client.js';
+import { createServersController, parseServersQuery, parseAgentDetailQuery } from './servers.js';
+import { createMasterStatusController } from './master-status.js';
 import { createDomainsController } from './domains.js';
 import { createDomainSetupController } from './domain-setup.js';
 import { createSetupPreviewClient } from './domain-setup-client.js';
@@ -24,13 +26,12 @@ const modePill = document.getElementById('mode-pill');
 const modeDetail = document.getElementById('mode-detail');
 
 let activeController = null;
+let currentView = 'servers';
 let lastServersHash = '#/servers';
 let lastIncidentsHash = '#/incidents';
 let lastDomainsHash = '#/domains?limit=3';
 let lastRouteKey = '';
 
-let loadedAgents = [];
-let agentsNextCursor = null;
 let loadedIncidents = [];
 let incidentsNextCursor = null;
 let loadedIncidentsCondition = null;
@@ -112,12 +113,16 @@ function parseRoute() {
   for (const seg of rawParts) {
     const dec = safeDecode(seg);
     if (!dec.ok) {
-      const nav = rawParts[0] === 'domains' ? 'domains' : (rawParts[0] === 'incidents' ? 'incidents' : 'servers');
+      const nav = rawParts[0] === 'domains' ? 'domains'
+        : (rawParts[0] === 'incidents' ? 'incidents'
+          : (rawParts[0] === 'master' ? 'master' : 'servers'));
       return {
         view: 'invalid_route', nav, status: 400, code: 'invalid_request',
         message: `Malformed URL encoding in route segment "${seg}".`,
-        backHref: nav === 'domains' ? lastDomainsHash : (nav === 'incidents' ? lastIncidentsHash : lastServersHash),
-        backLabel: nav === 'domains' ? 'Back to Domains' : (nav === 'incidents' ? 'Back to Incidents' : 'Back to Servers')
+        backHref: nav === 'domains' ? lastDomainsHash
+          : (nav === 'incidents' ? lastIncidentsHash : (nav === 'master' ? '#/master' : lastServersHash)),
+        backLabel: nav === 'domains' ? 'Back to Domains'
+          : (nav === 'incidents' ? 'Back to Incidents' : (nav === 'master' ? 'Open Master status' : 'Back to Servers'))
       };
     }
     parts.push(dec.value);
@@ -125,10 +130,45 @@ function parseRoute() {
 
   const section = parts[0] || 'servers';
   if (section === 'servers' && parts.length <= 1) {
-    return { view: 'servers', nav: 'servers', params: new URLSearchParams(rawQuery) };
+    const parsed = parseServersQuery(rawQuery);
+    if (!parsed.ok) {
+      return {
+        view: 'invalid_route', nav: 'servers', status: 400, code: 'invalid_request',
+        message: parsed.message, backHref: lastServersHash, backLabel: 'Back to Servers'
+      };
+    }
+    return { view: 'servers', nav: 'servers', filter: parsed };
   }
   if (section === 'servers' && parts.length === 2) {
-    return { view: 'agent', nav: 'servers', id: parts[1], params: new URLSearchParams(rawQuery) };
+    const parsed = parseAgentDetailQuery(rawQuery);
+    if (!parsed.ok) {
+      return {
+        view: 'invalid_route', nav: 'servers', status: 400, code: 'invalid_request',
+        message: parsed.message, backHref: lastServersHash, backLabel: 'Back to Servers'
+      };
+    }
+    return { view: 'agent', nav: 'servers', id: parts[1], changes: parsed.changes };
+  }
+  if (section === 'servers' && parts.length > 2) {
+    return {
+      view: 'invalid_route', nav: 'servers', status: 404, code: 'not_found',
+      message: 'Unknown Server route.', backHref: lastServersHash, backLabel: 'Back to Servers'
+    };
+  }
+  if (section === 'master') {
+    if (parts.length !== 1) {
+      return {
+        view: 'invalid_route', nav: 'master', status: 404, code: 'not_found',
+        message: 'Unknown Master status route.', backHref: '#/master', backLabel: 'Open Master status'
+      };
+    }
+    if (rawQuery) {
+      return {
+        view: 'invalid_route', nav: 'master', status: 400, code: 'invalid_request',
+        message: 'Master status takes no query parameters.', backHref: '#/master', backLabel: 'Open Master status'
+      };
+    }
+    return { view: 'master_status', nav: 'master' };
   }
   if (section === 'incidents' && parts.length === 1) {
     return { view: 'incidents', nav: 'incidents', params: new URLSearchParams(rawQuery) };
@@ -185,21 +225,32 @@ function parseRoute() {
   };
 }
 
+function gatewayNote(status) {
+  if (status === 502) return 'Bad gateway (HTTP 502): the panel gateway received an invalid or oversized answer from the operator API.';
+  if (status === 504) return 'Gateway timeout (HTTP 504): the operator API did not answer in time.';
+  if (status === 503) return 'Unavailable (HTTP 503): Master state or operator API cannot be read safely. Never shown as an empty list or 404.';
+  return null;
+}
+
 function renderShellError(title, status, error, backHref, backLabel) {
   screen.removeAttribute('aria-busy');
-  const is503 = status === 503;
+  const isRetryable = status === 502 || status === 503 || status === 504;
+  const isAuth = status === 401 || status === 403;
+  const cls = (isRetryable || isAuth) ? 'err' : 'warn';
+  const note = gatewayNote(status)
+    || (isAuth ? 'Sign in again or reload the panel. No automatic retries are sent.' : null);
   screen.replaceChildren(
     backHref ? el('p', {}, el('a', { class: 'link', href: backHref }, `← ${backLabel}`)) : null,
     el('h1', { id: 'page-title' }, title),
-    el('div', { class: `banner ${is503 ? 'err' : 'warn'}`, role: 'alert' },
+    el('div', { class: `banner ${cls}`, role: 'alert' },
       el('div', {},
         el('strong', {}, `HTTP ${status} · ${error.code}`),
         el('p', {}, error.message),
-        is503 ? el('small', {}, 'Master state cannot be read safely. Never shown as an empty list or 404.') : null
+        note ? el('small', {}, note) : null
       ),
-      is503
+      isRetryable
         ? el('button', { type: 'button', dataset: { action: 'retry' } }, 'Retry')
-        : el('a', { class: 'btn primary', href: backHref || '#/servers' }, backLabel || 'Return to Servers')
+        : (!isAuth ? el('a', { class: 'btn primary', href: backHref || '#/servers' }, backLabel || 'Return to Servers') : null)
     )
   );
   announce(`Error ${status}: ${error.message}`);
@@ -207,129 +258,24 @@ function renderShellError(title, status, error, backHref, backLabel) {
 }
 
 // ---------------------------------------------------------------------------
-// Shell View 1: Servers (Fleet) — GET /api/v1/operator/agents
+// Shell View 1: Servers & Agent Detail (servers.js) + Master Status (master-status.js)
 // ---------------------------------------------------------------------------
-async function renderServers(params, appendPage, signal) {
-  lastServersHash = window.location.hash || '#/servers';
-  const cursor = appendPage ? agentsNextCursor : null;
-  const res = await client.getAgents({ limit: AGENTS_PAGE_SIZE, cursor, signal });
-  if (res.status !== 200) {
-    renderShellError('Servers', res.status, res.body.error);
-    return;
-  }
-  loadedAgents = appendPage ? loadedAgents.concat(res.body.agents) : res.body.agents;
-  agentsNextCursor = res.body.next_cursor;
-  screen.removeAttribute('aria-busy');
+const servers = createServersController({
+  client, el, pill, fmtTime, relTime, announce, screen,
+  getLastServersHash: () => lastServersHash,
+  setLastServersHash: h => { lastServersHash = h; },
+  renderShellError,
+  onLoadMore: () => runRoute({ append: 'servers' }),
+  pageSize: AGENTS_PAGE_SIZE,
+  incidentsPageSize: INCIDENTS_PAGE_SIZE,
+  joinMaxPages: AGENT_JOIN_MAX_PAGES
+});
 
-  const q = (params.get('q') || '').trim().toLowerCase();
-  const livenessFilter = params.get('liveness') || 'all';
-  const count = s => loadedAgents.filter(a => a.liveness === s).length;
-  const filtered = loadedAgents.filter(a => {
-    const okQ = !q || `${a.hostname || ''} ${a.agent_id}`.toLowerCase().includes(q);
-    const okL = livenessFilter === 'all' || a.liveness === livenessFilter;
-    return okQ && okL;
-  });
-
-  const tbody = el('tbody', { role: 'rowgroup' });
-  if (!filtered.length) {
-    tbody.append(el('tr', { role: 'row' }, el('td', { colspan: '5', class: 'muted' }, loadedAgents.length ? 'No loaded servers match filters.' : 'No Agents enrolled yet.')));
-  } else {
-    for (const a of filtered) {
-      tbody.append(el('tr', { role: 'row' },
-        el('td', { role: 'cell', 'data-label': 'Server' },
-          el('a', { class: 'link', href: `#/servers/${encodeURIComponent(a.agent_id)}` }, a.hostname || a.agent_id),
-          el('span', { class: 'mobile-meta' }, `v${a.agent_version || 'unknown'} · ${a.highest_severity}`)
-        ),
-        el('td', { role: 'cell', 'data-label': 'Liveness' }, pill(a.liveness)),
-        el('td', { role: 'cell', 'data-label': 'Version', class: 'hide-mobile mono' }, a.agent_version || 'unknown'),
-        el('td', { role: 'cell', 'data-label': 'Last seen', class: 'tabular' }, a.last_seen ? `${fmtTime(a.last_seen)} (${relTime(a.last_seen)})` : 'Never seen'),
-        el('td', { role: 'cell', 'data-label': 'Severity', class: 'hide-mobile' }, pill(a.highest_severity))
-      ));
-    }
-  }
-
-  const pager = el('div', { class: 'footer-pager' },
-    el('span', {}, `Showing ${filtered.length} of ${loadedAgents.length} loaded Agents${agentsNextCursor ? ' (more pages available)' : ' (end of list)'}`),
-    agentsNextCursor ? el('button', { type: 'button', class: 'primary', onClick: () => runRoute({ append: 'servers' }) }, 'Load next page') : null
-  );
-
-  screen.replaceChildren(
-    el('div', { class: 'heading' },
-      el('div', {}, el('h1', { id: 'page-title' }, 'Servers'), el('p', { class: 'muted mono' }, 'GET /api/v1/operator/agents'))
-    ),
-    el('div', { class: 'stats', 'aria-label': 'Loaded fleet counts' },
-      el('div', { class: 'card stat-card' }, el('span', { class: 'muted' }, 'Online'), el('strong', {}, String(count('online')))),
-      el('div', { class: 'card stat-card' }, el('span', { class: 'muted' }, 'Stale'), el('strong', {}, String(count('stale')))),
-      el('div', { class: 'card stat-card' }, el('span', { class: 'muted' }, 'Offline'), el('strong', {}, String(count('offline')))),
-      el('div', { class: 'card stat-card' }, el('span', { class: 'muted' }, 'Never seen / Unknown'), el('strong', {}, String(count('never_seen') + count('unknown'))))
-    ),
-    el('div', { class: 'card', style: 'padding:0;overflow:hidden' },
-      el('div', { class: 'table-wrap' },
-        el('table', { class: 'responsive-table', role: 'table' },
-          el('thead', { role: 'rowgroup' },
-            el('tr', { role: 'row' },
-              el('th', { scope: 'col', role: 'columnheader' }, 'Server'),
-              el('th', { scope: 'col', role: 'columnheader' }, 'Liveness'),
-              el('th', { scope: 'col', role: 'columnheader', class: 'hide-mobile' }, 'Version'),
-              el('th', { scope: 'col', role: 'columnheader' }, 'Last seen'),
-              el('th', { scope: 'col', role: 'columnheader', class: 'hide-mobile' }, 'Severity')
-            )
-          ),
-          tbody
-        )
-      ),
-      pager
-    )
-  );
-  announce(`Servers view loaded: ${filtered.length} shown.`);
-  if (!appendPage) focusHeading();
-}
-
-async function renderAgentDetail(agentId, params, signal) {
-  const rawChanges = params.get('changes');
-  const changes = rawChanges && /^[0-9]{1,3}$/.test(rawChanges) ? Number(rawChanges) : 20;
-  const res = await client.getAgent(agentId, { changes, signal });
-  if (res.status !== 200) {
-    renderShellError('Server detail', res.status, res.body.error, lastServersHash, 'Back to Servers');
-    return;
-  }
-  const agent = res.body.agent;
-
-  // Bounded join on GET /incidents?condition=active
-  const matched = [];
-  let joinErr = null;
-  let cursor = null;
-  for (let p = 0; p < AGENT_JOIN_MAX_PAGES; p += 1) {
-    const ir = await client.getIncidents({ condition: 'active', limit: INCIDENTS_PAGE_SIZE, cursor, signal });
-    if (ir.status !== 200) { joinErr = ir; break; }
-    for (const inc of ir.body.incidents) {
-      if (inc.agent_id === agent.agent_id) matched.push(inc);
-    }
-    cursor = ir.body.next_cursor;
-    if (!cursor) break;
-  }
-
-  screen.removeAttribute('aria-busy');
-  screen.replaceChildren(
-    el('p', {}, el('a', { class: 'link', href: lastServersHash }, '← Back to Servers')),
-    el('div', { class: 'heading' },
-      el('div', {}, el('h1', { id: 'page-title' }, agent.hostname || agent.agent_id), el('p', { class: 'muted mono' }, agent.agent_id)),
-      el('div', { class: 'actions' }, pill(agent.liveness), pill(`Severity: ${agent.highest_severity}`, agent.highest_severity))
-    ),
-    el('section', { class: 'card', style: 'margin-top:14px' },
-      el('h2', {}, 'Active incidents on this server'),
-      joinErr
-        ? el('div', { class: 'banner err', role: 'alert' }, `Active incidents unavailable (HTTP ${joinErr.status} · ${joinErr.body.error.code})`)
-        : (matched.length
-            ? el('ul', { class: 'issue-list' }, ...matched.map(inc =>
-                el('li', {}, el('a', { class: 'link', href: `#/incidents/${encodeURIComponent(inc.incident_id)}` }, inc.summary || inc.component), ' ', pill(inc.severity), ' ', pill(inc.lifecycle))
-              ))
-            : el('p', { class: 'muted' }, 'No active incidents found for this Agent.'))
-    )
-  );
-  announce(`Server detail loaded for ${agent.hostname || agent.agent_id}.`);
-  focusHeading();
-}
+const masterStatus = createMasterStatusController({
+  isFixtureMode: client.isFixtureMode,
+  getScenario: () => client.getScenario(),
+  el, pill, fmtTime, announce, screen, renderShellError
+});
 
 // ---------------------------------------------------------------------------
 // Shell View 2: Generic Incidents — GET /api/v1/operator/incidents
@@ -421,10 +367,20 @@ async function renderIncidentDetail(incidentId, signal) {
     el('p', {}, el('a', { class: 'link', href: lastIncidentsHash }, '← Back to Incidents')),
     el('div', { class: 'heading' },
       el('div', {}, el('h1', { id: 'page-title' }, inc.summary || inc.component), el('p', { class: 'muted mono' }, `Incident ${inc.incident_id} · Rev ${inc.revision}`)),
-      el('div', { class: 'actions' }, pill(inc.severity), pill(inc.condition), pill(inc.lifecycle))
+      el('div', { class: 'actions' },
+        pill(inc.severity),
+        pill(inc.condition),
+        pill(inc.lifecycle),
+        inc.silenced_until ? pill(`Server silenced until ${fmtTime(inc.silenced_until)}`, 'silenced') : null,
+        inc.incident_silence ? pill(`Incident silenced until ${fmtTime(inc.incident_silence.until)}`, 'silenced') : null
+      )
     ),
     inc.condition === 'active' && inc.lifecycle === 'closed'
       ? el('div', { class: 'banner warn', role: 'status' }, `Closed while active: ${inc.close_reason || 'Problem still active on server.'}`)
+      : null,
+    inc.incident_silence
+      ? el('div', { class: 'banner info', role: 'status' },
+          `Occurrence silenced (${inc.incident_silence.minutes} min) until ${fmtTime(inc.incident_silence.until)}: ${inc.incident_silence.reason}`)
       : null,
     el('section', { class: 'card', style: 'margin-top:14px' },
       el('h2', {}, 'Timeline'),
@@ -507,6 +463,7 @@ async function runRoute({ append = null } = {}) {
   const { signal } = activeController;
 
   const route = parseRoute();
+  currentView = route.view;
   const routeKey = ['domain_detail', 'domain_edit', 'domain_notifications'].includes(route.view)
     ? `${route.view}:${route.domain}` : route.view;
   const sameDomain = route.view === 'domain_detail' && routeKey === lastRouteKey;
@@ -517,9 +474,14 @@ async function runRoute({ append = null } = {}) {
     if (route.view === 'invalid_route') {
       renderShellError('Invalid route', route.status, { code: route.code, message: route.message }, route.backHref, route.backLabel);
     } else if (route.view === 'servers') {
-      await renderServers(route.params, append === 'servers', signal);
+      const outcome = await servers.renderList(route.filter, { append: append === 'servers', signal });
+      if (outcome && outcome.focusTarget === 'heading') focusHeading();
     } else if (route.view === 'agent') {
-      await renderAgentDetail(route.id, route.params, signal);
+      const outcome = await servers.renderDetail(route.id, route.changes, { signal });
+      if (outcome && outcome.focusTarget === 'heading') focusHeading();
+    } else if (route.view === 'master_status') {
+      const outcome = await masterStatus.render(signal);
+      if (outcome && outcome.focusTarget === 'heading') focusHeading();
     } else if (route.view === 'incidents') {
       await renderIncidents(route.params, append === 'incidents', signal);
     } else if (route.view === 'incident') {
@@ -546,9 +508,35 @@ async function runRoute({ append = null } = {}) {
     }
   } catch (err) {
     if (err && err.name === 'AbortError') return;
+    screen.removeAttribute('aria-busy');
     renderShellError('Unexpected error', 503, { code: 'state_unavailable', message: 'Failed to render view.' });
   }
 }
+
+const navEl = document.querySelector('nav[aria-label="Master panel"]');
+if (navEl && !navEl.querySelector('a[data-nav="master"]')) {
+  navEl.append(el('a', { href: '#/master', dataset: { nav: 'master' } }, 'Master status'));
+}
+
+const skipLink = document.querySelector('.skip-link');
+const mainContent = document.getElementById('main-content');
+if (skipLink && mainContent) {
+  skipLink.addEventListener('click', ev => {
+    ev.preventDefault();
+    mainContent.focus();
+  });
+}
+
+document.addEventListener('keydown', ev => {
+  if (ev.key !== 'Escape' || ev.defaultPrevented) return;
+  const tag = ev.target && ev.target.tagName;
+  if (tag === 'INPUT' || tag === 'SELECT' || tag === 'TEXTAREA') return;
+  if (currentView === 'agent') {
+    window.location.hash = lastServersHash;
+  } else if (currentView === 'incident') {
+    window.location.hash = lastIncidentsHash;
+  }
+});
 
 if (client.isFixtureMode) {
   fixtureControls.hidden = false;
@@ -557,6 +545,7 @@ if (client.isFixtureMode) {
   modeDetail.textContent = 'Explicit ?fixture preview mode · Operator API v1';
   scenarioSelect.addEventListener('change', () => {
     client.setScenario(scenarioSelect.value);
+    servers.resetPaginationMemory();
     domains.resetPaginationMemory();
     runRoute();
   });

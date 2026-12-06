@@ -375,9 +375,17 @@ details.check-item[open] summary { border-bottom: 1px solid var(--line); backgro
 .notify-fieldset { border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; margin: 0; }
 .notify-fieldset legend { padding: 0 6px; font-weight: 600; font-size: 13px; color: var(--muted); }
 .notify-radio-group { display: grid; gap: 8px; margin-top: 6px; }
+
+/* Read-only Servers, Agent detail, and Master status views */
+.filter-bar input[type="search"] { flex: 1 1 220px; min-width: 0; max-width: 360px; }
+.filter-bar select { min-width: 170px; max-width: 100%; }
+.empty-filter-box { padding: 16px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; }
+.empty-filter-box p { margin: 0; }
+.placeholder-card { border-style: dashed; background: var(--surface-2); }
 @media (max-width: 720px) {
   .setup-check-row { grid-template-columns: 1fr 1fr; }
   .setup-check-row > :first-child { grid-column: 1 / -1; }
+  .filter-bar input[type="search"], .filter-bar select { width: 100%; max-width: 100%; }
 }
 
 .sr-only {

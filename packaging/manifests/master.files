@@ -45,9 +45,11 @@ master/panel/static/domain-setup-client.js
 master/panel/static/domain-setup.js
 master/panel/static/domains.js
 master/panel/static/index.html
+master/panel/static/master-status.js
 master/panel/static/operator-client.js
 master/panel/static/panel.css
 master/panel/static/panel.js
+master/panel/static/servers.js
 
 master-installer/install.sh -> installer/install.sh
 installer/time_sync.sh
