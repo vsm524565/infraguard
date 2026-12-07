@@ -48,7 +48,7 @@ echo "=== PACKAGED FILES ==="
 #     so the socket it creates belongs to infraguard-operator.
 if unit_has 'User=infraguard-master' && unit_has 'Group=infraguard-operator' &&
    ! grep -q '^SupplementaryGroups=' "$UNIT"; then
-    pass "Unit: user infraguard-master, primary group infraguard-operator, no extra groups"
+    pass "Unit: state owner uses operator group for socket, without extra groups"
 else
     fail "Unit: user infraguard-master, primary group infraguard-operator, no extra groups"
 fi
@@ -178,6 +178,7 @@ SERVER_PID=""
 eval "$(
     for function in \
         create_master_account \
+        create_default_onboarding_config \
         install_operator_units \
         install_operator_state_dropin \
         provision_operator_state \
@@ -229,6 +230,37 @@ install() {
     done
     command install "${args[@]}"
 }
+
+echo
+echo "=== ONBOARDING CONFIGURATION ==="
+MASTER_CONFIG_DIR="$WORK_DIR/onboarding-config"
+mkdir -p "$MASTER_CONFIG_DIR" "$MASTER_INSTALL_DIR/master"
+cp "$ROOT/master/onboarding.conf.example" "$MASTER_INSTALL_DIR/master/onboarding.conf.example"
+if grep -qx 'master/onboarding.conf.example' "$MANIFEST" &&
+   create_default_onboarding_config &&
+   cmp -s "$ROOT/master/onboarding.conf.example" "$MASTER_CONFIG_DIR/onboarding.conf" &&
+   [[ "$(stat -c %a "$MASTER_CONFIG_DIR/onboarding.conf")" == 644 ]] &&
+   { [[ $EUID -ne 0 ]] || [[ "$(stat -c %u:%g "$MASTER_CONFIG_DIR/onboarding.conf")" == 0:0 ]]; } &&
+   grep -qx 'AGENT_ENDPOINT=' "$MASTER_CONFIG_DIR/onboarding.conf" &&
+   grep -qx 'AGENT_MASTER_PIN_SHA256=' "$MASTER_CONFIG_DIR/onboarding.conf"; then
+    pass "Disabled onboarding template packaged and installed without usable endpoint or pin"
+else
+    fail "Disabled onboarding template installation"
+fi
+printf '%s\n' 'owner-edited configuration' > "$MASTER_CONFIG_DIR/onboarding.conf"
+if create_default_onboarding_config && [[ "$(cat "$MASTER_CONFIG_DIR/onboarding.conf")" == 'owner-edited configuration' ]]; then
+    pass "Existing onboarding configuration preserved on upgrade"
+else
+    fail "Existing onboarding configuration not preserved"
+fi
+rm -f "$MASTER_CONFIG_DIR/onboarding.conf"
+ln -s "$WORK_DIR/elsewhere" "$MASTER_CONFIG_DIR/onboarding.conf"
+if create_default_onboarding_config 2>/dev/null; then
+    fail "Symlinked onboarding configuration accepted"
+else
+    pass "Symlinked onboarding configuration refused"
+fi
+rm -f "$MASTER_CONFIG_DIR/onboarding.conf"
 
 echo
 echo "=== OPERATOR GROUP ==="
@@ -698,6 +730,7 @@ for function in backup_external_runtime restore_external_runtime apply_selinux_l
         has "$function" '"$MASTER_OPERATOR_STATE_DROPIN"' || wiring_ok="false:$function"
 done
 has create_directories 'provision_operator_state || return 1' || wiring_ok="false:provision"
+has main 'create_default_onboarding_config || return $?' || wiring_ok="false:onboarding-config"
 grep -Fq 'resolve_master_state_dir || return $?' <<< "$(body main)" || wiring_ok="false:resolve"
 # The state directory is resolved first: before the prerequisite check
 # (which can install packages) and every other step.

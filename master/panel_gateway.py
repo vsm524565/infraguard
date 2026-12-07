@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """InfraGuard Master panel gateway: bridge from the web layer to the
-operator API socket. Reads, plus one POST that saves nothing.
+operator API socket. Reads, a preview, and enrollment session actions.
 
 The browser panel (master/panel/static/operator-client.js and
 domain-setup.js) sends same-origin requests. The authenticated web layer
@@ -17,6 +17,9 @@ these routes exist:
     GET  /api/v1/operator/domains/<domain>
     GET  /api/v1/operator/alerting/status    (answer checked by alert_status_view)
     POST /api/v1/operator/domains/setup/preview   {wizard draft}
+    POST /api/v1/operator/onboarding/sessions
+    GET  /api/v1/operator/onboarding/sessions/<session-id>
+    POST /api/v1/operator/onboarding/sessions/<session-id>/cancel
 
 The preview (docs/architecture/domain-setup-api.md) checks a draft and
 saves nothing. Because it is a POST, the gateway accepts it only when the
@@ -38,15 +41,16 @@ gateway answers with its own error codes:
     504 upstream_timeout       no complete answer within the timeout
     502 upstream_invalid       the answer is not valid API v1 JSON, or too large
 
-Authentication, the web service account and packaging are not part of
-this module: handle() must only be called for an authenticated panel
-session. Cookies and other browser headers are never sent upstream. The
+Authentication is provided by the web layer: handle() must only be called
+for an authenticated panel session. The web layer checks CSRF before POSTs. Cookies and other browser headers are never sent upstream. The
 gateway never changes the socket's permissions; the web layer's account
 must be in the infraguard-operator group.
 """
 
 import http.client
 import json
+import math
+from uuid import UUID
 import re
 import socket
 import sys
@@ -75,6 +79,8 @@ PREVIEW_TIMEOUT = 25.0              # the preview itself allows 15 s, plus a que
 PREVIEW_STEPS = ("domain", "schedules", "notifications", "review")
 JSON_MEDIA = "application/json"
 ALERTING_PATH = PREFIX + "/alerting/status"
+ONBOARDING_PATH = PREFIX + "/onboarding/sessions"
+MAX_ONBOARDING_BYTES = 1024
 RUNTIME_TIMEOUT = 3.0               # the panel's own read of the alerting status
 
 # Query parameters per route, in the order they are sent upstream.
@@ -178,6 +184,12 @@ def upstream_target(method, target, headers):
         raise Refusal(404, "not_found", "No such operator endpoint.")
     segments = parts.path[len(PREFIX) + 1:].split("/")
 
+    if len(segments) == 3 and segments[:2] == ["onboarding", "sessions"]:
+        if not valid_session_id(segments[2]):
+            raise Refusal(404, "unknown_session", "Session not found.")
+        if parts.query:
+            raise Refusal(400, "invalid_request", "This endpoint takes no query parameters.")
+        return ONBOARDING_PATH + "/" + segments[2]
     if segments == ["alerting", "status"]:
         route, path = "alerting", ALERTING_PATH
     elif len(segments) == 1 and segments[0] in ID_ROUTES:
@@ -200,6 +212,29 @@ def upstream_target(method, target, headers):
     return path + ("?" + query if query else "")
 
 
+def valid_session_id(value):
+    try:
+        parsed = UUID(value)
+        return str(parsed) == value and parsed.version == 4
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def onboarding_route(target):
+    """Return create/get/cancel for exactly the onboarding route family."""
+    path = target.split("#", 1)[0].split("?", 1)[0]
+    if path == ONBOARDING_PATH:
+        return "create"
+    if not path.startswith(ONBOARDING_PATH + "/"):
+        return None
+    parts = path[len(ONBOARDING_PATH) + 1:].split("/")
+    if len(parts) == 1:
+        return "get"
+    if len(parts) == 2 and parts[1] == "cancel":
+        return "cancel"
+    return None
+
+
 def is_preview(target):
     """True when the request is meant for the setup preview, with or
     without a query string, so that its own refusals apply."""
@@ -215,7 +250,7 @@ def json_media(values):
     return media.strip().lower() == JSON_MEDIA and params.strip().lower() in ("", "charset=utf-8")
 
 
-def check_preview(method, target, headers, origins):
+def check_preview(method, target, headers, origins, path=PREVIEW_PATH, limit=MAX_PREVIEW_BYTES):
     """Body length of an accepted preview request. Raises Refusal, without
     reading anything, for any other request to the preview path.
 
@@ -230,8 +265,8 @@ def check_preview(method, target, headers, origins):
                       allow="POST")
     if len(target) > MAX_TARGET_LENGTH:
         raise Refusal(414, "invalid_request", "Request target too long.")
-    if target != PREVIEW_PATH:
-        raise Refusal(400, "invalid_request", "The preview takes no query parameters.")
+    if target != path:
+        raise Refusal(400, "invalid_request", "This endpoint takes no query parameters.")
     origin = headers.get("origin") or []
     if len(origin) != 1 or origin[0] not in origins:
         raise Refusal(403, "forbidden", "The request did not come from the panel.")
@@ -248,8 +283,8 @@ def check_preview(method, target, headers, origins):
     value = lengths[0].strip()
     if not value.isascii() or not value.isdigit() or len(value) > 9:
         raise Refusal(400, "invalid_request", "Content-Length is not a whole number.")
-    if int(value) > MAX_PREVIEW_BYTES:
-        raise Refusal(413, "invalid_request", f"Request body over {MAX_PREVIEW_BYTES} bytes.")
+    if int(value) > limit:
+        raise Refusal(413, "invalid_request", f"Request body over {limit} bytes.")
     if not json_media(headers.get("content-type") or []):
         raise Refusal(415, "unsupported_media_type", "Send the body as application/json.")
     return int(value)
@@ -328,6 +363,82 @@ def _valid_answer(status, body, preview=False):
             and isinstance(failure.get("message"), str))
 
 
+def _number(value):
+    return type(value) in (int, float) and math.isfinite(value)
+
+
+def _install(value):
+    keys = {"command", "package_url", "agent_version", "archive_sha256", "bootstrap_sha256",
+            "endpoint", "ca_file", "master_pin_sha256", "side_effects"}
+    if not isinstance(value, dict) or set(value) != keys:
+        return False
+    strings = keys - {"side_effects"}
+    return (all(isinstance(value[k], str) and 0 < len(value[k]) <= 8192 for k in strings)
+            and re.fullmatch(r"[0-9a-f]{64}", value["archive_sha256"]) is not None
+            and re.fullmatch(r"[0-9a-f]{64}", value["bootstrap_sha256"]) is not None
+            and isinstance(value["side_effects"], list) and len(value["side_effects"]) <= 10
+            and all(isinstance(x, str) and len(x) <= 512 for x in value["side_effects"]))
+
+
+def _onboarding_answer(status, body, kind):
+    """Validate exact onboarding shapes; never forward unexpected fields."""
+    if not isinstance(body, dict) or body.get("api_version") != API_VERSION:
+        return None
+    if status >= 400:
+        err = body.get("error")
+        if not isinstance(err, dict) or not isinstance(err.get("code"), str):
+            return None
+        code = err["code"]
+        if code not in {"invalid_request", "unsupported_media_type", "session_active", "session_claimed",
+                        "unknown_session", "too_many_sessions", "state_unavailable", "onboarding_not_configured",
+                        "forbidden", "audit_incomplete", "not_found", "method_not_allowed"}:
+            return None
+        clean = {"code": code, "message": "The onboarding request could not be completed."}
+        if "session_id" in err:
+            if not valid_session_id(err["session_id"]) or not _number(err.get("expires_at")):
+                return None
+            clean.update(session_id=err["session_id"], expires_at=err["expires_at"])
+        return {"api_version": API_VERSION, "error": clean}
+    if kind == "create":
+        keys = {"api_version", "session_id", "token", "expires_at", "install"}
+        if (status != 201 or set(body) != keys or not valid_session_id(body["session_id"])
+                or not isinstance(body["token"], str) or not re.fullmatch(r"[0-9a-f]{64}", body["token"])
+                or not _number(body["expires_at"]) or not _install(body["install"])
+                or body["token"] in json.dumps(body["install"])):
+            return None
+        return body
+    if kind == "cancel":
+        if (status != 200 or set(body) != {"api_version", "session_id", "state"}
+                or not valid_session_id(body["session_id"]) or body["state"] not in
+                ("cancelled", "expired", "replaced", "failed")):
+            return None
+        return body
+    keys = {"api_version", "session_id", "state", "expires_at", "os", "time_sync", "install",
+            "claim", "enrolled_at", "first_heartbeat_at", "liveness", "failure"}
+    if status != 200 or set(body) != keys or not valid_session_id(body["session_id"]):
+        return None
+    if (body["state"] not in ("issued", "claimed", "enrolled", "reporting", "expired", "cancelled", "replaced", "failed")
+            or not _number(body["expires_at"]) or (body["install"] is not None and not _install(body["install"]))
+            or body["os"] not in ("ubuntu-26.04", "debian-13", "almalinux-10.2", None)
+            or body["time_sync"] not in ("chrony", "existing", None)
+            or (body["enrolled_at"] is not None and not _number(body["enrolled_at"]))
+            or (body["first_heartbeat_at"] is not None and not isinstance(body["first_heartbeat_at"], str))
+            or body["liveness"] not in ("online", "stale", "offline", "never_seen", "unknown", None)):
+        return None
+    claim = body["claim"]
+    if claim is not None and (not isinstance(claim, dict) or set(claim) != {"agent_id", "hostname", "key_fingerprint", "claimed_at"}
+            or not valid_session_id(claim["agent_id"]) or not isinstance(claim["hostname"], str)
+            or len(claim["hostname"]) > 1024 or not isinstance(claim["key_fingerprint"], str)
+            or re.fullmatch(r"[0-9a-f]{16}", claim["key_fingerprint"]) is None or not _number(claim["claimed_at"])):
+        return None
+    failure = body["failure"]
+    if failure is not None and (not isinstance(failure, dict) or set(failure) != {"code", "at"}
+            or not isinstance(failure["code"], str) or not re.fullmatch(r"[a-z_]{1,64}", failure["code"])
+            or not _number(failure["at"])):
+        return None
+    return body
+
+
 def forward(socket_path, target, timeout=UPSTREAM_TIMEOUT, body=None):
     """(status, body) from the operator API for an already checked target:
     a GET, or with `body` (bytes) a POST of application/json. The gateway
@@ -392,7 +503,19 @@ def exchange(socket_path, target, timeout=UPSTREAM_TIMEOUT, body=None):
     # The only POST forwarded is the preview, so its answer has its shape.
     invalid = (502, error_body("upstream_invalid", "The operator API answer is not valid."),
                "invalid")
-    if not 200 <= status <= 599 or not _valid_answer(status, body, preview=method == "POST"):
+    kind = onboarding_route(target)
+    if kind:
+        try:
+            body = _onboarding_answer(status, body, kind)
+        except (TypeError, ValueError, KeyError):
+            body = None
+        if not 200 <= status <= 599 or body is None:
+            return invalid
+        if status < 400 and kind in ("get", "cancel"):
+            expected_id = target[len(ONBOARDING_PATH) + 1:].split("/", 1)[0]
+            if body.get("session_id") != expected_id:
+                return invalid
+    elif not 200 <= status <= 599 or not _valid_answer(status, body, preview=method == "POST"):
         return invalid
     if status == 200 and target == ALERTING_PATH:
         try:
@@ -434,6 +557,18 @@ class PanelGateway:
     def _exchange(self, method, target, headers, read_body):
         """(status, body, Allow value for a 405)."""
         try:
+            kind = onboarding_route(target)
+            if kind in ("create", "cancel"):
+                if "#" in target:
+                    raise Refusal(400, "invalid_request", "Request target is not valid.")
+                path = target.split("?", 1)[0]
+                if kind == "create":
+                    path = ONBOARDING_PATH
+                elif not valid_session_id(path[len(ONBOARDING_PATH) + 1:-len("/cancel")]):
+                    raise Refusal(404, "unknown_session", "Session not found.")
+                length = check_preview(method, target, headers, self.origins, path=path, limit=MAX_ONBOARDING_BYTES)
+                body = read_request_body(read_body, length)
+                return (*forward(self.socket_path, path, self.timeout, body=body), None)
             if is_preview(target):
                 length = check_preview(method, target, headers, self.origins)
                 body = read_request_body(read_body, length)
@@ -448,8 +583,7 @@ class PanelGateway:
         """(status, response headers, body bytes) for one panel request.
         `headers` is a list of (name, value) pairs as received.
         `read_body(n)` returns up to n bytes of the request body; it is
-        called only for an accepted preview POST, never past its
-        Content-Length. A web layer that answers a refused POST without
+        called only for an accepted POST, never past its Content-Length. A web layer that answers a refused POST without
         reading its body should close the connection."""
         grouped = {}
         for name, value in headers or ():

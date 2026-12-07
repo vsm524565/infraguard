@@ -1709,6 +1709,61 @@ ALERTING
 }
 
 
+# Onboarding is off until the owner fills the root-owned configuration.
+# An existing configuration is never overwritten, including on upgrades.
+create_default_onboarding_config() {
+    local source="$MASTER_INSTALL_DIR/master/onboarding.conf.example"
+    local target="$MASTER_CONFIG_DIR/onboarding.conf"
+
+    if [[ -L "$target" || ( -e "$target" && ! -f "$target" ) ]]; then
+        log_error "Unexpected onboarding configuration file type."
+        return 1
+    fi
+    if [[ -f "$target" ]]; then
+        log_info "Onboarding configuration already exists; kept."
+        return 0
+    fi
+    if [[ -L "$source" || ! -f "$source" ]]; then
+        log_error "Missing onboarding configuration template."
+        return 1
+    fi
+    # Exclusive no-follow creation avoids replacing files or following links
+    # in the Master-owned configuration directory. A failed partial template
+    # is left in place, disabled, for inspection rather than deleting a file
+    # that may have been replaced concurrently.
+    python3 - "$source" "$target" <<'PYTHON' || return 1
+import os
+import sys
+source, target = sys.argv[1:]
+try:
+    with open(source, 'rb') as template:
+        data = template.read(8193)
+    if len(data) > 8192:
+        raise OSError('template too large')
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        if os.geteuid() == 0:
+            os.fchown(fd, 0, 0)
+        os.fchmod(fd, 0o644)
+        with os.fdopen(fd, 'wb', closefd=False) as output:
+            output.write(data)
+            output.flush()
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    directory = os.open(os.path.dirname(target), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+except OSError as failure:
+    print('Could not install onboarding configuration:', failure, file=sys.stderr)
+    sys.exit(1)
+PYTHON
+    log_info "Disabled onboarding configuration created; owner provisioning required."
+}
+
+
 create_default_config() {
     # Preserve an existing regular configuration file.
 
@@ -2933,6 +2988,9 @@ main() {
 
     run_step "Creating default configuration" \
         create_default_config || return $?
+
+    run_step "Creating onboarding configuration" \
+        create_default_onboarding_config || return $?
 
     run_step "Configuring receiver TLS" \
         configure_receiver_tls || return $?

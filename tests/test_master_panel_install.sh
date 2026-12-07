@@ -178,7 +178,7 @@ import re, sys
 body = sys.stdin.read()
 # Drop the opt-in blocks: if [[ "$PANEL_ENABLED" ... ]]; then ... fi
 print("|".join(re.findall(r"run_step \"([^\"]+)\"", body)))')"
-expected_default="Resolving the Master state directory|Checking prerequisites|Checking panel prerequisites|Bootstrapping host time synchronization|Creating Master account|Creating directories|Downloading Master package|Validating Master package|Preparing Master installation transaction|Installing Master package|Installing runtime time synchronization|Creating default configuration|Configuring receiver TLS|Creating alerting configuration|Installing Master systemd unit|Setting up the panel|Applying SELinux file labels|Enabling Master service|Enabling fleet liveness timer|Enabling alerting timer|Enabling operator API|Opening the firewall for Agents"
+expected_default="Resolving the Master state directory|Checking prerequisites|Checking panel prerequisites|Bootstrapping host time synchronization|Creating Master account|Creating directories|Downloading Master package|Validating Master package|Preparing Master installation transaction|Installing Master package|Installing runtime time synchronization|Creating default configuration|Creating onboarding configuration|Configuring receiver TLS|Creating alerting configuration|Installing Master systemd unit|Setting up the panel|Applying SELinux file labels|Enabling Master service|Enabling fleet liveness timer|Enabling alerting timer|Enabling operator API|Opening the firewall for Agents"
 check "Step order: panel preflight after prerequisites, setup after the units, before labels and services" \
     test "$default_steps" = "$expected_default"
 check "Both panel steps run only inside --with-panel blocks" bash -c '

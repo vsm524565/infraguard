@@ -27,6 +27,7 @@ domain-monitor/spool.sh
 master/operator_view.py
 master/operator_api.py
 master/operator_onboarding.py
+master/onboarding.conf.example
 master/operator_actions.py
 master/infraguard_operator.py
 

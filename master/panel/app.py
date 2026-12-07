@@ -10,7 +10,7 @@ server-side session. Standard library only.
 Design and threat model: docs/architecture/panel-authenticated-preview.md
 and, for the save, docs/architecture/panel-domain-save.md.
 The gateway (master/panel_gateway.py) is reached only after the session,
-origin and, for the preview, the session CSRF token have been checked.
+and its writes require the panel origin and session CSRF token.
 This module is not packaged or installed yet.
 """
 
@@ -563,7 +563,7 @@ class PanelHandler(BaseHTTPRequestHandler):
         never read (the connection is closed instead)."""
         if session is None:
             return self.json_error(401, "unauthenticated", "Sign in to use the panel.")
-        if panel_gateway.is_preview(self.path) and self.command == "POST":
+        if (panel_gateway.is_preview(self.path) or panel_gateway.onboarding_route(self.path) in ("create", "cancel")) and self.command == "POST":
             if not self.same_origin():
                 return self.json_error(403, "forbidden", "The request did not come from the panel.")
             tokens = self.header_list(CSRF_HEADER)

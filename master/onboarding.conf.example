@@ -1,0 +1,19 @@
+# InfraGuard onboarding is disabled until all fields below are configured.
+# Keep this file root:root 0644 inside the restricted Master configuration
+# directory (0750). It contains only public settings. The operator service
+# can read it without joining the Master group, which can read TLS keys and
+# alerting credentials. Do not put credentials in this file.
+# HTTPS Agent receiver base URL (or URL ending /api/v1/messages).
+AGENT_ENDPOINT=
+# Package server base URL. The bootstrap and archive are verified by hashes.
+AGENT_PACKAGE_URL=
+AGENT_VERSION=
+# Lowercase SHA-256 of the Agent archive and install-agent.sh respectively.
+AGENT_ARCHIVE_SHA256=
+AGENT_BOOTSTRAP_SHA256=
+# Base64 SHA-256 of the Master receiver certificate's public key (SPKI).
+# Verify this pin through a trusted channel before use.
+AGENT_MASTER_PIN_SHA256=
+# Before running the generated command, provision the trusted Master CA
+# certificate on the Agent at /etc/infraguard-bootstrap/master-ca.pem through
+# a trusted channel. Never fetch or trust a CA from an unverified endpoint.

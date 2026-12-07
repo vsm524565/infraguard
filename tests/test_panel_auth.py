@@ -586,6 +586,38 @@ class Preview(PanelCase):
         self.assertEqual(self.upstream.requests, [])
 
 
+
+class OnboardingSecurity(PanelCase):
+    def test_authorized_post_forwards_body_without_cookies_or_csrf(self):
+        token, csrf = self.session()
+        route = '/api/v1/operator/onboarding/sessions'
+        body = b'{"os":"ubuntu-26.04","time_sync":"existing","replace":false}'
+        status, _, _ = self.call('POST', route, body,
+            [('Origin', ORIGIN), ('Sec-Fetch-Site', 'same-origin'), ('Content-Type', 'application/json'),
+             (panel_app.CSRF_HEADER, csrf)], token=token)
+        # The fixture returns a preview-shaped response, so the gateway
+        # refuses the upstream answer after forwarding the valid request.
+        self.assertEqual(status, 502)
+        head, sent = self.upstream.requests[0]
+        self.assertEqual(sent, body)
+        for value in (token, csrf, 'Cookie', panel_app.CSRF_HEADER, 'Origin'):
+            self.assertNotIn(value, head)
+
+    def test_create_and_cancel_require_session_origin_and_csrf_before_body(self):
+        from uuid import uuid4
+        paths = ['/api/v1/operator/onboarding/sessions',
+                 '/api/v1/operator/onboarding/sessions/' + str(uuid4()) + '/cancel']
+        for path in paths:
+            self.refused_without_body([('Origin', ORIGIN)], 401, path)
+            token, csrf = self.session()
+            cookie = ('Cookie', f'{panel_app.COOKIE}={token}')
+            self.refused_without_body([cookie, ('Origin', 'https://evil.example'),
+                                       (panel_app.CSRF_HEADER, csrf)], 403, path)
+            self.refused_without_body([cookie, ('Origin', ORIGIN)], 403, path)
+            self.refused_without_body([cookie, ('Origin', ORIGIN), ('Sec-Fetch-Site', 'same-site'),
+                                       (panel_app.CSRF_HEADER, csrf)], 403, path)
+
+
 class ReadDeadline(PanelCase):
 
     body_deadline = 0.6

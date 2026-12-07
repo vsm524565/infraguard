@@ -108,6 +108,13 @@ class OnboardingTest(unittest.TestCase):
         self.assertIsNone(onboarding.parse_body('application/json', json.dumps(self.data).encode())[1])
         self.assertIsNotNone(onboarding.parse_body('text/plain', b'{}', cancel=True)[1])
 
+    def test_packaged_default_template_is_disabled(self):
+        template = Path(__file__).resolve().parents[1] / 'master/onboarding.conf.example'
+        with patch.object(onboarding, 'CONFIG_PATH', template):
+            status, body = onboarding.create(self.root, 1, self.data)
+        self.assertEqual((status, body['error']['code']), (503, 'onboarding_not_configured'))
+        self.assertFalse((self.root / 'enrollment').exists())
+
     def test_hostile_or_untrusted_configuration_refused(self):
         for field, value in [('AGENT_ENDPOINT', 'http://master.example'), ('AGENT_ENDPOINT', 'https://master.example/wrong'),
                              ('AGENT_PACKAGE_URL', 'https://x/$(touch /tmp/x)'),

@@ -37,6 +37,7 @@ sys.path.insert(0, str(ROOT / "master"))
 sys.path.insert(0, str(ROOT / "tests"))
 
 import operator_api  # noqa: E402
+import operator_onboarding  # noqa: E402
 import operator_fixtures as fx  # noqa: E402
 import operator_view  # noqa: E402
 import panel_gateway  # noqa: E402
@@ -159,6 +160,61 @@ class GatewayTestCase(unittest.TestCase):
     def direct(self, target):
         """The operator API's own answer, for parity."""
         return operator_api.route(operator_view.OperatorView(self.state), target)
+
+
+
+class OnboardingGatewayTests(GatewayTestCase):
+    def test_real_create_get_cancel_and_no_secret_on_reads(self):
+        config = self.root / 'onboarding.conf'
+        config.write_text('AGENT_ENDPOINT=https://master.example:8444\n'
+            'AGENT_PACKAGE_URL=https://packages.example/release\nAGENT_VERSION=0.3.14\n'
+            'AGENT_ARCHIVE_SHA256=' + 'a' * 64 + '\nAGENT_BOOTSTRAP_SHA256=' + 'b' * 64 +
+            '\nAGENT_MASTER_PIN_SHA256=YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE=\n')
+        config.chmod(0o644)
+        (Path(self.state) / 'alerts/audit').mkdir(parents=True, exist_ok=True)
+        origin = 'https://panel.example'
+        self.gateway.origins = frozenset({origin})
+        raw = json.dumps({'os': 'ubuntu-26.04', 'time_sync': 'existing', 'replace': False}).encode()
+        headers = [('Origin', origin), ('Sec-Fetch-Site', 'same-origin'),
+                   ('Content-Type', 'application/json'), ('Content-Length', str(len(raw)))]
+        with patch.object(operator_onboarding, 'CONFIG_PATH', config), \
+             patch.object(operator_onboarding, 'CONFIG_OWNER_UID', os.getuid()):
+            status, response_headers, data = self.gateway.handle('POST', panel_gateway.ONBOARDING_PATH,
+                                                                  headers, read_body=lambda n: raw[:n])
+            self.assertEqual(status, 201, data)
+            self.assertEqual(dict(response_headers)['Cache-Control'], 'no-store')
+            created = json.loads(data)
+            token, sid = created['token'], created['session_id']
+            status, _, data = self.gateway.handle('GET', panel_gateway.ONBOARDING_PATH + '/' + sid)
+            self.assertEqual(status, 200, data)
+            self.assertNotIn(token.encode(), data)
+            status, _, data = self.gateway.handle('POST', panel_gateway.ONBOARDING_PATH + '/' + sid + '/cancel',
+                [('Origin', origin), ('Content-Type', 'application/json'), ('Content-Length', '2')],
+                read_body=lambda n: b'{}'[:n])
+            self.assertEqual(status, 200, data)
+            self.assertNotIn(token.encode(), data)
+
+    def test_onboarding_rejects_invalid_paths_headers_and_oversize_before_read(self):
+        self.gateway.origins = frozenset({'https://panel.example'})
+        reads = []
+        good = [('Origin', 'https://panel.example'), ('Content-Type', 'application/json'), ('Content-Length', '2')]
+        for path, headers in [(panel_gateway.ONBOARDING_PATH + '?x=1', good),
+                              (panel_gateway.ONBOARDING_PATH + '#fragment', good),
+                              (panel_gateway.ONBOARDING_PATH, [('Origin', 'https://evil'), *good[1:]]),
+                              (panel_gateway.ONBOARDING_PATH, [*good[:-1], ('Content-Length', '1025')]),
+                              (panel_gateway.ONBOARDING_PATH + '/invalid/cancel', good)]:
+            with self.subTest(path=path, headers=headers):
+                status, _, _ = self.gateway.handle('POST', path, headers, lambda n: reads.append(n) or b'{}')
+                self.assertGreaterEqual(status, 400)
+        self.assertEqual(reads, [])
+
+    def test_onboarding_response_rejects_secret_fields_and_bad_shapes(self):
+        sid = str(__import__('uuid').uuid4())
+        body = {'api_version': '1', 'session_id': sid, 'state': 'cancelled', 'token': 'should-not-leak'}
+        self.assertIsNone(panel_gateway._onboarding_answer(200, body, 'cancel'))
+        self.assertIsNone(panel_gateway._onboarding_answer(201, {'api_version': '1', 'token': 'x'}, 'create'))
+        error = {'api_version': '1', 'error': {'code': 'session_active', 'message': 'secret should not leak'}}
+        self.assertNotIn('secret', json.dumps(panel_gateway._onboarding_answer(409, error, 'create')))
 
 
 class Routes(GatewayTestCase):

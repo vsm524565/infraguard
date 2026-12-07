@@ -557,8 +557,12 @@ the Agent ID, hostname, and key fingerprint shown by the installer and session
 before trusting the enrollment. Session progress and current fleet liveness are
 separate. Enrollment requires TLS, including when a migration HTTP listener is on.
 
-Root must provision `/etc/infraguard-master/onboarding.conf` as a regular,
-root-owned file that is not group- or world-writable. It contains exactly
+The installer creates `/etc/infraguard-master/onboarding.conf` with disabled
+settings and preserves existing files on upgrade. Keep this public configuration
+as a regular file owned by `root:root` with mode `0644` in the Master configuration
+directory (mode `0750`). This lets the operator service read the settings without
+joining the Master group, which can read the receiver TLS key and alerting credentials.
+The operator service uses this default configuration path for onboarding. The file contains exactly
 `AGENT_ENDPOINT` (HTTPS), `AGENT_PACKAGE_URL`, `AGENT_VERSION`,
 `AGENT_ARCHIVE_SHA256`, `AGENT_BOOTSTRAP_SHA256`, and `AGENT_MASTER_PIN_SHA256`,
 one `KEY=value` per line. The pin is the base64-encoded SHA-256 of the Master
