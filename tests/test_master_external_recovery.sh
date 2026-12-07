@@ -26,6 +26,8 @@ MASTER_OPERATOR_SERVICE_UNIT="$TEST_ROOT/systemd/operator.service"
 MASTER_OPERATOR_COMMAND="$TEST_ROOT/bin/infraguard-operator"
 # Written only for a custom state directory (acknowledge slice).
 MASTER_OPERATOR_STATE_DROPIN="$TEST_ROOT/systemd/operator.service.d/state-paths.conf"
+# master.conf and the receiver TLS pair are in the backup list too (agent-tls).
+MASTER_CONFIG_DIR="$TEST_ROOT/etc-master"
 
 EXTERNAL_BACKUP_DIR=""
 EXTERNAL_BACKUP_READY="false"

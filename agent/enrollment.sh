@@ -11,6 +11,7 @@ ENROLLMENT_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 source "$ENROLLMENT_SCRIPT_DIR/identity.sh"
 source "$ENROLLMENT_SCRIPT_DIR/../protocol/messages.sh"
+source "$ENROLLMENT_SCRIPT_DIR/../transport/http.sh"
 
 AGENT_CONFIG_DIR="${INFRAGUARD_CONFIG_DIR:-/etc/infraguard}"
 
@@ -46,4 +47,35 @@ format_agent_enrollment_request() {
     create_agent_enrollment_request "$1" "$2"
 
     format_message_json
+}
+
+# The enrollment URL on the same origin as the configured message
+# endpoint (scheme, host and port unchanged, so the same TLS policy
+# applies): .../api/v1/messages -> .../api/v1/enroll.
+enrollment_endpoint_from_master_endpoint() {
+    local endpoint="$1"
+
+    [[ "$endpoint" =~ ^(https?://[^/?#]+)/api/v1/messages$ ]] || {
+        echo "ERROR: Unsupported Master endpoint for enrollment." >&2
+        return 1
+    }
+
+    printf '%s/api/v1/enroll\n' "${BASH_REMATCH[1]}"
+}
+
+# Send an enrollment request through the shared transport (same
+# connection policy as every other Agent message). The token reaches
+# curl only inside the request body on standard input.
+send_agent_enrollment_request() {
+
+    local endpoint="$1"
+    local enrollment_token="$2"
+    local timestamp="$3"
+    local enroll_endpoint
+    local message
+
+    enroll_endpoint="$(enrollment_endpoint_from_master_endpoint "$endpoint")" || return 1
+    message="$(format_agent_enrollment_request "$enrollment_token" "$timestamp")" || return 1
+
+    send_message_http "$enroll_endpoint" "$message"
 }

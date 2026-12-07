@@ -32,6 +32,21 @@ AGENT_SERVICES="${INFRAGUARD_SERVICES:-}"
 # agent.conf as TIME_SYNC_MODE so an upgrade keeps the same choice.
 AGENT_TIME_SYNC_MODE="${INFRAGUARD_TIME_SYNC:-}"
 
+# Master transport trust (docs/architecture/agent-tls.md). The trusted
+# Master certificate is a local file the owner provisioned on this
+# server, never downloaded. Pins (base64 SHA-256 of the Master
+# certificate's public key, SPKI; one or two, comma-separated) are
+# required for https://; "none" removes them (http:// endpoints only).
+# Both, and the plain HTTP permission, are kept by upgrades that do not
+# set them again. The directory is root-owned and outside the
+# Agent-owned /etc/infraguard, so the Agent account cannot replace it.
+MASTER_CA_SOURCE="${INFRAGUARD_MASTER_CA_FILE:-}"
+MASTER_PIN_OPTION="${INFRAGUARD_MASTER_PIN_SHA256:-}"
+ALLOW_PLAIN_HTTP_OPTION="${INFRAGUARD_ALLOW_PLAIN_HTTP:-}"
+AGENT_TLS_DIR="/etc/infraguard-tls"
+AGENT_TLS_POLICY="$AGENT_TLS_DIR/master-tls.conf"
+AGENT_TLS_CA="$AGENT_TLS_DIR/master-ca.pem"
+
 INSTALL_LOG="$AGENT_LOG_DIR/install.log"
 
 CURRENT_STEP=""
@@ -74,6 +89,8 @@ ROLLBACK_SUCCEEDED="false"
 
 RECOVERY_FILES=(
     "/etc/infraguard/agent.conf"
+    "/etc/infraguard-tls/master-tls.conf"
+    "/etc/infraguard-tls/master-ca.pem"
     "/etc/systemd/system/infraguard-agent.service"
     "/usr/local/lib/infraguard-time-sync/time_sync.sh"
     "/etc/systemd/system/infraguard-time-sync.service"
@@ -1456,6 +1473,183 @@ configure_runtime() {
     log_info "Agent runtime configuration prepared."
 }
 
+# Check an owner-provided PEM file of one to four certificates: a local
+# regular file, certificates only (no private key), none expired.
+validate_master_ca_source() {
+    local source="$1"
+    local count
+    local work
+    local cert
+
+    if [[ "$source" == *://* ]]; then
+        log_error "INFRAGUARD_MASTER_CA_FILE must be a local file provisioned by the owner, not a URL."
+        return 1
+    fi
+
+    if [[ ! -f "$source" || -L "$source" || ! -r "$source" ]]; then
+        log_error "INFRAGUARD_MASTER_CA_FILE is not a readable regular file: $source"
+        return 1
+    fi
+
+    if (( $(stat -c '%s' -- "$source") > 65536 )); then
+        log_error "INFRAGUARD_MASTER_CA_FILE is larger than 64 KiB."
+        return 1
+    fi
+
+    if grep -q 'PRIVATE KEY' -- "$source"; then
+        log_error "INFRAGUARD_MASTER_CA_FILE contains a private key; provide only the certificate."
+        return 1
+    fi
+
+    count="$(grep -c '^-----BEGIN CERTIFICATE-----$' -- "$source")" || count=0
+
+    if (( count < 1 || count > 4 )); then
+        log_error "INFRAGUARD_MASTER_CA_FILE must hold one to four PEM certificates (found $count)."
+        return 1
+    fi
+
+    work="$(mktemp -d)" || return 1
+
+    awk -v dir="$work" '
+        /^-----BEGIN CERTIFICATE-----$/ { n++; out = dir "/cert" n ".pem" }
+        out { print > out }
+        /^-----END CERTIFICATE-----$/ { close(out); out = "" }
+    ' "$source" || { rm -rf -- "$work"; return 1; }
+
+    for cert in "$work"/cert*.pem; do
+        if ! openssl x509 -in "$cert" -noout >/dev/null 2>&1; then
+            rm -rf -- "$work"
+            log_error "INFRAGUARD_MASTER_CA_FILE holds a certificate that cannot be read."
+            return 1
+        fi
+
+        if ! openssl x509 -in "$cert" -noout -checkend 0 >/dev/null 2>&1; then
+            rm -rf -- "$work"
+            log_error "INFRAGUARD_MASTER_CA_FILE holds an expired certificate."
+            return 1
+        fi
+
+        log_info "Trusted Master certificate: $(openssl x509 -in "$cert" -noout -subject -enddate -fingerprint -sha256 2>/dev/null | tr '\n' ' ')"
+    done
+
+    rm -rf -- "$work"
+}
+
+# Write FILE atomically from standard input, root:infraguard 0640.
+write_trust_file() {
+    local target="$1"
+    local temp
+
+    temp="$(mktemp "$AGENT_TLS_DIR/.tmp.XXXXXX")" || return 1
+
+    if ! cat > "$temp" ||
+       ! chown root:"$AGENT_GROUP" -- "$temp" ||
+       ! chmod 0640 -- "$temp" ||
+       ! mv -f -T -- "$temp" "$target"; then
+        rm -f -- "$temp"
+        return 1
+    fi
+}
+
+# Provision the Master transport trust read by transport/http.sh:
+# $AGENT_TLS_POLICY (ALLOW_PLAIN_HTTP, PIN_SHA256) and $AGENT_TLS_CA.
+# Root-owned, readable by the Agent group, never writable by the Agent.
+configure_transport_trust() {
+    local config_file="$AGENT_CONFIG_DIR/agent.conf"
+    local endpoint
+    local allow_http=""
+    local pins=""
+    local line
+
+    endpoint="$(sed -n 's/^MASTER_ENDPOINT=//p' "$config_file" | tail -n 1)"
+
+    if [[ -L "$AGENT_TLS_DIR" || ( -e "$AGENT_TLS_DIR" && ! -d "$AGENT_TLS_DIR" ) ]]; then
+        log_error "$AGENT_TLS_DIR is not a directory."
+        return 1
+    fi
+
+    install -d -o root -g "$AGENT_GROUP" -m 0750 "$AGENT_TLS_DIR" || return 1
+
+    for line in "$AGENT_TLS_POLICY" "$AGENT_TLS_CA"; do
+        if [[ -L "$line" || ( -e "$line" && ! -f "$line" ) ]]; then
+            log_error "$line is not a regular file."
+            return 1
+        fi
+    done
+
+    if [[ -f "$AGENT_TLS_POLICY" ]]; then
+        allow_http="$(sed -n 's/^ALLOW_PLAIN_HTTP=//p' "$AGENT_TLS_POLICY" | tail -n 1)"
+        pins="$(sed -n 's/^PIN_SHA256=//p' "$AGENT_TLS_POLICY" | tail -n 1)"
+    fi
+
+    case "$ALLOW_PLAIN_HTTP_OPTION" in
+        "")
+            if [[ "$endpoint" == https://* ]]; then
+                # Moving to HTTPS withdraws the plain HTTP permission.
+                allow_http="no"
+            elif [[ -z "$allow_http" && "$endpoint" == http://* &&
+                    "$AGENT_SOFTWARE_WAS_PRESENT" == "true" ]]; then
+                # An existing installation from before TLS: keep it
+                # working, and say so. Migration: docs/architecture/agent-tls.md.
+                allow_http="yes"
+                log_info "WARNING: Existing plain HTTP Master endpoint kept (ALLOW_PLAIN_HTTP=yes). Move to HTTPS: docs/architecture/agent-tls.md."
+            fi
+            ;;
+        yes|no)
+            allow_http="$ALLOW_PLAIN_HTTP_OPTION"
+            ;;
+        *)
+            log_error "INFRAGUARD_ALLOW_PLAIN_HTTP must be yes or no."
+            return 1
+            ;;
+    esac
+
+    allow_http="${allow_http:-no}"
+
+    if [[ "$endpoint" == http://* && "$allow_http" != yes ]]; then
+        log_error "Plain HTTP to the Master needs INFRAGUARD_ALLOW_PLAIN_HTTP=yes (lab or migration only); otherwise use an https:// endpoint with INFRAGUARD_MASTER_CA_FILE."
+        return 1
+    fi
+
+    case "$MASTER_PIN_OPTION" in
+        "")
+            ;;
+        none)
+            pins=""
+            ;;
+        *)
+            if ! [[ "$MASTER_PIN_OPTION" =~ ^[A-Za-z0-9+/]{43}=(,[A-Za-z0-9+/]{43}=)?$ ]]; then
+                log_error "INFRAGUARD_MASTER_PIN_SHA256 must be one or two base64 SHA-256 values separated by a comma."
+                return 1
+            fi
+            pins="$MASTER_PIN_OPTION"
+            ;;
+    esac
+
+    if [[ -n "$MASTER_CA_SOURCE" ]]; then
+        validate_master_ca_source "$MASTER_CA_SOURCE" || return 1
+        write_trust_file "$AGENT_TLS_CA" < "$MASTER_CA_SOURCE" || return 1
+    fi
+
+    if [[ "$endpoint" == https://* && ! -f "$AGENT_TLS_CA" ]]; then
+        log_error "An https:// Master endpoint needs the Master certificate: set INFRAGUARD_MASTER_CA_FILE to a local copy provisioned by the owner."
+        return 1
+    fi
+
+    if [[ "$endpoint" == https://* && -z "$pins" ]]; then
+        log_error "An https:// Master endpoint needs INFRAGUARD_MASTER_PIN_SHA256: the base64 SHA-256 of the Master certificate's public key (docs/architecture/agent-tls.md)."
+        return 1
+    fi
+
+    {
+        printf 'ALLOW_PLAIN_HTTP=%s\n' "$allow_http"
+        [[ -n "$pins" ]] && printf 'PIN_SHA256=%s\n' "$pins"
+        true
+    } | write_trust_file "$AGENT_TLS_POLICY" || return 1
+
+    log_info "Master transport: ${endpoint%%://*}$( [[ -n "$pins" ]] && echo ", public key pinned"); plain HTTP allowed: $allow_http."
+}
+
 # Install the Agent systemd service definition.
 install_systemd_unit() {
     local unit_source="$AGENT_INSTALL_DIR/systemd/infraguard-agent.service"
@@ -1760,6 +1954,10 @@ main() {
     run_step "Initializing Agent" initialize_agent || return $?
 
     run_step "Configuring Agent runtime" configure_runtime || return $?
+
+    run_step \
+        "Configuring Master transport trust" \
+        configure_transport_trust || return $?
 
     run_step \
         "Installing Agent systemd unit" \

@@ -180,6 +180,22 @@ initialize_runtime() {
     log_runtime "INFO" "Heartbeat interval: ${AGENT_RUNTIME_INTERVAL}s"
     log_runtime "INFO" "Diagnostic interval: ${AGENT_DIAGNOSTIC_INTERVAL}s"
     log_runtime "INFO" "Master endpoint: $INFRAGUARD_MASTER_ENDPOINT"
+
+    # The transport enforces the policy on every send; this only reports
+    # it once. A policy problem is not fatal here: nothing is sent and
+    # results are kept until the trust files are fixed.
+    if load_transport_policy "$INFRAGUARD_MASTER_ENDPOINT"; then
+        case "$INFRAGUARD_MASTER_ENDPOINT" in
+            https://*)
+                log_runtime "INFO" "Master transport: HTTPS, trusted certificate from $(dirname -- "$AGENT_TLS_POLICY_FILE")/master-ca.pem$( [[ " ${TRANSPORT_CURL_ARGS[*]} " == *" --pinnedpubkey "* ]] && echo ", public key pinned")."
+                ;;
+            *)
+                log_runtime "WARN" "Master transport: plain HTTP (ALLOW_PLAIN_HTTP=yes, lab or migration only)."
+                ;;
+        esac
+    else
+        log_runtime "ERROR" "$TRANSPORT_LAST_ERROR Nothing is sent to the Master until this is fixed."
+    fi
     log_runtime "INFO" "Log level: $AGENT_LOG_LEVEL"
 }
 

@@ -2,6 +2,7 @@ core/diagnostics.sh
 master/enrollment.sh
 master/registry.sh
 master/receiver.py
+master/tls_config.py
 master/diagnostic_storage.py
 master/verification.sh
 master/fleet_liveness.sh

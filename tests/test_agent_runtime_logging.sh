@@ -43,7 +43,19 @@ load_functions() {
     done
 }
 
-load_functions transport/http.sh send_message_http
+# Connection policy for these tests (transport/http.sh): plain HTTP to the
+# mock Master is allowed explicitly (ALLOW_PLAIN_HTTP=yes), as on a lab Agent.
+TLS_POLICY_DIR="$WORK/tls-policy"
+mkdir -p "$TLS_POLICY_DIR"
+printf 'ALLOW_PLAIN_HTTP=yes\n' > "$TLS_POLICY_DIR/master-tls.conf"
+chmod 0750 "$TLS_POLICY_DIR"
+chmod 0640 "$TLS_POLICY_DIR/master-tls.conf"
+source "$ROOT/transport/http.sh"
+# The transport fixes its trust paths when sourced; point them at this
+# test-owned policy (owner = the test user, trust root = its directory).
+AGENT_TLS_POLICY_FILE="$TLS_POLICY_DIR/master-tls.conf"
+AGENT_TLS_TRUSTED_UID="$(id -u)"
+AGENT_TLS_TRUST_ROOT="$TLS_POLICY_DIR"
 
 load_functions agent/runtime.sh \
     log_level_rank \

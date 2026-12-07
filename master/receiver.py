@@ -3,9 +3,12 @@
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from diagnostic_storage import DiagnosticStorage, SequenceRejected
 import domain_bridge
+import tls_config
 from pathlib import Path
 import json
 import os
+import selectors
+import sys
 import time
 import base64
 import calendar
@@ -1285,16 +1288,53 @@ class InfraGuardHandler(BaseHTTPRequestHandler):
         )
 
 
+def build_servers():
+    """The receiver's listeners (tls_config.plan_listeners); raises
+    tls_config.TLSConfigError when the configuration is refused."""
+    listeners = tls_config.plan_listeners(
+        tls_config.settings(MASTER_CONFIG), MASTER_PORT)
+    servers = []
+
+    try:
+        for scheme, port, context, summary in listeners:
+            if context is None:
+                server = HTTPServer((MASTER_BIND_ADDRESS, port), InfraGuardHandler)
+                note = "plain HTTP: lab or migration only (MASTER_PLAIN_HTTP=yes)"
+            else:
+                server = tls_config.TLSHTTPServer(
+                    (MASTER_BIND_ADDRESS, port), InfraGuardHandler, context)
+                note = ("TLS 1.2+, certificate names "
+                        f"{', '.join(summary['names'])}, valid until {summary['not_after']}")
+            servers.append(server)
+            print(f"InfraGuard Master listening on {scheme}://{MASTER_BIND_ADDRESS}:{port} ({note})",
+                  flush=True)
+    except OSError:
+        for server in servers:
+            server.server_close()
+        raise
+
+    return servers
+
+
+def serve(servers):
+    """Serve every listener from one thread, one request at a time, as
+    before: the receiver's handlers assume they never run concurrently."""
+    with selectors.DefaultSelector() as selector:
+        for server in servers:
+            server.timeout = 0
+            selector.register(server, selectors.EVENT_READ)
+
+        while True:
+            for key, _ in selector.select():
+                key.fileobj.handle_request()
+
+
 if __name__ == "__main__":
 
-    server = HTTPServer(
-        (MASTER_BIND_ADDRESS, MASTER_PORT),
-        InfraGuardHandler,
-    )
+    try:
+        listening = build_servers()
+    except tls_config.TLSConfigError as error:
+        print(f"ERROR: {error}", file=sys.stderr, flush=True)
+        sys.exit(2)
 
-    print(
-        "InfraGuard Master listening "
-        f"on {MASTER_BIND_ADDRESS}:{MASTER_PORT}"
-    )
-
-    server.serve_forever()
+    serve(listening)

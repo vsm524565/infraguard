@@ -11,6 +11,20 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 passed=0
 failed=0
 
+# Connection policy for these tests (transport/http.sh): plain HTTP to the
+# mock Master is allowed explicitly (ALLOW_PLAIN_HTTP=yes), as on a lab Agent.
+TLS_POLICY_DIR="$(mktemp -d)"
+trap 'rm -rf -- "$TLS_POLICY_DIR"' EXIT
+printf 'ALLOW_PLAIN_HTTP=yes\n' > "$TLS_POLICY_DIR/master-tls.conf"
+chmod 0750 "$TLS_POLICY_DIR"
+chmod 0640 "$TLS_POLICY_DIR/master-tls.conf"
+source "$ROOT/transport/http.sh"
+# The transport fixes its trust paths when sourced; point them at this
+# test-owned policy (owner = the test user, trust root = its directory).
+AGENT_TLS_POLICY_FILE="$TLS_POLICY_DIR/master-tls.conf"
+AGENT_TLS_TRUSTED_UID="$(id -u)"
+AGENT_TLS_TRUST_ROOT="$TLS_POLICY_DIR"
+
 # Load one real function without executing a script's main().
 load_function() {
     local file="$1"

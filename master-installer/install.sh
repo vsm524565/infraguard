@@ -51,6 +51,16 @@ TIME_SYNC_INSTALL_DIR="/usr/local/lib/infraguard-time-sync"
 # upgrade keeps the same choice.
 MASTER_TIME_SYNC_MODE="${INFRAGUARD_TIME_SYNC:-}"
 
+# Agent-to-Master TLS (docs/architecture/agent-tls.md). The certificate
+# and key are local files the owner provisioned on this host; they are
+# copied to $MASTER_CONFIG_DIR/tls. Plain HTTP is an explicit lab or
+# migration setting. Each value is kept by upgrades that do not set it.
+MASTER_TLS_CERT_SOURCE="${INFRAGUARD_MASTER_TLS_CERT:-}"
+MASTER_TLS_KEY_SOURCE="${INFRAGUARD_MASTER_TLS_KEY:-}"
+MASTER_TLS_PORT_OPTION="${INFRAGUARD_MASTER_TLS_PORT:-}"
+MASTER_PLAIN_HTTP_OPTION="${INFRAGUARD_MASTER_PLAIN_HTTP:-}"
+MASTER_TLS_DIR="$MASTER_CONFIG_DIR/tls"
+
 TEMP_DIR=""
 STAGING_DIR=""
 BACKUP_DIR=""
@@ -222,6 +232,9 @@ backup_external_runtime() {
         "$MASTER_OPERATOR_SERVICE_UNIT"
         "$MASTER_OPERATOR_COMMAND"
         "$MASTER_OPERATOR_STATE_DROPIN"
+        "$MASTER_CONFIG_DIR/master.conf"
+        "$MASTER_CONFIG_DIR/tls/receiver.crt"
+        "$MASTER_CONFIG_DIR/tls/receiver.key"
     )
 
     local file
@@ -286,6 +299,9 @@ restore_external_runtime() {
         "$MASTER_OPERATOR_SERVICE_UNIT"
         "$MASTER_OPERATOR_COMMAND"
         "$MASTER_OPERATOR_STATE_DROPIN"
+        "$MASTER_CONFIG_DIR/master.conf"
+        "$MASTER_CONFIG_DIR/tls/receiver.crt"
+        "$MASTER_CONFIG_DIR/tls/receiver.key"
     )
 
     local file
@@ -1733,6 +1749,165 @@ EOF
 }
 
 
+# Set KEY=VALUE in master.conf in place (owner, mode and SELinux label
+# kept), replacing any earlier KEY line.
+set_master_conf_value() {
+    local config_file="$1"
+    local key="$2"
+    local value="$3"
+    local staged
+    local rc
+
+    grep -qx "$key=$value" "$config_file" && return 0
+
+    staged="$(mktemp)" || return 1
+    grep -v "^$key=" "$config_file" > "$staged"
+    rc=$?
+
+    if (( rc > 1 )) || ! printf '%s=%s\n' "$key" "$value" >> "$staged" ||
+       ! cat "$staged" > "$config_file"; then
+        rm -f -- "$staged"
+        log_error "Failed to update $key in Master configuration."
+        return 1
+    fi
+
+    rm -f -- "$staged"
+}
+
+# Copy SOURCE to TARGET atomically, root:$MASTER_GROUP with MODE.
+install_tls_file() {
+    local source="$1"
+    local target="$2"
+    local mode="$3"
+    local temp
+
+    temp="$(mktemp "$MASTER_TLS_DIR/.tmp.XXXXXX")" || return 1
+
+    if ! cat -- "$source" > "$temp" ||
+       ! chown "root:$MASTER_GROUP" -- "$temp" ||
+       ! chmod "$mode" -- "$temp" ||
+       ! mv -f -T -- "$temp" "$target"; then
+        rm -f -- "$temp"
+        return 1
+    fi
+}
+
+# Receiver TLS and the plain HTTP setting, read by master/tls_config.py.
+# Never prints key material.
+configure_receiver_tls() {
+    local config_file="$MASTER_CONFIG_DIR/master.conf"
+    local plain
+    local cert_set
+    local port
+    local http_port
+    local source
+
+    if [[ -n "$MASTER_TLS_CERT_SOURCE" && -z "$MASTER_TLS_KEY_SOURCE" ]] ||
+       [[ -z "$MASTER_TLS_CERT_SOURCE" && -n "$MASTER_TLS_KEY_SOURCE" ]]; then
+        log_error "INFRAGUARD_MASTER_TLS_CERT and INFRAGUARD_MASTER_TLS_KEY must be given together."
+        return 1
+    fi
+
+    if [[ -n "$MASTER_TLS_CERT_SOURCE" ]]; then
+        for source in "$MASTER_TLS_CERT_SOURCE" "$MASTER_TLS_KEY_SOURCE"; do
+            if [[ "$source" == *://* || ! -f "$source" || -L "$source" || ! -r "$source" ]]; then
+                log_error "The TLS certificate and key must be local regular files provisioned by the owner: $source"
+                return 1
+            fi
+        done
+
+        if ! openssl x509 -in "$MASTER_TLS_CERT_SOURCE" -noout >/dev/null 2>&1; then
+            log_error "INFRAGUARD_MASTER_TLS_CERT is not a PEM certificate."
+            return 1
+        fi
+
+        if ! openssl x509 -in "$MASTER_TLS_CERT_SOURCE" -noout -checkend 0 >/dev/null 2>&1; then
+            log_error "INFRAGUARD_MASTER_TLS_CERT has expired."
+            return 1
+        fi
+
+        if ! openssl x509 -in "$MASTER_TLS_CERT_SOURCE" -noout -ext subjectAltName 2>/dev/null |
+                grep -Eq '(DNS|IP Address):'; then
+            log_error "INFRAGUARD_MASTER_TLS_CERT has no subjectAltName; Agents check the host name against it."
+            return 1
+        fi
+
+        if ! openssl pkey -in "$MASTER_TLS_KEY_SOURCE" -noout >/dev/null 2>&1 ||
+           [[ "$(openssl x509 -in "$MASTER_TLS_CERT_SOURCE" -noout -pubkey 2>/dev/null | sha256sum)" != \
+              "$(openssl pkey -in "$MASTER_TLS_KEY_SOURCE" -pubout 2>/dev/null | sha256sum)" ]]; then
+            log_error "INFRAGUARD_MASTER_TLS_KEY is not the private key of INFRAGUARD_MASTER_TLS_CERT."
+            return 1
+        fi
+
+        if [[ -L "$MASTER_TLS_DIR" || ( -e "$MASTER_TLS_DIR" && ! -d "$MASTER_TLS_DIR" ) ]]; then
+            log_error "$MASTER_TLS_DIR is not a directory."
+            return 1
+        fi
+
+        install -d -o root -g "$MASTER_GROUP" -m 0750 "$MASTER_TLS_DIR" || return 1
+        install_tls_file "$MASTER_TLS_CERT_SOURCE" "$MASTER_TLS_DIR/receiver.crt" 0644 || return 1
+        install_tls_file "$MASTER_TLS_KEY_SOURCE" "$MASTER_TLS_DIR/receiver.key" 0640 || return 1
+        set_master_conf_value "$config_file" MASTER_TLS_CERT_FILE "$MASTER_TLS_DIR/receiver.crt" || return 1
+        set_master_conf_value "$config_file" MASTER_TLS_KEY_FILE "$MASTER_TLS_DIR/receiver.key" || return 1
+
+        log_info "Receiver certificate: $(openssl x509 -in "$MASTER_TLS_CERT_SOURCE" -noout -subject -enddate -fingerprint -sha256 2>/dev/null | tr '\n' ' ')"
+    fi
+
+    cert_set="$(sed -n 's/^MASTER_TLS_CERT_FILE=//p' "$config_file" | tail -n 1)"
+
+    if [[ -n "$MASTER_TLS_PORT_OPTION" ]]; then
+        if [[ ! "$MASTER_TLS_PORT_OPTION" =~ ^[0-9]{1,5}$ ]] ||
+           (( MASTER_TLS_PORT_OPTION < 1 || MASTER_TLS_PORT_OPTION > 65535 )); then
+            log_error "INFRAGUARD_MASTER_TLS_PORT must be a port number."
+            return 1
+        fi
+        set_master_conf_value "$config_file" MASTER_TLS_PORT "$MASTER_TLS_PORT_OPTION" || return 1
+    elif [[ -n "$cert_set" ]] && ! grep -q '^MASTER_TLS_PORT=' "$config_file"; then
+        set_master_conf_value "$config_file" MASTER_TLS_PORT 8444 || return 1
+    fi
+
+    plain="$(sed -n 's/^MASTER_PLAIN_HTTP=//p' "$config_file" | tail -n 1)"
+
+    case "$MASTER_PLAIN_HTTP_OPTION" in
+        "")
+            if [[ -z "$plain" ]]; then
+                if [[ "$MASTER_CONFIG_WAS_PRESENT" == "true" && -z "$cert_set" ]]; then
+                    # A Master from before TLS: keep its Agents connected.
+                    plain="yes"
+                    log_info "WARNING: Existing plain HTTP receiver kept (MASTER_PLAIN_HTTP=yes). Enable TLS and migrate: docs/architecture/agent-tls.md."
+                else
+                    plain="no"
+                fi
+            fi
+            ;;
+        yes|no)
+            plain="$MASTER_PLAIN_HTTP_OPTION"
+            ;;
+        *)
+            log_error "INFRAGUARD_MASTER_PLAIN_HTTP must be yes or no."
+            return 1
+            ;;
+    esac
+
+    if [[ "$plain" != yes && -z "$cert_set" ]]; then
+        log_error "The receiver needs TLS (INFRAGUARD_MASTER_TLS_CERT and INFRAGUARD_MASTER_TLS_KEY) or, for a lab or a migration, INFRAGUARD_MASTER_PLAIN_HTTP=yes."
+        return 1
+    fi
+
+    port="$(sed -n 's/^MASTER_TLS_PORT=//p' "$config_file" | tail -n 1)"
+    http_port="$(sed -n 's/^MASTER_PORT=//p' "$config_file" | tail -n 1)"
+
+    if [[ -n "$cert_set" && "$plain" == yes && "${port:-8444}" == "${http_port:-8080}" ]]; then
+        log_error "MASTER_TLS_PORT must differ from MASTER_PORT while plain HTTP is on."
+        return 1
+    fi
+
+    set_master_conf_value "$config_file" MASTER_PLAIN_HTTP "$plain" || return 1
+
+    log_info "Receiver: TLS $( [[ -n "$cert_set" ]] && echo "on port ${port:-8444}" || echo off); plain HTTP: $plain."
+}
+
+
 install_systemd_unit() {
 
     local unit_source="$MASTER_INSTALL_DIR/systemd/infraguard-master.service"
@@ -2311,20 +2486,36 @@ offer_alert_setup() {
 }
 
 
-# Ports Agents connect to: MASTER_PORT from master.conf (8080 by
-# default). A list, so the HTTPS port joins it later.
+# Ports Agents connect to: MASTER_PORT (8080 by default) while plain
+# HTTP is on, and MASTER_TLS_PORT (8444 by default) when TLS is set up.
+# A configuration from before TLS (neither key) keeps MASTER_PORT.
 master_firewall_ports() {
-    local port
+    local config="$MASTER_CONFIG_DIR/master.conf"
+    local port tls_port plain cert
 
-    port="$(sed -n 's/^MASTER_PORT=//p' "$MASTER_CONFIG_DIR/master.conf" 2>/dev/null | tail -n 1)"
+    port="$(sed -n 's/^MASTER_PORT=//p' "$config" 2>/dev/null | tail -n 1)"
     port="${port:-8080}"
+    plain="$(sed -n 's/^MASTER_PLAIN_HTTP=//p' "$config" 2>/dev/null | tail -n 1)"
+    cert="$(sed -n 's/^MASTER_TLS_CERT_FILE=//p' "$config" 2>/dev/null | tail -n 1)"
+    tls_port="$(sed -n 's/^MASTER_TLS_PORT=//p' "$config" 2>/dev/null | tail -n 1)"
+    tls_port="${tls_port:-8444}"
 
     if [[ ! "$port" =~ ^[0-9]{1,5}$ ]] || (( port < 1 || port > 65535 )); then
         log_error "MASTER_PORT in master.conf is not a port number: $port"
         return 1
     fi
 
-    printf '%s/tcp\n' "$port"
+    if [[ -n "$cert" ]]; then
+        if [[ ! "$tls_port" =~ ^[0-9]{1,5}$ ]] || (( tls_port < 1 || tls_port > 65535 )); then
+            log_error "MASTER_TLS_PORT in master.conf is not a port number: $tls_port"
+            return 1
+        fi
+        printf '%s/tcp\n' "$tls_port"
+    fi
+
+    if [[ "$plain" == yes || -z "$cert" ]]; then
+        printf '%s/tcp\n' "$port"
+    fi
 }
 
 
@@ -2739,6 +2930,9 @@ main() {
 
     run_step "Creating default configuration" \
         create_default_config || return $?
+
+    run_step "Configuring receiver TLS" \
+        configure_receiver_tls || return $?
 
     run_step "Creating alerting configuration" \
         create_default_alerting_config || return $?

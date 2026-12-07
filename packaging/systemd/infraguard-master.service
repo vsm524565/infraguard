@@ -19,6 +19,9 @@ ExecStart=/usr/bin/python3 /usr/local/lib/infraguard-master/master/receiver.py
 
 Restart=on-failure
 RestartSec=5
+# Exit status 2: the receiver refused its TLS/listener configuration
+# (master/tls_config.py); restarting cannot fix that.
+RestartPreventExitStatus=2
 
 NoNewPrivileges=true
 PrivateTmp=true

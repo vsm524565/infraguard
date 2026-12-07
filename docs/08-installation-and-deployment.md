@@ -118,12 +118,15 @@ Pass these as environment variables on the same `sudo` line. Options marked *sav
 |---|---|---|
 | `AGENT_PACKAGE_URL` | (required) | Where the package is served. |
 | `AGENT_PACKAGE_SHA256` | (required) | Expected package checksum; a mismatch stops the install. |
-| `INFRAGUARD_MASTER_ENDPOINT` | (required on first install) | Master address, e.g. `http://192.168.56.105:8080`. *Saved.* |
+| `INFRAGUARD_MASTER_ENDPOINT` | (required on first install) | Master address, e.g. `https://master.example.lan:8444` (TLS) or `http://192.168.56.105:8080` (needs `INFRAGUARD_ALLOW_PLAIN_HTTP=yes`). Never converted from one scheme to the other. *Saved.* |
 | `INFRAGUARD_RUNTIME_INTERVAL` | 60 | Heartbeat interval in seconds. *Saved.* |
 | `INFRAGUARD_DIAGNOSTIC_INTERVAL` | 300 | Diagnostic interval in seconds. *Saved.* |
 | `INFRAGUARD_SERVICES` | `sshd\|ssh cron\|crond chronyd\|chrony` (`sshd\|ssh cron\|crond` with `INFRAGUARD_TIME_SYNC=existing`) | Monitored services; `\|` separates names of the same service on different distributions. List only services that must run on this server: from Agent 0.3.13 a stopped one makes the services status CRITICAL. *Saved.* |
 | `INFRAGUARD_TIME_SYNC` | `chrony` | `chrony`: install and configure chrony. On Debian/Ubuntu this **removes systemd-timesyncd**, since the two cannot run together. `existing`: change nothing; the clock must already be synchronised by the host's own time service, or the install stops. *Saved.* |
 | `INFRAGUARD_TIME_SERVERS` | (none) | Internal time servers added to chrony, e.g. `"ntp1.corp 10.0.0.5"`, for networks without public NTP. Chrony mode only. |
+| `INFRAGUARD_MASTER_CA_FILE` | (required for `https://`) | Local PEM file with the Master's certificate or its private CA, provisioned by the owner; copied to the root-owned `/etc/infraguard-tls/master-ca.pem`. *Saved.* See [Agent-to-Master TLS](architecture/agent-tls.md). |
+| `INFRAGUARD_MASTER_PIN_SHA256` | (required for `https://`) | One or two base64 SHA-256 pins of the Master certificate's public key (SPKI), comma-separated (two only during a key rotation); `none` removes them, `http://` endpoints only. *Saved.* |
+| `INFRAGUARD_ALLOW_PLAIN_HTTP` | `no` | `yes` allows an `http://` endpoint (lab or migration only). Upgrades of Agents from before TLS keep their `http://` endpoint and get `yes` written, with a warning. *Saved.* |
 
 **Services status (Agent 0.3.13 and later).** CRITICAL when any unit on the server has failed, or a monitored service is stopped or failed. WARNING when a monitored service is not installed (the list does not match the server), starting, stopping, or cannot be read. OK otherwise. Before 0.3.13 only failed units counted; a cleanly stopped service changed only its `service_<name>` metric. With `INFRAGUARD_TIME_SYNC=existing` the default list leaves out the time service, whose name InfraGuard does not know there; the clock diagnostic reports whether the clock is synchronised.
 
@@ -166,6 +169,8 @@ The bootstrap verifies the package checksum, then invokes the packaged installer
 **Master 0.4.4 and later** write a new Agent's registry record atomically (complete and 0600 from the moment it appears), so tools that read the registry never see a partial record. If removing the temporary file fails, the journal shows `WARNING: Agent <id> was enrolled, but its temporary file .enroll-… could not be removed`; the Agent is enrolled, and the leftover `.enroll-*` file in `/var/lib/infraguard-master/registry/` can be deleted.
 
 **Master 0.4.5 and later** also run the read-only operator API (`infraguard-operator.service`) and install the `infraguard-operator` command in `/usr/bin`. The installer creates an empty `infraguard-operator` group; give an account access with `sudo usermod -aG infraguard-operator <user>` (it takes effect at the next login). Members can list servers and incidents (`infraguard-operator agents`, `agent ID`, `incidents`, `incident ID`, `--json` for scripts) but cannot read the bot token or the state files. The API listens only on the Unix socket `/run/infraguard-operator/operator.sock`, never on the network, so the firewall is unchanged. At the end of every install and upgrade the installer checks that the socket exists with the right group and mode and answers a request; otherwise it rolls back. Contract: [Operator API](architecture/operator-api.md).
+
+**Agent-to-Master TLS.** The receiver serves HTTPS on `MASTER_TLS_PORT` (8444 by default; the panel's 8443 is separate) with an owner-provisioned certificate and key: `INFRAGUARD_MASTER_TLS_CERT` and `INFRAGUARD_MASTER_TLS_KEY` (local files, copied to `/etc/infraguard-master/tls/`), `INFRAGUARD_MASTER_TLS_PORT`. Plain HTTP on `MASTER_PORT` needs `INFRAGUARD_MASTER_PLAIN_HTTP=yes` (lab or migration); a fresh install needs TLS or that option. Upgrades of Masters from before TLS keep plain HTTP (`MASTER_PLAIN_HTTP=yes` written, with a warning). The receiver refuses to start (exit 2) on a partial, unreadable, mismatched or expired configuration. Staged migration and certificate rotation: [Agent-to-Master TLS](architecture/agent-tls.md).
 
 The Master installer takes the same time options as the Agent: `INFRAGUARD_TIME_SYNC` (`chrony` by default, or `existing` to keep the host's own synchronised time service; saved in `master.conf` as `TIME_SYNC_MODE`) and `INFRAGUARD_TIME_SERVERS` (chrony mode only). The Master's clock matters more than an Agent's: it rejects every Agent message more than 5 minutes away from its own time.
 
@@ -240,7 +245,7 @@ Service:
 systemctl status infraguard-master.service
 
 ## The Master accepts Agent messages at:
-http://<master-host>:8080/api/v1/messages
+https://<master-host>:8444/api/v1/messages (TLS), and http://<master-host>:8080/api/v1/messages only while MASTER_PLAIN_HTTP=yes
 ## Deployment Verification
 
 After building:

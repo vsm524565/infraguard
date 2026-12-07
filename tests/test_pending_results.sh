@@ -75,7 +75,8 @@ echo "=== PENDING RESULTS ==="
 
 # 1 — Which failures keep a result.
 for case in "7 000 yes" "28 000 yes" "52 000 yes" "22 503 yes" "22 500 yes" \
-            "22 400 no" "22 403 no" "22 409 no" "60 000 no" "99 000 no"; do
+            "22 400 no" "22 403 no" "22 409 no" "99 000 no" \
+            "60 000 yes" "90 000 yes" "35 000 yes" "111 000 yes"; do
     read -r rc code expected <<< "$case"
     TRANSPORT_LAST_RC="$rc"
     TRANSPORT_LAST_HTTP_CODE="$code"
