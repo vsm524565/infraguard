@@ -80,6 +80,11 @@ def target_for(args):
         params = {k: v for k, v in params.items() if v is not None}
         return path + ("?" + urlencode(params) if params else "")
 
+    if args.command == "onboarding-create":
+        return f"{PREFIX}/onboarding/sessions"
+    if args.command in ("onboarding", "onboarding-cancel"):
+        suffix = "/cancel" if args.command == "onboarding-cancel" else ""
+        return f"{PREFIX}/onboarding/sessions/{quote(args.id, safe='')}{suffix}"
     if args.command == "agents":
         return with_query(f"{PREFIX}/agents", limit=args.limit, cursor=args.cursor)
     if args.command == "agent":
@@ -98,6 +103,10 @@ def target_for(args):
 
 def body_for(args):
     """The JSON body of a write command, or None for a read."""
+    if args.command == "onboarding-create":
+        return {"os": args.os, "time_sync": args.time_sync, "replace": args.replace}
+    if args.command == "onboarding-cancel":
+        return {}
     if args.command == "acknowledge":
         return {"revision": args.revision}
     if args.command == "close":
@@ -336,7 +345,10 @@ def show_silence(body):
 SHOW = {"agents": show_agents, "agent": show_agent,
         "incidents": show_incidents, "incident": show_incident,
         "domains": show_domains, "domain": show_domain,
-        "acknowledge": show_acknowledge, "close": show_close, "silence": show_silence}
+        "acknowledge": show_acknowledge, "close": show_close, "silence": show_silence,
+        "onboarding-create": lambda body: json.dumps(body, indent=2, sort_keys=True),
+        "onboarding": lambda body: json.dumps(body, indent=2, sort_keys=True),
+        "onboarding-cancel": lambda body: json.dumps(body, indent=2, sort_keys=True)}
 
 
 def parser():
@@ -382,7 +394,16 @@ def parser():
     silence.add_argument("--reason", required=True,
                          help="why (1-160 printable characters; kept in the record and audit log, no credentials)")
 
-    for each in (agents, agent, incidents, incident, domains, domain, acknowledge, close, silence):
+    onboarding_create = sub.add_parser("onboarding-create", help="create an enrollment session")
+    onboarding_create.add_argument("--os", required=True, choices=["ubuntu-26.04", "debian-13", "almalinux-10.2"])
+    onboarding_create.add_argument("--time-sync", required=True, choices=["chrony", "existing"])
+    onboarding_create.add_argument("--replace", action="store_true")
+    onboarding = sub.add_parser("onboarding", help="show an enrollment session")
+    onboarding.add_argument("id")
+    onboarding_cancel = sub.add_parser("onboarding-cancel", help="cancel an issued enrollment session")
+    onboarding_cancel.add_argument("id")
+    for each in (agents, agent, incidents, incident, domains, domain, acknowledge, close, silence,
+                 onboarding_create, onboarding, onboarding_cancel):
         each.add_argument("--json", action="store_true", help="print the API's JSON answer")
     return p
 
@@ -401,10 +422,10 @@ def main(argv):
 
     if args.json:
         print(json.dumps(body, indent=2, sort_keys=True))
-    elif status == 200:
+    elif status in (200, 201):
         print(SHOW[args.command](body))
 
-    if status != 200:
+    if status not in (200, 201):
         message = body.get("error", {}).get("message", f"HTTP {status}") if isinstance(body, dict) else f"HTTP {status}"
         if status == 409 and isinstance(body, dict) and body.get("revision"):
             message += f" (current revision {body['revision']})"

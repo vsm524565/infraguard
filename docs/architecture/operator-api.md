@@ -539,3 +539,33 @@ alerts are still sent.
 - Per-key memory of archived closed occurrences (see the known limit of
   close).
 - Removing the group: there is no uninstaller yet; the uninstaller will own that policy.
+
+## Server onboarding sessions
+
+The local operator socket exposes `POST /api/v1/operator/onboarding/sessions`,
+`GET /api/v1/operator/onboarding/sessions/<session_id>`, and
+`POST /api/v1/operator/onboarding/sessions/<session_id>/cancel`. Create accepts
+exactly `os` (`ubuntu-26.04`, `debian-13`, or `almalinux-10.2`), `time_sync`
+(`chrony` or `existing`), and boolean `replace`. Request bodies are limited to
+1024 bytes. A live session yields `409 session_active`; replacement requires
+`replace: true` and is refused once the session is claimed. Cancellation accepts
+`{}` and is idempotent for a cancelled session; claimed sessions cannot be cancelled.
+
+A successful create returns its token once, together with a verified installation
+command. GET never returns the token. The token is a bearer credential: compare
+the Agent ID, hostname, and key fingerprint shown by the installer and session
+before trusting the enrollment. Session progress and current fleet liveness are
+separate. Enrollment requires TLS, including when a migration HTTP listener is on.
+
+Root must provision `/etc/infraguard-master/onboarding.conf` as a regular,
+root-owned file that is not group- or world-writable. It contains exactly
+`AGENT_ENDPOINT` (HTTPS), `AGENT_PACKAGE_URL`, `AGENT_VERSION`,
+`AGENT_ARCHIVE_SHA256`, `AGENT_BOOTSTRAP_SHA256`, and `AGENT_MASTER_PIN_SHA256`,
+one `KEY=value` per line. The pin is the base64-encoded SHA-256 of the Master
+certificate public key. Before running the command, the owner must provision
+the trusted Master CA certificate on the Agent at
+`/etc/infraguard-bootstrap/master-ca.pem` through a trusted channel.
+The two SHA-256 values are lowercase hex. Missing or invalid configuration returns
+`503 onboarding_not_configured`. The command verifies the bootstrap and archive
+before running them; its token is entered separately on the Agent terminal.
+The local CLI exposes `onboarding-create`, `onboarding`, and `onboarding-cancel`.

@@ -267,10 +267,14 @@ class SessionStore:
             _remove(active)
         return records
 
-    def create(self, uid, os_name, time_sync, now=None):
+    def create(self, uid, os_name, time_sync, now=None, session_id=None):
         now = time.time() if now is None else now
         records = self.reconcile(now)
-        session_id = str(uuid4())
+        session_id = str(uuid4()) if session_id is None else session_id
+        if not valid_uuid(session_id):
+            raise ValueError('Invalid session id')
+        if any(record['session_id'] == session_id for record in records):
+            raise ValueError('Session id already exists')
         for record in records:
             if record['state'] in LIVE:
                 record.update(state='replaced', closed_at=now, replaced_by=session_id)

@@ -932,9 +932,10 @@ create_directories() {
 # non-directory at any of these paths stops the installation.
 provision_operator_state() {
     local alerts="$MASTER_STATE_DIR/alerts"
+    local enrollment="$MASTER_STATE_DIR/enrollment"
     local path
 
-    for path in "$alerts" "$alerts/incidents" "$alerts/incidents/open" "$alerts/audit"; do
+    for path in "$alerts" "$alerts/incidents" "$alerts/incidents/open" "$alerts/audit" "$enrollment" "$enrollment/sessions"; do
         if [[ -L "$path" ]] || [[ -e "$path" && ! -d "$path" ]]; then
             log_error "Unexpected file type at $path (expected a directory)."
             return 1
@@ -949,7 +950,8 @@ provision_operator_state() {
         umask 027
         mkdir -p -- "$1/incidents/open" "$1/audit" &&
         chmod 0750 -- "$1" "$1/incidents" "$1/incidents/open" "$1/audit" &&
-        { [ -e "$1/run.lock" ] || : > "$1/run.lock"; }' sh "$alerts" || {
+        { [ -e "$1/run.lock" ] || : > "$1/run.lock"; } &&
+        mkdir -p -- "$2/sessions" && chmod 0750 -- "$2" && chmod 0700 -- "$2/sessions"' sh "$alerts" "$enrollment" || {
         log_error "Could not provision the operator API state in $alerts."
         return 1
     }
@@ -2054,7 +2056,8 @@ install_operator_state_dropin() {
 [Service]
 ReadWritePaths=
 ReadWritePaths=$alerts/incidents/open
-ReadWritePaths=$alerts/audit"
+ReadWritePaths=$alerts/audit
+ReadWritePaths=$MASTER_STATE_DIR/enrollment"
 
     install -d -o root -g root -m 0755 "$(dirname -- "$dropin")" || return 1
     printf '%s\n' "$content" > "$dropin.new.$$" || return 1

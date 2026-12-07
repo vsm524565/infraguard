@@ -76,7 +76,7 @@ for line in 'ProtectSystem=strict' 'ProtectHome=true' 'PrivateTmp=true' 'Private
 done
 write_paths="$(grep '^ReadWritePaths=' "$UNIT" | paste -sd'|')"
 if [[ -z "$missing" ]] &&
-   [[ "$write_paths" == "ReadWritePaths=/var/lib/infraguard-master/alerts/incidents/open|ReadWritePaths=/var/lib/infraguard-master/alerts/audit" ]]; then
+   [[ "$write_paths" == "ReadWritePaths=/var/lib/infraguard-master/alerts/incidents/open|ReadWritePaths=/var/lib/infraguard-master/alerts/audit|ReadWritePaths=/var/lib/infraguard-master/enrollment" ]]; then
     pass "Unit: read-only file system except the open incidents and audit directories, Unix sockets only"
 else
     fail "Unit sandbox missing:$missing; write paths: $write_paths"
@@ -318,7 +318,8 @@ expected_dropin="$(printf '%s\n' \
     "# $MASTER_STATE_DIR: the operator API may write only these directories." \
     "[Service]" "ReadWritePaths=" \
     "ReadWritePaths=$MASTER_STATE_DIR/alerts/incidents/open" \
-    "ReadWritePaths=$MASTER_STATE_DIR/alerts/audit")"
+    "ReadWritePaths=$MASTER_STATE_DIR/alerts/audit" \
+    "ReadWritePaths=$MASTER_STATE_DIR/enrollment")"
 if install_operator_units &&
    [[ "$(cat "$MASTER_OPERATOR_STATE_DROPIN")" == "$expected_dropin" ]] &&
    [[ "$(stat -c %a "$MASTER_OPERATOR_STATE_DROPIN")" == "644" ]] &&
@@ -370,7 +371,8 @@ mkdir -p "$alerts"
 lock_inode="$(stat -c %i "$alerts/run.lock")"
 : > "$RUNUSER_LOG"
 if provision_operator_state &&
-   [[ -d "$alerts/incidents/open" && -d "$alerts/audit" ]] &&
+   [[ -d "$alerts/incidents/open" && -d "$alerts/audit" && -d "$MASTER_STATE_DIR/enrollment/sessions" ]] &&
+   [[ "$(stat -c %a "$MASTER_STATE_DIR/enrollment") $(stat -c %a "$MASTER_STATE_DIR/enrollment/sessions")" == "750 700" ]] &&
    [[ "$(stat -c %a "$alerts/incidents/open") $(stat -c %a "$alerts/audit")" == "750 750" ]] &&
    [[ "$(stat -c %i "$alerts/run.lock")" == "$lock_inode" ]] &&
    [[ "$(cat "$RUNUSER_LOG")" == "infraguard-master" ]]; then

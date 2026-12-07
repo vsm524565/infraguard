@@ -110,6 +110,34 @@ class ApiTestCase(unittest.TestCase):
             connection.close()
 
 
+
+class OnboardingRouteTests(ApiTestCase):
+    def test_create_get_cancel_over_unix_socket_and_body_cap(self):
+        import operator_onboarding
+        config = self.root / 'onboarding.conf'
+        config.write_text('AGENT_ENDPOINT=https://master.example:8444\n'
+            'AGENT_PACKAGE_URL=https://packages.example/release\nAGENT_VERSION=0.3.14\n'
+            'AGENT_ARCHIVE_SHA256=' + 'a' * 64 + '\nAGENT_BOOTSTRAP_SHA256=' + 'b' * 64 +
+            '\nAGENT_MASTER_PIN_SHA256=YWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWFhYWE=\n')
+        config.chmod(0o644)
+        (Path(self.state) / 'alerts' / 'audit').mkdir(parents=True, exist_ok=True)
+        with patch.object(operator_onboarding, 'CONFIG_PATH', config), \
+             patch.object(operator_onboarding, 'CONFIG_OWNER_UID', os.getuid()):
+            route = '/api/v1/operator/onboarding/sessions'
+            data = json.dumps({'os': 'ubuntu-26.04', 'time_sync': 'existing', 'replace': False})
+            status, result, response = self.call('POST', route, data, {'Content-Type': 'application/json'})
+            self.assertEqual(status, 201)
+            self.assertEqual(response.getheader('Cache-Control'), 'no-store')
+            token, sid = result['token'], result['session_id']
+            status, view = self.get(route + '/' + sid)
+            self.assertEqual((status, view['state']), (200, 'issued'))
+            self.assertNotIn(token, json.dumps(view))
+            status, result, _ = self.call('POST', route + '/' + sid + '/cancel', '{}', {'Content-Type': 'application/json'})
+            self.assertEqual((status, result['state']), (200, 'cancelled'))
+            status, result, _ = self.call('POST', route, 'x' * 1025, {'Content-Type': 'application/json'})
+            self.assertEqual(status, 413)
+
+
 class ContractTests(ApiTestCase):
 
     def test_reads_match_the_projections(self):

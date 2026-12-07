@@ -46,6 +46,7 @@ import alert_status_view  # noqa: E402
 import domain_bridge  # noqa: E402
 import domain_setup  # noqa: E402
 import operator_actions  # noqa: E402
+import operator_onboarding  # noqa: E402
 import operator_view  # noqa: E402
 from operator_view import OperatorView, ViewError  # noqa: E402
 
@@ -78,6 +79,8 @@ BRIDGE_ROUTES = {"domains", "domain"}
 ACTION_RE = re.compile(re.escape(PREFIX) + r"/incidents/([^/]+)/(acknowledge|close|silence)/?")
 PREVIEW_RE = re.compile(re.escape(PREFIX) + r"/domains/setup/preview/?")
 PREVIEW = "preview"
+ONBOARD_CREATE = "onboarding_create"
+ONBOARD_CANCEL = "onboarding_cancel"
 
 
 def peer_uid(connection):
@@ -136,6 +139,10 @@ def route(view, target):
 
     segments = path[len(PREFIX):].strip("/").split("/") if path.startswith(PREFIX + "/") else []
 
+    if len(segments) == 3 and segments[:2] == ["onboarding", "sessions"]:
+        if query:
+            return error(400, "invalid_request", "This endpoint takes no query parameters.")
+        return operator_onboarding.get(view.state_dir, segments[2])
     if segments == ["agents"]:
         name, call = "agents", lambda q: view.agents(q.get("limit"), q.get("cursor"))
     elif len(segments) == 2 and segments[0] == "agents":
@@ -207,6 +214,15 @@ def action_target(target):
     if len(target) > MAX_TARGET_LENGTH:
         return None, None, error(414, "invalid_request", "Request target too long.")
     parts = urlsplit(target)
+    if parts.path.rstrip("/") == PREFIX + "/onboarding/sessions":
+        if parts.query:
+            return None, ONBOARD_CREATE, error(400, "invalid_request", "This action takes no query parameters.")
+        return None, ONBOARD_CREATE, None
+    match = re.fullmatch(re.escape(PREFIX) + r"/onboarding/sessions/([^/]+)/cancel/?", parts.path)
+    if match:
+        if parts.query:
+            return match.group(1), ONBOARD_CANCEL, error(400, "invalid_request", "This action takes no query parameters.")
+        return match.group(1), ONBOARD_CANCEL, None
     if PREVIEW_RE.fullmatch(parts.path):
         if parts.query:
             return None, PREVIEW, error(400, "invalid_request", "The preview takes no query parameters.")
@@ -354,6 +370,8 @@ class OperatorHandler(BaseHTTPRequestHandler):
         # answer, as for every request; then the connection is closed.
         if action == PREVIEW:
             limit = domain_setup.MAX_DRAFT_BYTES
+        elif action in (ONBOARD_CREATE, ONBOARD_CANCEL):
+            limit = operator_onboarding.MAX_BODY_BYTES
         else:
             limit = operator_actions.MAX_BODY_BYTES.get(action, operator_actions.MAX_ACTION_BYTES)
         length, framing = self.body_framing()
@@ -377,6 +395,15 @@ class OperatorHandler(BaseHTTPRequestHandler):
         content_type, body = self.headers.get("Content-Type"), b"".join(chunks)
         if action == PREVIEW:
             self.send_body(*preview(content_type, body))
+            return
+        if action in (ONBOARD_CREATE, ONBOARD_CANCEL):
+            data, refusal = operator_onboarding.parse_body(content_type, body, cancel=action == ONBOARD_CANCEL)
+            if refusal:
+                self.send_body(*refusal)
+            elif action == ONBOARD_CREATE:
+                self.send_body(*operator_onboarding.create(self.server.state_dir, self.peer, data))
+            else:
+                self.send_body(*operator_onboarding.cancel(self.server.state_dir, incident_id, self.peer))
             return
         if action == "silence":
             parsed, refusal = operator_actions.parse_silence(content_type, body)
@@ -588,8 +615,11 @@ def main(argv):
 
     socket_path = os.environ.get("INFRAGUARD_OPERATOR_SOCKET", DEFAULT_SOCKET)
     try:
+        with operator_onboarding.sessions.SessionStore(receiver.MASTER_STATE_DIR).locked() as store:
+            records = store.reconcile()
+            operator_onboarding._finish_intent(receiver.MASTER_STATE_DIR, store, records)
         server = OperatorServer(socket_path, receiver.MASTER_STATE_DIR)
-    except OSError as failure:
+    except (OSError, TimeoutError) as failure:
         print(f"ERROR: {failure}", file=sys.stderr)
         return 1
 
