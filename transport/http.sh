@@ -295,6 +295,20 @@ send_message_http() {
     return "$rc"
 }
 
+# Enrollment needs the bounded response body to distinguish a confirmed
+# registration from a malformed 200. The caller checks the HTTPS policy
+# before making the Agent identity durable and sends the request on stdin.
+send_enrollment_http() (
+    local endpoint="$1"
+    [[ "$endpoint" == https://* ]] || return "$TRANSPORT_POLICY_RC"
+    load_transport_policy "$endpoint" || return "$TRANSPORT_POLICY_RC"
+    unset SSLKEYLOGFILE
+    curl -q "${TRANSPORT_CURL_ARGS[@]}" --noproxy '*' \
+        --silent --connect-timeout 5 --max-time 15 --max-filesize 4096 \
+        --request POST --header 'Content-Type: application/json' \
+        --data-binary @- --write-out '\n%{http_code}' "$endpoint" 2>/dev/null
+)
+
 # Identify failures attributable to delivery (including TLS and policy).
 is_http_delivery_failure() {
     local rc="$1"

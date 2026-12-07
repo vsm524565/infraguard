@@ -168,14 +168,15 @@ export function createServersController({
       el('div', {},
         el('h1', { id: 'page-title' }, 'Servers'),
         el('p', { class: 'muted mono' }, 'GET /api/v1/operator/agents · Read-only fleet view')
-      )
+      ),
+      el('a', { class: 'btn', href: '#/servers/add' }, 'Add Server')
     );
 
     if (!loadedAgents.length) {
       const emptyCard = el('section', { class: 'card', role: 'status' },
         el('div', { class: 'pill-row', style: 'margin-bottom:8px' }, pill('200 OK · Empty', 'open')),
         el('h2', {}, 'No Agents enrolled yet'),
-        el('p', { class: 'muted' }, 'This Master has no enrolled servers in the registry. Enrollment is handled outside this read-only view.')
+        el('p', { class: 'muted' }, 'This Master has no enrolled servers in the registry.')
       );
       screen.replaceChildren(heading, emptyCard);
       announce('Servers loaded: no Agents enrolled yet.');

@@ -1,7 +1,8 @@
-// InfraGuard Read-Only Master Panel Shell (Servers, Generic Incidents, Domains).
+// InfraGuard Master Panel Shell (Servers, Generic Incidents, Domains).
 // Views depend strictly on the Operator API v1 client interface with AbortController cancellation.
 
 import { createOperatorClient, REFERENCE_NOW_UTC } from './operator-client.js';
+import { createAddServerController, isOnboardingSessionId } from './add-server.js';
 import { createServersController, parseServersQuery, parseAgentDetailQuery } from './servers.js';
 import { createMasterStatusController } from './master-status.js';
 import { createDomainsController } from './domains.js';
@@ -138,6 +139,15 @@ function parseRoute() {
       };
     }
     return { view: 'servers', nav: 'servers', filter: parsed };
+  }
+  if (section === 'servers' && parts[1] === 'add') {
+    if (!rawQuery && (parts.length === 2 || (parts.length === 3 && isOnboardingSessionId(parts[2])))) {
+      return { view: 'add_server', nav: 'servers', sessionId: parts[2] };
+    }
+    return {
+      view: 'invalid_route', nav: 'servers', status: 404, code: 'not_found',
+      message: 'Unknown enrollment session route.', backHref: lastServersHash, backLabel: 'Back to Servers'
+    };
   }
   if (section === 'servers' && parts.length === 2) {
     const parsed = parseAgentDetailQuery(rawQuery);
@@ -428,6 +438,10 @@ const domainNotifications = createDomainNotificationsController({
   getLastDomainsHash: () => lastDomainsHash
 });
 
+const addServer = createAddServerController({
+  el, screen, getLastServersHash: () => lastServersHash, fixture: client.isFixtureMode
+});
+
 const domainSetup = createDomainSetupController({
   previewClient: createSetupPreviewClient({
     fixture: client.isFixtureMode, getScenario: () => client.getScenario(), nowIso: REFERENCE_NOW_UTC
@@ -476,6 +490,9 @@ async function runRoute({ append = null } = {}) {
     } else if (route.view === 'servers') {
       const outcome = await servers.renderList(route.filter, { append: append === 'servers', signal });
       if (outcome && outcome.focusTarget === 'heading') focusHeading();
+    } else if (route.view === 'add_server') {
+      addServer.render(route.sessionId, signal);
+      focusHeading();
     } else if (route.view === 'agent') {
       const outcome = await servers.renderDetail(route.id, route.changes, { signal });
       if (outcome && outcome.focusTarget === 'heading') focusHeading();
@@ -552,6 +569,13 @@ if (client.isFixtureMode) {
 }
 
 window.addEventListener('hashchange', () => runRoute());
+// The back-forward cache must not restore an enrollment token.
+window.addEventListener('pagehide', () => {
+  if (currentView === 'add_server') activeController?.abort();
+});
+window.addEventListener('pageshow', event => {
+  if (event.persisted && currentView === 'add_server') runRoute();
+});
 document.getElementById('refresh-btn').addEventListener('click', () => runRoute());
 document.addEventListener('click', ev => {
   if (ev.target.closest('button[data-action="retry"]')) runRoute();

@@ -10,7 +10,7 @@ set -o pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/time_sync.sh"
 
-AGENT_VERSION="${AGENT_VERSION:-0.3.13}"
+AGENT_VERSION="${AGENT_VERSION:-0.3.14}"
 
 AGENT_USER="infraguard"
 AGENT_GROUP="infraguard"
@@ -46,6 +46,10 @@ ALLOW_PLAIN_HTTP_OPTION="${INFRAGUARD_ALLOW_PLAIN_HTTP:-}"
 AGENT_TLS_DIR="/etc/infraguard-tls"
 AGENT_TLS_POLICY="$AGENT_TLS_DIR/master-tls.conf"
 AGENT_TLS_CA="$AGENT_TLS_DIR/master-ca.pem"
+AGENT_ENROLL_MODE="${INFRAGUARD_ENROLL:-}"
+AGENT_ENROLL_FENCE="$AGENT_TLS_DIR/enrollment-pending"
+AGENT_ENROLL_LOCK=/run/infraguard-enrollment.lock
+AGENT_ENROLL_CONFIRMED=false
 
 INSTALL_LOG="$AGENT_LOG_DIR/install.log"
 
@@ -732,8 +736,12 @@ run_step() {
 
     report_installation_failure "$exit_code"
 
-    if [[ "$TRANSACTION_STARTED" == "true" &&
-          "$ROLLBACK_ATTEMPTED" == "false" ]]; then
+    if [[ "${AGENT_ENROLL_CONFIRMED:-false}" == true ||
+          ( -n "${AGENT_ENROLL_FENCE:-}" &&
+            ( -e "$AGENT_ENROLL_FENCE" || -L "$AGENT_ENROLL_FENCE" ) ) ]]; then
+        log_error "Preserving the Agent identity and installation. Run $AGENT_INSTALL_DIR/agent/enroll.sh --resume as root."
+    elif [[ "$TRANSACTION_STARTED" == "true" &&
+            "$ROLLBACK_ATTEMPTED" == "false" ]]; then
 
         if rollback_agent_transaction; then
             log_info "Automatic Agent recovery completed."
@@ -1918,10 +1926,52 @@ cleanup() {
 }
 
 # Run the complete Agent installation transaction.
+check_enrollment_install() {
+    local config_file="$AGENT_CONFIG_DIR/agent.conf"
+    case "$AGENT_ENROLL_MODE" in
+        ""|prompt) ;;
+        *) echo "INFRAGUARD_ENROLL must be unset or prompt." >&2; return 1 ;;
+    esac
+    # Serialize even normal upgrades, which must never replace a pending
+    # installation while an enrollment attempt is in flight.
+    exec 9>"$AGENT_ENROLL_LOCK" || return 1
+    flock -n 9 || {
+        echo "Another Agent installation or enrollment is running." >&2
+        return 1
+    }
+    if [[ -e "$AGENT_ENROLL_FENCE" || -L "$AGENT_ENROLL_FENCE" ]] ||
+       { [[ -f "$config_file" && ! -L "$config_file" ]] &&
+         grep -qx 'ENROLLMENT_PENDING=1' "$config_file"; }; then
+        echo "Agent enrollment is pending. Run $AGENT_INSTALL_DIR/agent/enroll.sh --resume as root." >&2
+        return 1
+    fi
+    if [[ "$AGENT_ENROLL_MODE" == prompt ]]; then
+        if [[ -L "$config_file" ]] ||
+           { [[ -f "$config_file" ]] && grep -q '^AGENT_ID=' "$config_file"; }; then
+            echo "This Agent already has an identity. Use the normal upgrade path." >&2
+            return 1
+        fi
+        if ! { : < /dev/tty; } 2>/dev/null; then
+            echo "Enrollment requires a controlling terminal." >&2
+            return 1
+        fi
+        if [[ "$MASTER_ENDPOINT" != https://* ]]; then
+            echo "Enrollment requires an HTTPS Master endpoint." >&2
+            return 1
+        fi
+    fi
+}
+
+enroll_new_agent() {
+    "$AGENT_INSTALL_DIR/agent/enroll.sh" --install || return $?
+    AGENT_ENROLL_CONFIRMED=true
+}
+
 main() {
     trap cleanup EXIT
 
     require_root || return $?
+    check_enrollment_install || return $?
     create_log_directory || return $?
 
     log_info "InfraGuard Agent installer started."
@@ -1967,9 +2017,17 @@ main() {
         "Applying SELinux file labels" \
         apply_selinux_labels || return $?
 
+    if [[ "$AGENT_ENROLL_MODE" == prompt ]]; then
+        run_step "Enrolling Agent" enroll_new_agent || return $?
+    fi
+
     run_step \
         "Enabling Agent service" \
         enable_agent_service || return $?
+
+    if [[ "$AGENT_ENROLL_MODE" == prompt ]]; then
+        run_step "Recording Agent enrollment" "$AGENT_INSTALL_DIR/agent/enroll.sh" --finish || return $?
+    fi
 
     INSTALL_RESULT="SUCCESS"
     CURRENT_STEP=""

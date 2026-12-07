@@ -445,3 +445,23 @@ details.check-item[open] summary { border-bottom: 1px solid var(--line); backgro
     margin-bottom: 2px;
   }
 }
+
+.onboarding-command {
+  max-width: 100%;
+  margin: 0;
+  padding: 0.75rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.onboarding-details dd {
+  margin: 0 0 0.5rem;
+  overflow-wrap: anywhere;
+}
+
+#enrollment-token {
+  width: 100%;
+  min-width: 0;
+}
+
+.onboarding-feedback:empty { margin: 0; }

@@ -110,6 +110,35 @@ sudo AGENT_PACKAGE_URL="http://<package-server>:8000" \
 
 The bootstrap verifies the package checksum, then invokes the packaged installer. Builds are reproducible, so the checksum of a version never changes.
 
+### Add a server in the internal pilot
+
+Use the panel's **Add Server** command on the target host. Before running it, provision
+the Master's CA certificate at `/etc/infraguard-bootstrap/master-ca.pem` using a trusted
+channel. The command verifies the bootstrap and archive hashes and configures the
+Master's HTTPS public key pin. Run the command from a terminal on the target host,
+then enter the separately displayed token at the hidden prompt.
+
+After any enrollment request is sent, a failed or missing response can leave the
+Agent registered. The installer keeps the same Agent ID and keys and leaves the
+service stopped until enrollment is confirmed. Compare the Agent ID and public key
+fingerprint printed by the installer with the panel claim. The fingerprint hashes the PEM
+text without its trailing newline, the same bytes sent to the Master. The panel and
+installer show the first 16 hexadecimal characters of that SHA-256 digest.
+
+- For a matching enrolled session, retry with
+  `sudo /usr/local/lib/infraguard-agent/agent/enroll.sh --resume` and the original token.
+  It can replay a committed enrollment for one hour.
+- If that replay window has closed, compare both fields on the Master and run
+  `sudo /usr/local/lib/infraguard-agent/agent/enroll.sh --resume --confirm-enrolled`.
+- If the Master confirms the ID is unregistered, `--resume` can use a new enrollment token
+  with the same local identity.
+- To discard a pending install, first verify the ID is absent with
+  `sudo infraguard-operator agent <Agent ID>` on the Master and that its session cannot
+  still complete registration. Then run
+  `sudo /usr/local/lib/infraguard-agent/agent/enroll.sh --abandon --agent-id <Agent ID>`
+  and type the confirmation. This removes the Agent service, software, configuration
+  and keys. It retains logs, recovery data and time synchronization.
+
 ### Agent installer options
 
 Pass these as environment variables on the same `sudo` line. Options marked *saved* are written to `/etc/infraguard/agent.conf` and kept by later upgrades that do not set them again.

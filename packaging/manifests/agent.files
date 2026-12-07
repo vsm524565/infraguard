@@ -6,6 +6,7 @@ agent/send_diagnostic.sh
 agent/init.sh
 agent/keys.sh
 agent/enrollment.sh
+agent/enroll.sh
 agent/signing.sh
 agent/runtime.sh
 agent/pending.sh

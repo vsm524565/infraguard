@@ -7,7 +7,7 @@ set -o errexit
 set -o nounset
 set -o pipefail
 
-AGENT_VERSION="0.3.13"
+AGENT_VERSION="0.3.14"
 AGENT_PACKAGE_URL="${AGENT_PACKAGE_URL:-}"
 
 if [[ "$EUID" -ne 0 ]]; then

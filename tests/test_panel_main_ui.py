@@ -28,6 +28,163 @@ STATIC = ROOT / "master" / "panel" / "static"
 HARNESS = ROOT / "tests" / "fixtures" / "panel_main_ui.html"
 PAGE = "/panel_main_ui.html"
 
+ONBOARDING_SUITE = r"""
+    async function runOnboardingSuite() {
+      const id = '4af00940-16d5-4845-a677-71e57710cc40';
+      const other = '4af00940-16d5-4845-a677-71e57710cc41';
+      const token = '9'.repeat(64);
+      const install = { command: 'echo ' + 'install-agent-'.repeat(35), side_effects: ['Provision the Master CA.'] };
+      const prefix = '/api/v1/operator/onboarding/sessions';
+      const originalFetch = fetch.bind(window);
+      const originalTimeout = setTimeout.bind(window);
+      const calls = [];
+      let state = 'issued';
+      let active = false;
+      let confirm = false;
+      let clipboard = '';
+      window.confirm = () => confirm;
+      window.setTimeout = (callback, delay, ...args) => originalTimeout(callback, delay === 5000 ? 65 : delay, ...args);
+      Object.defineProperty(navigator, 'clipboard', { configurable: true,
+        value: { writeText: async text => { clipboard = text; } } });
+      document.head.append(Object.assign(document.createElement('meta'), {
+        name: 'infraguard-csrf', content: 'test-csrf'
+      }));
+      const reply = (status, body) => new Response(JSON.stringify({ api_version: '1', ...body }), { status });
+      window.fetch = async (path, init) => {
+        if (!String(path).startsWith(prefix)) return originalFetch(path, init);
+        calls.push([path, init]);
+        if (path === prefix && init.method === 'POST') {
+          if (active && !JSON.parse(init.body).replace) {
+            return reply(409, { error: { code: 'session_active', session_id: id } });
+          }
+          active = true;
+          return reply(201, { session_id: id, token, install, expires_at: 2000000000 });
+        }
+        if (path === prefix + '/' + id + '/cancel') {
+          state = 'cancelled';
+          return reply(200, { session_id: id, state });
+        }
+        if (state === 'unknown') return reply(503, { error: { code: 'state_unavailable' } });
+        if (path === prefix + '/' + other && state !== 'expired' && state !== 'failed' && state !== 'replaced') {
+          return reply(404, { error: { code: 'unknown_session' } });
+        }
+        const claimed = ['claimed', 'enrolled', 'reporting'].includes(state);
+        return reply(200, {
+          session_id: path.split('/').at(-1), state, install, expires_at: 2000000000, os: 'debian-13',
+          claim: claimed ? { agent_id: AGENT_DB02, hostname: 'pilot-server', key_fingerprint: '56a34988236cb6a1' } : null,
+          liveness: state === 'reporting' ? 'stale' : null,
+          first_heartbeat_at: state === 'reporting' ? '2026-11-29T09:29:44Z' : null,
+          failure: state === 'failed' ? { code: 'claim_incomplete' } : null
+        });
+      };
+
+      const screen = document.getElementById('screen');
+      const text = () => screen.innerText;
+      const button = label => [...screen.querySelectorAll('button')].find(el => el.textContent === label);
+      const tokenField = () => document.getElementById('enrollment-token');
+      const create = async os => {
+        const select = document.getElementById('enrollment-os');
+        select.value = os;
+        select.dispatchEvent(new Event('change'));
+        button('Create enrollment session').click();
+      };
+
+      await waitFor(() => screen.querySelector('a[href="#/servers/add"]'), 'Add Server entry');
+      screen.querySelector('a[href="#/servers/add"]').click();
+      await waitFor(() => document.getElementById('enrollment-os'), 'OS selection');
+      check('heading receives focus on Add Server', document.activeElement.id === 'page-title');
+      check('OS selection excludes unverified distributions',
+        [...document.getElementById('enrollment-os').options].map(el => el.value).join(',') === ',ubuntu-26.04,debian-13,almalinux-10.2');
+      await create('debian-13');
+      await waitFor(() => Boolean(tokenField()), 'initial token');
+      check('separate token and command', tokenField().value === token && !text().includes(token)
+        && document.getElementById('onboarding-command').innerText === install.command);
+      check('only session ID in hash and no browser storage', location.hash === '#/servers/add/' + id
+        && !location.href.includes(token) && !Object.values(localStorage).join('').includes(token)
+        && !Object.values(sessionStorage).join('').includes(token));
+      check('protected create request with selected defaults', calls[0][1].headers['X-CSRF-Token'] === 'test-csrf'
+        && calls[0][1].cache === 'no-store' && JSON.stringify(JSON.parse(calls[0][1].body)) ===
+           JSON.stringify({ os: 'debian-13', time_sync: 'chrony', replace: false }));
+      check('progress explains first contact', text().includes('Installation progress is not visible here until the server contacts the Master.'));
+      checkNoOverflow('Add Server command and token');
+      button('Copy token').click();
+      await waitFor(() => text().includes('Token copied.'), 'copy feedback');
+      check('explicit copy copies the token', clipboard === token);
+      state = 'unknown';
+      await waitFor(() => text().includes('Current status unknown'), 'temporary outage with a token');
+      check('outage hides the unconfirmed token and actions', tokenField().closest('[hidden]')
+        && !button('Copy command') && !button('Cancel session'));
+      state = 'issued';
+      await waitFor(() => button('Cancel session'), 'recover from temporary outage');
+      check('confirmed issued session restores the in-memory token', !tokenField().closest('[hidden]'));
+
+      document.getElementById('refresh-btn').click();
+      await waitFor(() => Boolean(document.getElementById('onboarding-command')), 'restored command');
+      check('reload restores command without redisplaying token', !tokenField()
+        && document.getElementById('onboarding-command').innerText === install.command);
+      button('Cancel session').click();
+      check('declining confirmation does not cancel', calls.every(([url]) => !url.endsWith('/cancel')));
+
+      state = 'claimed';
+      await waitFor(() => text().includes('Token claimed'), 'claimed state');
+      check('claimed identity is visible with comparison prompt and cannot be cancelled',
+        text().includes('pilot-server') && text().includes(AGENT_DB02) && text().includes('56a34988236cb6a1')
+        && text().includes('Compare the Agent ID') && !button('Cancel session'));
+      state = 'unknown';
+      await waitFor(() => text().includes('Current status unknown'), 'unknown status');
+      check('outage retains last confirmed state', text().includes('Last confirmed: Token claimed'));
+      check('outage hides copy action and presents command as history', !button('Copy command')
+        && text().includes('Previous installation command') && !text().includes('Run this command'));
+      state = 'enrolled';
+      await waitFor(() => text().includes('waiting for the first heartbeat'), 'enrolled state');
+      check('enrolled is not yet reporting', !text().includes('First accepted heartbeat'));
+      state = 'reporting';
+      await waitFor(() => text().includes('first heartbeat accepted'), 'reporting state');
+      check('first accepted heartbeat and liveness are distinct', text().includes('Liveness at last check')
+        && text().includes('stale') && text().includes('2026-11-29T09:29:44Z'));
+      const stoppedAt = calls.length;
+      await tick(150);
+      check('polling stops after first heartbeat', calls.length === stoppedAt);
+
+      state = 'issued';
+      await goHash('#/servers/add');
+      await waitFor(() => document.getElementById('enrollment-os'), 'new setup');
+      await create('almalinux-10.2');
+      await waitFor(() => button('Replace active session'), 'active conflict');
+      check('active conflict links to current session', screen.querySelector('a[href="#/servers/add/' + id + '"]'));
+      button('Replace active session').click();
+      check('declining confirmation does not replace', calls.every(([, init]) => !init.body || !JSON.parse(init.body).replace));
+      confirm = true;
+      button('Replace active session').click();
+      await waitFor(() => Boolean(tokenField()), 'replacement token');
+      check('confirmed replacement posts replace true with CSRF', calls.some(([path, init]) =>
+        path === prefix && init.body && JSON.parse(init.body).replace === true && init.headers['X-CSRF-Token'] === 'test-csrf'));
+      window.dispatchEvent(new Event('pagehide'));
+      check('pagehide scrubs enrollment token before history can cache the page', !tokenField());
+      document.getElementById('refresh-btn').click();
+      await waitFor(() => button('Cancel session'), 'issued session');
+      button('Cancel session').click();
+      await waitFor(() => text().includes('Session cancelled'), 'cancelled state');
+      check('successful cancellation has visible feedback', text().includes('Cancellation request completed.'));
+      check('confirmed cancellation posts empty JSON with CSRF', calls.some(([path, init]) =>
+        path.endsWith('/cancel') && init.body === '{}' && init.headers['X-CSRF-Token'] === 'test-csrf'));
+      for (const [next, label] of [['expired', 'Session expired'], ['replaced', 'Session replaced'], ['failed', 'Enrollment failed']]) {
+        state = next;
+        document.getElementById('refresh-btn').click();
+        await waitFor(() => text().includes(label), next);
+        check('terminal state ' + next + ' hides token and command action',
+          !tokenField() && !button('Copy command') && !text().includes('Run this command'));
+      }
+      state = 'issued';
+      await goHash('#/servers/add/' + other);
+      await waitFor(() => text().includes('Master no longer has this session'), 'missing session');
+      check('missing session is unknown', text().includes('Current status unknown'));
+      await goHash('#/servers/add/malformed-id');
+      await waitFor(() => text().includes('Unknown enrollment session route'), 'invalid session ID');
+      check('invalid session ID is not sent to gateway', calls.every(([url]) => !url.includes('malformed-id')));
+    }
+"""
+
 BROWSER_TIMEOUT = 120
 VIRTUAL_TIME_MS = 25000
 BROWSERS = ("google-chrome", "google-chrome-stable", "chromium", "chromium-browser")
@@ -229,7 +386,12 @@ class SyntheticMainHandler(http.server.BaseHTTPRequestHandler):
         qs = parse_qs(parsed.query, keep_blank_values=True)
 
         if path == PAGE:
-            return self.send_bytes(200, HARNESS.read_bytes(), "text/html; charset=utf-8")
+            page = HARNESS.read_text()
+            if qs.get("suite") == ["onboarding"]:
+                page = page.replace("    try {\n      if (mode === 'desktop')", ONBOARDING_SUITE
+                                    + "    try {\n      if (mode === 'onboarding') await runOnboardingSuite();\n"
+                                    + "      else if (mode === 'desktop')")
+            return self.send_bytes(200, page.encode("utf-8"), "text/html; charset=utf-8")
 
         if path.startswith("/static/"):
             target = (STATIC / path[len("/static/"):]).resolve()
@@ -382,6 +544,9 @@ class MainReadOnlyUIBrowserTests(unittest.TestCase):
     def test_mobile_375x812_responsive_and_back_navigation(self):
         result = self.run_suite("mobile375", 375, 812, frame=True)
         self.assertEqual(result["total"], EXPECTED_MOBILE_CHECKS)
+
+    def test_add_server_at_375px_with_synthetic_enrollment_states(self):
+        self.assertEqual(self.run_suite("onboarding", 375, 812, frame=True)["total"], 29)
 
     def test_mobile_390x844_responsive_and_split_failure(self):
         result = self.run_suite("mobile390", 390, 844, frame=True)

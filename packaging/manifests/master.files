@@ -39,6 +39,7 @@ master/panel/auth.py
 master/panel/domain_notifications_api.py
 master/panel/domain_writes.py
 master/panel/isolation.py
+master/panel/static/add-server.js
 master/panel/static/domain-edit-client.js
 master/panel/static/domain-edit.js
 master/panel/static/domain-notifications-client.js

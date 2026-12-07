@@ -20,6 +20,7 @@ eval "$(
         restore_agent_service_state \
         rollback_agent_transaction \
         run_step \
+        check_enrollment_install \
         main
     do
         sed -n "/^${function}() {/,/^}/p" "$INSTALLER"
@@ -307,6 +308,11 @@ fi
 # Test 9: Main installation stops after the first failed step.
 setup_fixture main_failure
 AGENT_VERSION="0.3.0-test"
+AGENT_ENROLL_MODE=""
+AGENT_CONFIG_DIR="$TEST_DIR/config"
+mkdir -p "$AGENT_CONFIG_DIR"
+AGENT_ENROLL_FENCE="$TEST_DIR/fence"
+AGENT_ENROLL_LOCK="$TEST_DIR/install.lock"
 (
     run_step() {
         printf '%s\n' "$1" >> "$TEST_DIR/steps.log"
@@ -322,6 +328,34 @@ if [[ "$main_exit_code" == "17" ]] &&
 else
     fail "Main installation stops immediately on failure"
 fi
+
+# Prompt enrollment refuses an existing Agent before log creation or mutation.
+(
+    AGENT_ENROLL_MODE="prompt"
+    printf 'AGENT_ID=existing\n' > "$AGENT_CONFIG_DIR/agent.conf"
+    create_log_directory() { touch "$TEST_DIR/log-created"; }
+    if main 2>"$TEST_DIR/preflight-output" ||
+       [[ -f "$TEST_DIR/log-created" ]] ||
+       ! grep -q 'already has an identity' "$TEST_DIR/preflight-output"; then
+        exit 1
+    fi
+) && pass "Prompt enrollment refuses existing Agent without mutation" ||
+    fail "Prompt enrollment refuses existing Agent without mutation"
+
+# Neither a failed send nor a confirmed send with a service error may roll back.
+for phase in pending confirmed; do
+    (
+        TRANSACTION_STARTED=true
+        ROLLBACK_ATTEMPTED=false
+        AGENT_ENROLL_CONFIRMED=false
+        printf '%s fixture\n' "$phase" > "$AGENT_ENROLL_FENCE"
+        rollback_agent_transaction() { touch "$TEST_DIR/rolled-back"; }
+        rc=0
+        run_step "Simulated enrollment or activation failure" failed_step || rc=$?
+        [[ "$rc" == 42 && ! -e "$TEST_DIR/rolled-back" ]]
+    ) && pass "Installer preserves a $phase enrollment after step failure" ||
+        fail "Installer preserves a $phase enrollment after step failure"
+done
 
 echo
 echo "=== AGENT TRANSACTION UNIT TEST RESULTS ==="

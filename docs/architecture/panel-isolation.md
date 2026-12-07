@@ -6,6 +6,12 @@ alert engine's state (`/var/lib/infraguard-master/alerts/`: outbox, commit
 records, `channel-status.json`). It gets runtime evidence only through the
 operator API projection (B2, `GET /api/v1/operator/alerting/status`).
 
+Add Server passes the short-lived Agent enrollment token through the panel once,
+in the successful session creation response. The gateway marks onboarding
+responses `Cache-Control: no-store`. Reads and cancellations omit the token, and
+the panel keeps it out of the install command, URLs and browser storage. This
+route uses the operator socket and needs no panel access to Master files.
+
 Master 0.4.9 packages the panel. `install.sh --with-panel` provisions it
 (account, groups, layout, TLS, `panel.json`, preference migration, units)
 inside the Master installation transaction; it never enables or starts
