@@ -4,10 +4,12 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 from diagnostic_storage import DiagnosticStorage, SequenceRejected
 import domain_bridge
 import tls_config
+import enrollment_sessions
 from pathlib import Path
 import json
 import os
 import selectors
+import ssl
 import sys
 import time
 import base64
@@ -81,7 +83,6 @@ MASTER_ACCESS_LOG = os.environ.get(
 
 REQUEST_SUMMARY_INTERVAL = 600
 
-ENROLLMENT_TOKEN_FILE = Path(MASTER_STATE_DIR) / "enrollment" / "token"
 REGISTRY_DIR = Path(MASTER_STATE_DIR) / "registry"
 # Shared with master/fleet_liveness.py, which takes the same lock
 # before it reads and rewrites a registry record.
@@ -231,62 +232,6 @@ def parse_sequence(value):
     return sequence if sequence <= MAX_SEQUENCE else None
 
 
-def read_enrollment_state():
-    if not ENROLLMENT_TOKEN_FILE.is_file():
-        return None
-
-    state = {}
-
-    for line in ENROLLMENT_TOKEN_FILE.read_text().splitlines():
-        if "=" not in line:
-            continue
-
-        key, value = line.split("=", 1)
-        state[key] = value
-
-    return state
-
-
-def validate_enrollment_token(token, request_timestamp):
-    state = read_enrollment_state()
-
-    if state is None:
-        return False, "No enrollment token exists."
-
-    if state.get("consumed") == "true":
-        return False, "Enrollment token has already been consumed."
-
-    expected = state.get("token")
-
-    # compare_digest takes the same time whether the first or the last
-    # character differs, so response timing reveals nothing about how
-    # much of a guessed token was right.
-    if (
-        not isinstance(token, str)
-        or not isinstance(expected, str)
-        or not hmac.compare_digest(
-            token.encode("utf-8"), expected.encode("utf-8")
-        )
-    ):
-        return False, "Invalid enrollment token."
-
-    try:
-        request_timestamp = int(request_timestamp)
-        expires_at = int(state["expires_at"])
-    except (ValueError, KeyError):
-        return False, "Invalid enrollment timestamp."
-
-    current_time = int(time.time())
-
-    if current_time > expires_at:
-        return False, "Enrollment token has expired."
-
-    if abs(request_timestamp - current_time) > MAX_CLOCK_SKEW:
-        return False, "Enrollment request timestamp is outside allowed clock skew."
-
-    return True, None
-
-
 def validate_agent_id(agent_id):
     if not isinstance(agent_id, str):
         return False
@@ -312,7 +257,7 @@ def register_agent(message):
         return False, "Agent registry is busy."
 
 
-def _register_agent_locked(message):
+def _register_agent_locked(message, onboarding_session=None):
     agent_id = message["agent_id"]
     payload = message["payload"]
 
@@ -341,6 +286,9 @@ def _register_agent_locked(message):
         "created_at": utc_now_iso(),
         "last_seen": utc_now_iso(),
     }
+
+    if onboarding_session is not None:
+        registry_data["onboarding_session"] = onboarding_session
 
     if not publish_new_record(agent_file, registry_data):
         return False, "Agent is already enrolled."
@@ -720,9 +668,31 @@ def update_agent_heartbeat(message):
     """Record a heartbeat. Returns (accepted, http_status, reason)."""
     try:
         with registry_lock():
-            return _update_agent_heartbeat_locked(message)
+            result = _update_agent_heartbeat_locked(message)
+        if result[0]:
+            record_first_heartbeat(message)
+        return result
     except (OSError, TimeoutError):
         return False, 500, "Agent registry is busy."
+
+
+def record_first_heartbeat(message):
+    # Registry lock is released before enrollment lock: never invert lock order.
+    try:
+        agent = json.loads((REGISTRY_DIR / message["agent_id"]).read_text(encoding="utf-8"))
+        session_id = agent.get("onboarding_session")
+        if not enrollment_sessions.valid_uuid(session_id):
+            return
+        store = enrollment_sessions.SessionStore(MASTER_STATE_DIR, REGISTRY_DIR)
+        with store.locked(timeout=1):
+            records = store.reconcile()
+            record = next((r for r in records if r["session_id"] == session_id), None)
+            if record and record["state"] == "enrolled" and store.matching_registry(record):
+                record["first_heartbeat"] = {"received_at": utc_now_iso(), "message_timestamp": message["timestamp"]}
+                record["state"] = "reporting"
+                store.write(record)
+    except Exception:
+        print("Enrollment heartbeat evidence unavailable", file=sys.stderr, flush=True)
 
 
 def _update_agent_heartbeat_locked(message):
@@ -814,30 +784,6 @@ def _update_agent_heartbeat_locked(message):
         return False, 500, "Failed to update Agent registry."
 
     return True, 200, None
-
-def consume_enrollment_token():
-    state = read_enrollment_state()
-
-    if state is None:
-        return False
-
-    state["consumed"] = "true"
-
-    lines = [
-        f"token={state['token']}",
-        f"created_at={state['created_at']}",
-        f"expires_at={state['expires_at']}",
-        "consumed=true",
-    ]
-
-    ENROLLMENT_TOKEN_FILE.write_text(
-        "\n".join(lines) + "\n"
-    )
-
-    os.chmod(ENROLLMENT_TOKEN_FILE, 0o600)
-
-    return True
-
 
 class RequestSummary:
     """Count accepted requests per client address.
@@ -1170,7 +1116,15 @@ class InfraGuardHandler(BaseHTTPRequestHandler):
         status, response = domain_bridge.ingest(body, MASTER_STATE_DIR)
         self.send_json(status, response)
 
+    def enrollment_is_tls(self):
+        return isinstance(self.connection, ssl.SSLSocket)
+
     def handle_enrollment(self):
+        if not self.enrollment_is_tls():
+            # Refuse before reading or processing an enrollment credential.
+            self.close_connection = True
+            self.send_json(403, {"status": "rejected", "code": "tls_required"})
+            return
 
         message = self.read_json_body()
 
@@ -1235,7 +1189,7 @@ class InfraGuardHandler(BaseHTTPRequestHandler):
             "enrollment_token",
         }
 
-        if not required_payload_fields.issubset(payload):
+        if not isinstance(payload, dict) or not required_payload_fields.issubset(payload):
             self.send_json(
                 400,
                 {
@@ -1245,47 +1199,98 @@ class InfraGuardHandler(BaseHTTPRequestHandler):
             )
             return
 
-        valid, reason = validate_enrollment_token(
-            payload["enrollment_token"],
-            message["timestamp"],
-        )
+        status, response = process_enrollment(message)
+        self.send_json(status, response)
 
-        if not valid:
-            self.send_json(
-                403,
-                {
-                    "status": "rejected",
-                    "reason": reason,
-                },
-            )
-            return
 
-        registered, reason = register_agent(message)
+def process_enrollment(message):
+    """Claim, publish and commit while holding the enrollment lock."""
+    payload = message["payload"]
+    token = payload.get("enrollment_token")
+    agent_id = message.get("agent_id")
+    key = payload.get("public_key")
+    if (not isinstance(token, str) or not isinstance(key, str)
+            or not enrollment_sessions.valid_uuid(agent_id)
+            or not isinstance(payload.get("hostname"), str)
+            or not isinstance(payload.get("agent_version"), str)):
+        safe_agent = agent_id if enrollment_sessions.valid_uuid(agent_id) else "unknown"
+        print(f"Enrollment rejected: session=unknown agent={safe_agent} code=invalid_token", flush=True)
+        return 403, {"status": "rejected", "code": "invalid_token"}
+    try:
+        timestamp = int(message["timestamp"])
+        if abs(timestamp - time.time()) > MAX_CLOCK_SKEW:
+            print(f"Enrollment rejected: session=unknown agent={agent_id} code=invalid_timestamp", flush=True)
+            return 403, {"status": "rejected", "code": "invalid_timestamp"}
+    except (TypeError, ValueError, OverflowError):
+        print(f"Enrollment rejected: session=unknown agent={agent_id} code=invalid_timestamp", flush=True)
+        return 403, {"status": "rejected", "code": "invalid_timestamp"}
+    store = enrollment_sessions.SessionStore(MASTER_STATE_DIR, REGISTRY_DIR)
+    try:
+        with store.locked():
+            records = store.reconcile()
+            token_hash = enrollment_sessions.digest(token)
+            record = next((r for r in records if hmac.compare_digest(r["token_sha256"], token_hash)), None)
+            if record is None:
+                print(f"Enrollment rejected: session=unknown agent={agent_id} code=invalid_token", flush=True)
+                return 403, {"status": "rejected", "code": "invalid_token"}
+            now = time.time()
+            state = record["state"]
+            claim = record.get("claim") or {}
+            same = (claim.get("agent_id") == agent_id and hmac.compare_digest(
+                claim.get("public_key_sha256", ""), enrollment_sessions.digest(key)))
+            if state in ("enrolled", "reporting"):
+                if same and now <= record["replay_until"]:
+                    if not store.matching_registry(record):
+                        raise OSError("Committed registry identity unavailable")
+                    print(f"Enrollment replay: session={record['session_id']} agent={agent_id} code=replayed", flush=True)
+                    return 200, {"status": "enrolled", "agent_id": agent_id, "replayed": True}
+                code = "session_closed"
+            elif state not in ("issued", "claimed"):
+                code = {"expired": "session_expired", "cancelled": "session_cancelled",
+                        "replaced": "session_replaced", "failed": "session_failed"}[state]
+            elif state == "claimed" and not same:
+                code = "session_claimed"
+            else:
+                if state == "issued":
+                    # Establish the registry before persisting the first claim.
+                    # Once claimed, an absent registry is ambiguous and must
+                    # never be recreated during recovery.
+                    with registry_lock():
+                        if not REGISTRY_DIR.exists():
+                            if any(r["state"] in ("claimed", "enrolled", "reporting") for r in records):
+                                raise OSError("Registry disappeared after enrollment")
+                            REGISTRY_DIR.mkdir(mode=0o750)
+                        # Also sync an existing directory entry: an earlier
+                        # mkdir may have succeeded despite a failed sync.
+                        enrollment_sessions._sync_dir(REGISTRY_DIR.parent)
+                    record.update(state="claimed", claim={"agent_id": agent_id,
+                        "public_key_sha256": enrollment_sessions.digest(key),
+                        "hostname": payload["hostname"], "agent_version": payload["agent_version"],
+                        "claimed_at": now})
+                    store.write(record)
+                with registry_lock():
+                    agent_file = REGISTRY_DIR / agent_id
+                    if not store.matching_registry(record):
+                        if agent_file.exists():
+                            store.fail(record, "identity_exists", now)
+                            enrollment_sessions._remove(store.root / "active")
+                            print(f"Enrollment rejected: session={record['session_id']} agent={agent_id} code=identity_exists", flush=True)
+                            return 409, {"status": "rejected", "code": "identity_exists"}
+                        registered, reason = _register_agent_locked(message, record["session_id"])
+                        if not registered:
+                            raise OSError("Registry publication failed")
+                    # A linked registry name can be visible but not yet durable.
+                    # Sync even on recovery before the session can be committed.
+                    enrollment_sessions._sync_dir(REGISTRY_DIR)
+                store.commit(record, now)
+                print(f"Enrollment committed: session={record['session_id']} agent={agent_id} code=enrolled", flush=True)
+                return 200, {"status": "enrolled", "agent_id": agent_id}
+            print(f"Enrollment rejected: session={record['session_id']} agent={agent_id} code={code}", flush=True)
+            return 403, {"status": "rejected", "code": code}
+    except (OSError, TimeoutError, ValueError):
+        print(f"Enrollment unavailable: session=unknown agent={agent_id} code=busy", flush=True)
+        return 503, {"status": "rejected", "code": "busy"}
 
-        if not registered:
-            self.send_json(
-                409,
-                {
-                    "status": "rejected",
-                    "reason": reason,
-                },
-            )
-            return
-
-        consume_enrollment_token()
-
-        # Audit line only. The request itself is never logged because it
-        # carries the enrollment token; the Agent ID was validated by
-        # register_agent(), so it is safe to print.
-        print(f"Agent enrolled: {message['agent_id']}", flush=True)
-
-        self.send_json(
-            200,
-            {
-                "status": "enrolled",
-                "agent_id": message["agent_id"],
-            },
-        )
 
 
 def build_servers():
@@ -1332,8 +1337,10 @@ def serve(servers):
 if __name__ == "__main__":
 
     try:
+        with enrollment_sessions.SessionStore(MASTER_STATE_DIR, REGISTRY_DIR).locked() as store:
+            store.reconcile()
         listening = build_servers()
-    except tls_config.TLSConfigError as error:
+    except (tls_config.TLSConfigError, OSError, TimeoutError) as error:
         print(f"ERROR: {error}", file=sys.stderr, flush=True)
         sys.exit(2)
 

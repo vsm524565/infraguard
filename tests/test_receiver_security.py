@@ -40,7 +40,6 @@ class ReceiverTestCase(unittest.TestCase):
             "MASTER_STATE_DIR": str(self.root),
             "REGISTRY_DIR": self.registry,
             "REGISTRY_LOCK_FILE": self.root / "registry.lock",
-            "ENROLLMENT_TOKEN_FILE": self.root / "enrollment" / "token",
             "DIAGNOSTIC_STORAGE": DiagnosticStorage(self.root),
         }.items():
             patcher = patch.object(receiver, name, value)
@@ -309,12 +308,16 @@ class AgentDetailsTests(ReceiverTestCase):
 
 class EnrollmentTests(ReceiverTestCase):
 
+    def setUp(self):
+        super().setUp()
+        p = patch.object(receiver.InfraGuardHandler, 'enrollment_is_tls', return_value=True)
+        p.start()
+        self.addCleanup(p.stop)
+
     def write_token(self, token="t" * 32):
-        now = int(time.time())
-        receiver.ENROLLMENT_TOKEN_FILE.parent.mkdir(exist_ok=True)
-        receiver.ENROLLMENT_TOKEN_FILE.write_text(
-            f"token={token}\ncreated_at={now}\nexpires_at={now + 600}\nconsumed=false\n"
-        )
+        store = receiver.enrollment_sessions.SessionStore(self.root, self.registry)
+        with store.locked(), patch.object(receiver.enrollment_sessions.secrets, "token_hex", return_value=token):
+            store.create(1, "ubuntu", "existing")
         return token
 
     def enrollment(self, token):

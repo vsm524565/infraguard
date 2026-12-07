@@ -1,5 +1,5 @@
 core/diagnostics.sh
-master/enrollment.sh
+master/enrollment_sessions.py
 master/registry.sh
 master/receiver.py
 master/tls_config.py

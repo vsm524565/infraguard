@@ -42,7 +42,6 @@ class ReceiverStateTestCase(unittest.TestCase):
             "REGISTRY_DIR": self.registry,
             "REGISTRY_LOCK_FILE": self.lock_file,
             "REGISTRY_LOCK_TIMEOUT": 0.3,
-            "ENROLLMENT_TOKEN_FILE": self.root / "enrollment" / "token",
         }.items():
             patcher = patch.object(receiver, name, value)
             patcher.start()
@@ -293,15 +292,14 @@ class EnrollmentLoggingTests(ReceiverStateTestCase):
 
     def setUp(self):
         super().setUp()
+        p = patch.object(receiver.InfraGuardHandler, 'enrollment_is_tls', return_value=True)
+        p.start()
+        self.addCleanup(p.stop)
 
         self.token = "secret-enrollment-token-1234567890"
-        now = int(time.time())
-        token_file = receiver.ENROLLMENT_TOKEN_FILE
-        token_file.parent.mkdir()
-        token_file.write_text(
-            f"token={self.token}\ncreated_at={now}\n"
-            f"expires_at={now + 600}\nconsumed=false\n"
-        )
+        store = receiver.enrollment_sessions.SessionStore(self.root, self.registry)
+        with store.locked(), patch.object(receiver.enrollment_sessions.secrets, "token_hex", return_value=self.token):
+            store.create(1, "ubuntu", "existing")
 
         # Silence the per-request access log line (stderr) in test output.
         quiet = patch.object(
@@ -358,13 +356,13 @@ class EnrollmentLoggingTests(ReceiverStateTestCase):
             status, body = self.enroll(agent_id)
 
         self.assertEqual((status, body), (200, {"status": "enrolled", "agent_id": agent_id}))
-        self.assertEqual(receiver.read_enrollment_state()["consumed"], "true")
+        self.assertEqual(json.loads(next((self.root / "enrollment" / "sessions").glob("*.json")).read_text())["state"], "enrolled")
         self.assertEqual(self.read_record(agent_id)["agent_id"], agent_id)
 
         log = output.getvalue()
         self.assertIn(f"WARNING: Agent {agent_id} was enrolled, but its temporary file .enroll-", log)
         self.assertIn("Input/output error", log)
-        self.assertIn(f"Agent enrolled: {agent_id}", log)
+        self.assertIn(f"agent={agent_id}", log)
         for secret in (self.token, "UFVCTElDLUtFWS1NQVJLRVI=", '"hostname"'):
             self.assertNotIn(secret, log)
 
@@ -378,7 +376,7 @@ class EnrollmentLoggingTests(ReceiverStateTestCase):
         # check and changes nothing.
         before = (self.registry / agent_id).read_bytes()
         status, body = self.enroll(agent_id)
-        self.assertEqual((status, body["reason"]), (403, "Enrollment token has already been consumed."))
+        self.assertEqual((status, body["replayed"]), (200, True))
         self.assertEqual((self.registry / agent_id).read_bytes(), before)
 
     def test_enrollment_never_prints_the_token(self):
@@ -413,7 +411,7 @@ class EnrollmentLoggingTests(ReceiverStateTestCase):
 
         self.assertEqual(response.status, 200)
         self.assertNotIn(self.token, output.getvalue())
-        self.assertIn(f"Agent enrolled: {agent_id}", output.getvalue())
+        self.assertIn(f"agent={agent_id}", output.getvalue())
 
 
 if __name__ == "__main__":
