@@ -124,7 +124,7 @@ class OnboardingRouteTests(ApiTestCase):
         with patch.object(operator_onboarding, 'CONFIG_PATH', config), \
              patch.object(operator_onboarding, 'CONFIG_OWNER_UID', os.getuid()):
             route = '/api/v1/operator/onboarding/sessions'
-            data = json.dumps({'os': 'ubuntu-26.04', 'time_sync': 'existing', 'replace': False})
+            data = json.dumps({'os': 'ubuntu', 'time_sync': 'existing', 'replace': False})
             status, result, response = self.call('POST', route, data, {'Content-Type': 'application/json'})
             self.assertEqual(status, 201)
             self.assertEqual(response.getheader('Cache-Control'), 'no-store')

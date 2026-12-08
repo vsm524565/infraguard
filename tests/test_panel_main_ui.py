@@ -70,7 +70,7 @@ ONBOARDING_SUITE = r"""
         }
         const claimed = ['claimed', 'enrolled', 'reporting'].includes(state);
         return reply(200, {
-          session_id: path.split('/').at(-1), state, install, expires_at: 2000000000, os: 'debian-13',
+          session_id: path.split('/').at(-1), state, install, expires_at: 2000000000, os: 'debian',
           claim: claimed ? { agent_id: AGENT_DB02, hostname: 'pilot-server', key_fingerprint: '56a34988236cb6a1' } : null,
           liveness: state === 'reporting' ? 'stale' : null,
           first_heartbeat_at: state === 'reporting' ? '2026-11-29T09:29:44Z' : null,
@@ -93,9 +93,11 @@ ONBOARDING_SUITE = r"""
       screen.querySelector('a[href="#/servers/add"]').click();
       await waitFor(() => document.getElementById('enrollment-os'), 'OS selection');
       check('heading receives focus on Add Server', document.activeElement.id === 'page-title');
-      check('OS selection excludes unverified distributions',
-        [...document.getElementById('enrollment-os').options].map(el => el.value).join(',') === ',ubuntu-26.04,debian-13,almalinux-10.2');
-      await create('debian-13');
+      const osOptions = [...document.getElementById('enrollment-os').options].slice(1);
+      check('OS picker identifies families without versions',
+        osOptions.map(el => el.value).join(',') === 'ubuntu,debian,almalinux'
+        && osOptions.map(el => el.textContent).join(',') === 'Ubuntu,Debian,AlmaLinux');
+      await create('debian');
       await waitFor(() => Boolean(tokenField()), 'initial token');
       check('separate token and command', tokenField().value === token && !text().includes(token)
         && document.getElementById('onboarding-command').innerText === install.command);
@@ -104,7 +106,7 @@ ONBOARDING_SUITE = r"""
         && !Object.values(sessionStorage).join('').includes(token));
       check('protected create request with selected defaults', calls[0][1].headers['X-CSRF-Token'] === 'test-csrf'
         && calls[0][1].cache === 'no-store' && JSON.stringify(JSON.parse(calls[0][1].body)) ===
-           JSON.stringify({ os: 'debian-13', time_sync: 'chrony', replace: false }));
+           JSON.stringify({ os: 'debian', time_sync: 'chrony', replace: false }));
       check('progress explains first contact', text().includes('Installation progress is not visible here until the server contacts the Master.'));
       checkNoOverflow('Add Server command and token');
       button('Copy token').click();
@@ -149,7 +151,7 @@ ONBOARDING_SUITE = r"""
       state = 'issued';
       await goHash('#/servers/add');
       await waitFor(() => document.getElementById('enrollment-os'), 'new setup');
-      await create('almalinux-10.2');
+      await create('almalinux');
       await waitFor(() => button('Replace active session'), 'active conflict');
       check('active conflict links to current session', screen.querySelector('a[href="#/servers/add/' + id + '"]'));
       button('Replace active session').click();

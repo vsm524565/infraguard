@@ -22,9 +22,9 @@ const ERRORS = {
   unknown_session: 'The Master no longer has this session.'
 };
 const OS = {
-  'ubuntu-26.04': 'Ubuntu 26.04',
-  'debian-13': 'Debian 13',
-  'almalinux-10.2': 'AlmaLinux 10.2'
+  ubuntu: 'Ubuntu',
+  debian: 'Debian',
+  almalinux: 'AlmaLinux'
 };
 
 export function isOnboardingSessionId(id) {
@@ -254,9 +254,9 @@ export function createAddServerController({ el, screen, getLastServersHash, fixt
     function notes() {
       note.textContent = [
         'Use an x86_64 server with curl installed.',
-        os.value === 'almalinux-10.2' ? 'The installer applies the required SELinux file contexts.' : '',
+        os.value === 'almalinux' ? 'The installer applies the required SELinux file contexts.' : '',
         time.value === 'existing' ? 'The server clock must already be synchronized.'
-          : os.value !== 'almalinux-10.2' && os.value ? 'Installing chrony removes systemd-timesyncd on this OS.' : ''
+          : os.value !== 'almalinux' && os.value ? 'Installing chrony may remove systemd-timesyncd.' : ''
       ].filter(Boolean).join(' ');
     }
 

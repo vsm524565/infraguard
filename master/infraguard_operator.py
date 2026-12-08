@@ -38,6 +38,8 @@ import socket
 import sys
 from urllib.parse import quote, urlencode
 
+from onboarding_os import OS_FAMILIES, os_family
+
 DEFAULT_SOCKET = "/run/infraguard-operator/operator.sock"
 PREFIX = "/api/v1/operator"
 TIMEOUT = 15
@@ -395,7 +397,7 @@ def parser():
                          help="why (1-160 printable characters; kept in the record and audit log, no credentials)")
 
     onboarding_create = sub.add_parser("onboarding-create", help="create an enrollment session")
-    onboarding_create.add_argument("--os", required=True, choices=["ubuntu-26.04", "debian-13", "almalinux-10.2"])
+    onboarding_create.add_argument("--os", required=True, choices=OS_FAMILIES, type=os_family)
     onboarding_create.add_argument("--time-sync", required=True, choices=["chrony", "existing"])
     onboarding_create.add_argument("--replace", action="store_true")
     onboarding = sub.add_parser("onboarding", help="show an enrollment session")

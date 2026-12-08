@@ -591,7 +591,7 @@ class OnboardingSecurity(PanelCase):
     def test_authorized_post_forwards_body_without_cookies_or_csrf(self):
         token, csrf = self.session()
         route = '/api/v1/operator/onboarding/sessions'
-        body = b'{"os":"ubuntu-26.04","time_sync":"existing","replace":false}'
+        body = b'{"os":"ubuntu","time_sync":"existing","replace":false}'
         status, _, _ = self.call('POST', route, body,
             [('Origin', ORIGIN), ('Sec-Fetch-Site', 'same-origin'), ('Content-Type', 'application/json'),
              (panel_app.CSRF_HEADER, csrf)], token=token)

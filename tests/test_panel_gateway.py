@@ -174,7 +174,7 @@ class OnboardingGatewayTests(GatewayTestCase):
         (Path(self.state) / 'alerts/audit').mkdir(parents=True, exist_ok=True)
         origin = 'https://panel.example'
         self.gateway.origins = frozenset({origin})
-        raw = json.dumps({'os': 'ubuntu-26.04', 'time_sync': 'existing', 'replace': False}).encode()
+        raw = json.dumps({'os': 'ubuntu', 'time_sync': 'existing', 'replace': False}).encode()
         headers = [('Origin', origin), ('Sec-Fetch-Site', 'same-origin'),
                    ('Content-Type', 'application/json'), ('Content-Length', str(len(raw)))]
         with patch.object(operator_onboarding, 'CONFIG_PATH', config), \
@@ -188,6 +188,7 @@ class OnboardingGatewayTests(GatewayTestCase):
             status, _, data = self.gateway.handle('GET', panel_gateway.ONBOARDING_PATH + '/' + sid)
             self.assertEqual(status, 200, data)
             self.assertNotIn(token.encode(), data)
+            self.assertEqual(json.loads(data)['os'], 'ubuntu')
             status, _, data = self.gateway.handle('POST', panel_gateway.ONBOARDING_PATH + '/' + sid + '/cancel',
                 [('Origin', origin), ('Content-Type', 'application/json'), ('Content-Length', '2')],
                 read_body=lambda n: b'{}'[:n])
@@ -215,6 +216,11 @@ class OnboardingGatewayTests(GatewayTestCase):
         self.assertIsNone(panel_gateway._onboarding_answer(201, {'api_version': '1', 'token': 'x'}, 'create'))
         error = {'api_version': '1', 'error': {'code': 'session_active', 'message': 'secret should not leak'}}
         self.assertNotIn('secret', json.dumps(panel_gateway._onboarding_answer(409, error, 'create')))
+        snapshot = dict.fromkeys(('claim', 'install', 'enrolled_at', 'first_heartbeat_at', 'liveness', 'failure'))
+        snapshot.update(api_version='1', session_id=sid, state='issued', expires_at=42,
+                        time_sync='existing', os='almalinux-10.2')
+        self.assertEqual(panel_gateway._onboarding_answer(200, snapshot, 'get')['os'], 'almalinux')
+        self.assertIsNone(panel_gateway._onboarding_answer(200, {**snapshot, 'os': 'unknown'}, 'get'))
 
 
 class Routes(GatewayTestCase):

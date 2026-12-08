@@ -36,7 +36,7 @@ class OnboardingTest(unittest.TestCase):
             p = patch.object(onboarding, key, value)
             p.start()
             self.addCleanup(p.stop)
-        self.data = {'os': 'ubuntu-26.04', 'time_sync': 'existing', 'replace': False}
+        self.data = {'os': 'ubuntu', 'time_sync': 'existing', 'replace': False}
 
     def write_config(self):
         self.config.write_text(''.join(f'{key}={value}\n' for key, value in self.values.items()))
@@ -52,6 +52,7 @@ class OnboardingTest(unittest.TestCase):
         self.assertEqual(subprocess.run(['bash', '-n'], input=body['install']['command'], text=True).returncode, 0)
         status, view = onboarding.get(self.root, sid)
         self.assertEqual((status, view['state']), (200, 'issued'))
+        self.assertEqual(view['os'], 'ubuntu')
         self.assertNotIn(token, json.dumps(view))
         self.assertNotIn(token, (self.root / 'alerts/audit/onboarding-actions.jsonl').read_text())
         self.assertNotIn(token, ''.join(p.read_text() for p in (self.root / 'enrollment/sessions').glob('*')))
@@ -101,8 +102,9 @@ class OnboardingTest(unittest.TestCase):
         self.assertEqual(onboarding.get(self.root, second['session_id'])[1]['claim']['key_fingerprint'], 'c' * 16)
 
     def test_invalid_bodies(self):
-        for data in (b'{}', b'{"os":"ubuntu-26.04","os":"debian-13","time_sync":"existing","replace":false}',
-                     b'{"os":"ubuntu-26.04","time_sync":"existing","replace":1}', b'[]', b'NaN', b'x' * 1025):
+        for data in (b'{}', b'{"os":"ubuntu","os":"debian","time_sync":"existing","replace":false}',
+                     b'{"os":"ubuntu","time_sync":"existing","replace":1}', b'[]', b'NaN', b'x' * 1025,
+                     b'{"os":"ubuntu-99.04","time_sync":"existing","replace":false}'):
             with self.subTest(data=data[:30]):
                 self.assertIsNotNone(onboarding.parse_body('application/json', data)[1])
         self.assertIsNone(onboarding.parse_body('application/json', json.dumps(self.data).encode())[1])
@@ -137,7 +139,7 @@ class OnboardingTest(unittest.TestCase):
         self.assertEqual(onboarding.create(self.root, 1, self.data)[0], 201)
 
     def test_cli_routes_and_reports_created_token(self):
-        args = cli.parser().parse_args(['onboarding-create', '--os', 'ubuntu-26.04', '--time-sync', 'existing'])
+        args = cli.parser().parse_args(['onboarding-create', '--os', 'ubuntu', '--time-sync', 'existing'])
         self.assertEqual(cli.target_for(args), '/api/v1/operator/onboarding/sessions')
         self.assertEqual(cli.body_for(args), self.data)
         output = io.StringIO()
@@ -148,6 +150,36 @@ class OnboardingTest(unittest.TestCase):
         cancel = cli.parser().parse_args(['onboarding-cancel', str(uuid4())])
         self.assertEqual(cli.body_for(cancel), {})
         self.assertTrue(cli.target_for(cancel).endswith('/cancel'))
+
+    def test_legacy_create_inputs_record_canonical_family(self):
+        for old, family in [('ubuntu-26.04', 'ubuntu'), ('debian-13', 'debian'), ('almalinux-10.2', 'almalinux')]:
+            with self.subTest(old=old):
+                payload = dict(self.data, os=old)
+                data, failure = onboarding.parse_body('application/json', json.dumps(payload).encode())
+                self.assertIsNone(failure)
+                status, result = onboarding.create(self.root, 1, data)
+                self.assertEqual(status, 201)
+                session = result['session_id']
+                record = self.root / 'enrollment/sessions' / (session + '.json')
+                self.assertEqual(json.loads(record.read_text())['os'], family)
+                self.assertEqual(onboarding.cancel(self.root, session, 1)[0], 200)
+
+    def test_legacy_audit_intent_recovery_preserves_original_event(self):
+        store = sessions.SessionStore(self.root)
+        old_os = 'debian-13'
+        with store.locked():
+            record, _ = store.create(1, old_os, 'existing')
+            intent = onboarding._new_intent('onboarding_create', 1, record['session_id'], old_os)
+            onboarding._stage_intent(store, intent)
+            self.assertEqual(onboarding.audit(self.root, intent), 'recorded')
+        status, body = onboarding.get(self.root, record['session_id'])
+        self.assertEqual((status, body['state'], body['os']), (200, 'issued', 'debian'))
+        self.assertFalse((store.root / 'audit-intent').exists())
+        self.assertEqual(onboarding.cancel(self.root, record['session_id'], 1)[0], 200)
+        journal = self.root / 'alerts/audit/onboarding-actions.jsonl'
+        created, cancelled = [json.loads(line) for line in journal.read_text().splitlines()]
+        self.assertEqual(created, intent)
+        self.assertEqual((cancelled['action'], cancelled['os']), ('onboarding_cancel', 'debian'))
 
     def test_uncertain_store_write_never_returns_token(self):
         with patch.object(sessions.SessionStore, 'write', side_effect=OSError('disk')):

@@ -545,11 +545,13 @@ alerts are still sent.
 The local operator socket exposes `POST /api/v1/operator/onboarding/sessions`,
 `GET /api/v1/operator/onboarding/sessions/<session_id>`, and
 `POST /api/v1/operator/onboarding/sessions/<session_id>/cancel`. Create accepts
-exactly `os` (`ubuntu-26.04`, `debian-13`, or `almalinux-10.2`), `time_sync`
+exactly `os` (`ubuntu`, `debian`, or `almalinux`), `time_sync`
 (`chrony` or `existing`), and boolean `replace`. Request bodies are limited to
 1024 bytes. A live session yields `409 session_active`; replacement requires
 `replace: true` and is refused once the session is claimed. Cancellation accepts
 `{}` and is idempotent for a cancelled session; claimed sessions cannot be cancelled.
+New sessions and status responses use the OS family. Earlier version-specific
+values are accepted for compatibility with existing clients and sessions.
 
 A successful create returns its token once, together with a verified installation
 command. GET never returns the token. The token is a bearer credential: compare

@@ -93,7 +93,7 @@ fi
 # 5 — Every file the service and the command need is in the package.
 missing=""
 for entry in 'master/operator_view.py' 'master/operator_api.py' 'master/infraguard_operator.py' \
-             'master/receiver.py' \
+             'master/receiver.py' 'master/onboarding_os.py' \
              'packaging/systemd/infraguard-operator.service -> systemd/infraguard-operator.service' \
              'packaging/infraguard-operator -> bin/infraguard-operator'; do
     grep -Fxq -- "$entry" "$MANIFEST" || missing+=" [$entry]"

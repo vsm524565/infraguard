@@ -62,6 +62,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import alert_status_view  # noqa: E402
 from domain_bridge import DOMAIN_RE  # noqa: E402
+from onboarding_os import os_family  # noqa: E402
 from operator_view import valid_agent_id, valid_incident_id  # noqa: E402
 
 API_VERSION = "1"
@@ -417,9 +418,10 @@ def _onboarding_answer(status, body, kind):
             "claim", "enrolled_at", "first_heartbeat_at", "liveness", "failure"}
     if status != 200 or set(body) != keys or not valid_session_id(body["session_id"]):
         return None
+    family = os_family(body["os"])
     if (body["state"] not in ("issued", "claimed", "enrolled", "reporting", "expired", "cancelled", "replaced", "failed")
             or not _number(body["expires_at"]) or (body["install"] is not None and not _install(body["install"]))
-            or body["os"] not in ("ubuntu-26.04", "debian-13", "almalinux-10.2", None)
+            or (body["os"] is not None and family is None)
             or body["time_sync"] not in ("chrony", "existing", None)
             or (body["enrolled_at"] is not None and not _number(body["enrolled_at"]))
             or (body["first_heartbeat_at"] is not None and not isinstance(body["first_heartbeat_at"], str))
@@ -436,7 +438,7 @@ def _onboarding_answer(status, body, kind):
             or not isinstance(failure["code"], str) or not re.fullmatch(r"[a-z_]{1,64}", failure["code"])
             or not _number(failure["at"])):
         return None
-    return body
+    return {**body, "os": family}
 
 
 def forward(socket_path, target, timeout=UPSTREAM_TIMEOUT, body=None):

@@ -15,11 +15,11 @@ from uuid import uuid4
 import enrollment_sessions as sessions
 import operator_actions
 import operator_view
+from onboarding_os import os_family
 
 CONFIG_PATH = Path('/etc/infraguard-master/onboarding.conf')
 CONFIG_OWNER_UID = 0
 MAX_BODY_BYTES = 1024
-OS_NAMES = frozenset(('ubuntu-26.04', 'debian-13', 'almalinux-10.2'))
 TIME_MODES = frozenset(('chrony', 'existing'))
 CONFIG_KEYS = frozenset(('AGENT_ENDPOINT', 'AGENT_PACKAGE_URL', 'AGENT_VERSION',
                          'AGENT_ARCHIVE_SHA256', 'AGENT_BOOTSTRAP_SHA256', 'AGENT_MASTER_PIN_SHA256'))
@@ -53,7 +53,7 @@ def parse_body(content_type, body, cancel=False):
         valid = isinstance(data, dict) and not data
     else:
         valid = (isinstance(data, dict) and set(data) == {'os', 'time_sync', 'replace'}
-                 and isinstance(data['os'], str) and data['os'] in OS_NAMES
+                 and os_family(data['os']) is not None
                  and isinstance(data['time_sync'], str) and data['time_sync'] in TIME_MODES
                  and type(data['replace']) is bool)
     if not valid:
@@ -206,7 +206,7 @@ def _finish_intent(state, store, records):
             or not sessions.valid_uuid(intent['event_id']) or not sessions.valid_uuid(intent['session_id'])
             or intent['action'] not in ('onboarding_create', 'onboarding_replace', 'onboarding_cancel')
             or type(intent['uid']) is not int or intent['uid'] < 0
-            or not isinstance(intent['os'], str) or intent['os'] not in OS_NAMES
+            or os_family(intent['os']) is None
             or not isinstance(intent['at'], str)
             or (intent['previous_session_id'] is not None and not sessions.valid_uuid(intent['previous_session_id']))):
         raise OSError('Invalid audit intent')
@@ -230,6 +230,9 @@ def _config():
 
 
 def create(state, uid, data):
+    family = os_family(data['os'])
+    if family is None:
+        return error(400, 'invalid_request', 'Invalid onboarding fields.')
     config, failure = _config()
     if failure:
         return failure
@@ -247,9 +250,9 @@ def create(state, uid, data):
             if any(r['session_id'] == session_id for r in records):
                 raise OSError('Session identifier collision')
             intent = _new_intent('onboarding_replace' if active else 'onboarding_create', uid, session_id,
-                                 data['os'], active['session_id'] if active else None)
+                                 family, active['session_id'] if active else None)
             _stage_intent(store, intent)
-            record, token = store.create(uid, data['os'], data['time_sync'], session_id=session_id)
+            record, token = store.create(uid, family, data['time_sync'], session_id=session_id)
             _finish_intent(state, store, store.records())
             return 201, {'api_version': '1', 'session_id': record['session_id'], 'token': token,
                          'expires_at': record['expires_at'], 'install': install_info(config, record['time_sync'])}
@@ -287,7 +290,7 @@ def get(state, session_id):
                     liveness = 'unknown'
             heartbeat = record['first_heartbeat']
             return 200, {'api_version': '1', 'session_id': session_id, 'state': record['state'],
-                'expires_at': record['expires_at'], 'os': record['os'], 'time_sync': record['time_sync'],
+                'expires_at': record['expires_at'], 'os': os_family(record['os']), 'time_sync': record['time_sync'],
                 'install': install_info(config, record['time_sync']) if record['time_sync'] in TIME_MODES else None, 'claim': projected,
                 'enrolled_at': record['enrolled_at'], 'first_heartbeat_at': heartbeat['received_at'] if heartbeat else None,
                 'liveness': liveness, 'failure': record['failure']}
@@ -309,7 +312,10 @@ def cancel(state, session_id, uid):
             if record['state'] in ('claimed', 'enrolled', 'reporting'):
                 return error(409, 'session_claimed', 'The session is already claimed.')
             if record['state'] == 'issued':
-                _stage_intent(store, _new_intent('onboarding_cancel', uid, session_id, record['os']))
+                family = os_family(record['os'])
+                if family is None:
+                    raise ValueError('Invalid session operating system')
+                _stage_intent(store, _new_intent('onboarding_cancel', uid, session_id, family))
                 record.update(state='cancelled', closed_at=time.time())
                 store.write(record)
                 sessions._remove(store.root / 'active')

@@ -152,6 +152,17 @@ names (Agent 0.3.7), Agent version in the registry (Master 0.3.6),
 time-sync dependency (Agent 0.3.8 / Master 0.3.7), fleet liveness in one
 pass and Master time-sync opt-out (Master 0.3.9).
 
+### Agent OS support verification
+
+| Family | Version used in the lab | Evidence |
+|---|---|---|
+| Ubuntu | 26.04 | Existing Agent verified with pinned TLS. A fresh Ubuntu 26.04.1 VM completed interactive enrollment and sent its first heartbeat in the December 8 pilot. |
+| Debian | 13 | Existing Agent verified with pinned TLS. Fresh interactive enrollment still needs a pilot run. |
+| AlmaLinux | 10.2 | Existing Agent verified with pinned TLS and SELinux enforcing. Fresh interactive enrollment still needs a pilot run. |
+
+The Add Server options identify families. The table records versions tested and
+does not establish compatibility for other versions in those families.
+
 ### Lab Validation — November 15, 2026
 
 Environment: Master 192.168.56.105 (Ubuntu 24.04), Agents 192.168.56.103 (Ubuntu 26.04), 192.168.56.20 (Debian 13), 192.168.56.104 (AlmaLinux 10.2, SELinux enforcing).

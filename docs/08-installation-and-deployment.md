@@ -118,6 +118,10 @@ channel. The command verifies the bootstrap and archive hashes and configures th
 Master's HTTPS public key pin. Run the command from a terminal on the target host,
 then enter the separately displayed token at the hidden prompt.
 
+Choose the operating system family in Add Server. The installer selects the target's
+package manager. See [Agent support verification](12-progress-tracker.md#agent-os-support-verification)
+for the versions tested in the lab.
+
 After any enrollment request is sent, a failed or missing response can leave the
 Agent registered. The installer keeps the same Agent ID and keys and leaves the
 service stopped until enrollment is confirmed. Compare the Agent ID and public key
