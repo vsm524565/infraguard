@@ -82,6 +82,17 @@ class DiagnosticStorageTests(unittest.TestCase):
         snapshot = json.loads(path.read_text())
         self.assertEqual(snapshot["message_id"], message["message_id"])
 
+    def test_failed_unit_check_changes_are_recorded_at_the_same_service_status(self):
+        for count in ("0", "unavailable", "unavailable", "0"):
+            message = self.make_message(self.agent_a, component="services", status="CRITICAL")
+            message["payload"]["result"]["metrics"] = {
+                "service_cron": "STOPPED", "failed_services": count,
+            }
+            self.storage.store(self.agent_a, message)
+
+        self.assertEqual([json.loads(line)["metrics"]["failed_services"]
+                          for line in self.change_lines(self.agent_a)], ["0", "unavailable", "0"])
+
     def test_agent_isolation(self):
         """Verify diagnostics from different Agents remain isolated."""
         self.storage.store(

@@ -245,6 +245,13 @@ class IncidentTests(AlertingTestCase):
         self.assertEqual(self.sent(), [
             "lab-master [CRITICAL] infraguard-agent-ubuntu: 1 failed systemd unit(s) since 00:01 UTC"])
 
+    def test_unavailable_failed_unit_check_stays_separate_from_monitored_service(self):
+        metrics = {"service_cron": "STOPPED", "failed_services": "unavailable"}
+        self.assertEqual(alert_engine.conditions("services", "CRITICAL", metrics), {
+            "services/cron": ("CRITICAL", "service cron stopped"),
+            "services": ("WARNING", "failed systemd unit check unavailable"),
+        })
+
     def test_delayed_problem_that_already_ended_is_one_late_notice(self):
         self.change(T0 + 60, "services", "OK", "CRITICAL",
                     {"service_cron": "STOPPED", "failed_services": "0"},

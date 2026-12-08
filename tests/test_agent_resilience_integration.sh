@@ -42,6 +42,13 @@ source "$ROOT/agent/send_heartbeat.sh"
 source "$ROOT/agent/diagnostic.sh"
 source "$ROOT/agent/send_diagnostic.sh"
 
+# The test-owned policy enables HTTP only for calls to the mocked Master.
+AGENT_TLS_POLICY_FILE="$WORK/master-tls.conf"
+AGENT_TLS_TRUSTED_UID="$(id -u)"
+AGENT_TLS_TRUST_ROOT="$WORK"
+printf 'ALLOW_PLAIN_HTTP=yes\n' > "$AGENT_TLS_POLICY_FILE"
+chmod 0640 "$AGENT_TLS_POLICY_FILE"
+
 # Sourced modules may enable errexit; tests handle failures explicitly.
 set +e
 
@@ -113,8 +120,9 @@ curl() {
 
     while (( $# > 0 )); do
         case "$1" in
-            --data)
-                payload="$2"
+            --data-binary)
+                [[ "$2" == "@-" ]] || return 99
+                payload="$(cat)"
                 shift 2
                 ;;
             *)

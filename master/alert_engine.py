@@ -308,6 +308,9 @@ def conditions(component, status, metrics, recorded_items=None):
         )
 
     if component == "services":
+        if metrics.get("failed_services") == "unavailable":
+            found[component] = (WARNING, "failed systemd unit check unavailable")
+            return found
         try:
             failed = int(metrics.get("failed_services", 0))
         except (TypeError, ValueError):

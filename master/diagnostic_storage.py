@@ -256,6 +256,12 @@ class DiagnosticStorage:
     # ------------------------------------------------------------------
 
     @staticmethod
+    def _failed_unit_check_unavailable(result):
+        metrics = result.get("metrics")
+        return (result.get("component") == "services" and isinstance(metrics, dict)
+                and metrics.get("failed_services") == "unavailable")
+
+    @staticmethod
     def _items(result):
         """Item states of a component that has items, else None."""
         prefix = ITEM_PREFIXES.get(result.get("component"))
@@ -290,7 +296,9 @@ class DiagnosticStorage:
         if previous is None:
             if new_status == "OK":
                 return
-        elif previous_status == new_status and previous_items == new_items:
+        elif (previous_status == new_status and previous_items == new_items
+              and self._failed_unit_check_unavailable(previous_result)
+              == self._failed_unit_check_unavailable(snapshot["result"])):
             return
 
         changes_dir = agent_dir / "changes"

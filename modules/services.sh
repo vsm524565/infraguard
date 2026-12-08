@@ -96,7 +96,8 @@ check_services() {
 # Services status (alerting design D3, Agent 0.3.13):
 #   CRITICAL  any unit has failed, or a monitored service is STOPPED or
 #             FAILED: the admin asked for it to run
-#   WARNING   a monitored service is NOT_INSTALLED (the list does not
+#   WARNING   the failed-unit query is unavailable, or a monitored
+#             service is NOT_INSTALLED (the list does not
 #             match this server), INVALID_NAME, STARTING, STOPPING or
 #             UNKNOWN, so a check that cannot answer is never silent
 #   OK        otherwise
@@ -128,12 +129,35 @@ services_status() {
 
 check_failed_services() {
 
-    local failed_services
+    local failed_services=0
+    local failed_units=""
+    local failed_output
+    local failed_query_ok=true
+    local unit_name_pattern='^[A-Za-z0-9@._:\\-]+$'
+    local unit
     local service
 
-    failed_services=$(systemctl --failed --no-legend | wc -l)
+    if ! failed_output=$(systemctl --failed --no-legend --no-pager --plain --full 2>/dev/null); then
+        failed_query_ok=false
+        failed_output=""
+    fi
+
+    while read -r unit _; do
+        [[ -n "$unit" ]] || continue
+        failed_services=$((failed_services + 1))
+
+        # Show unit names only, without descriptions or unbounded output.
+        if [[ "$unit" =~ $unit_name_pattern ]] &&
+           (( ${#failed_units} + ${#unit} + 1 <= 1024 )); then
+            failed_units+="${failed_units:+,}$unit"
+        fi
+    done <<< "$failed_output"
 
     services_status "$failed_services"
+    if [[ "$failed_query_ok" == "false" ]]; then
+        failed_services="unavailable"
+        [[ "$SERVICE_STATUS" == "OK" ]] && SERVICE_STATUS="WARNING"
+    fi
 
     create_result \
         "services" \
@@ -143,6 +167,10 @@ check_failed_services() {
     set_result_metric \
         "failed_services" \
         "$failed_services"
+
+    if [[ -n "$failed_units" ]]; then
+        set_result_metric "failed_unit_names" "$failed_units"
+    fi
 
     # Monitored service states, one metric per service, so alerting can
     # tell which service changed.

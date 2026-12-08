@@ -29,12 +29,13 @@ check_connectivity() {
     fi
 
     # Determine overall connectivity status
-    if [[ "$GATEWAY_STATUS" == "OK" &&
-          "$DNS_STATUS" == "OK" &&
-          "$INTERNET_STATUS" == "OK" ]]; then
-        CONNECTIVITY_STATUS="OK"
-    else
+    if [[ "$DNS_STATUS" != "OK" || "$INTERNET_STATUS" != "OK" ]]; then
         CONNECTIVITY_STATUS="CRITICAL"
+    elif [[ "$GATEWAY_STATUS" != "OK" ]]; then
+        # Gateways can decline ICMP while routing the working HTTPS traffic.
+        CONNECTIVITY_STATUS="WARNING"
+    else
+        CONNECTIVITY_STATUS="OK"
     fi
 
     create_result \

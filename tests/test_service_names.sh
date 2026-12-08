@@ -41,7 +41,7 @@ systemctl() {
         --failed)
             # One line per failed unit anywhere on the server.
             [[ -n "${FAILED_UNITS:-}" ]] && printf '%s\n' "$FAILED_UNITS"
-            return 0
+            return "${FAILED_QUERY_EXIT:-0}"
             ;;
         *)
             return 1
@@ -198,6 +198,15 @@ for case in "active active active /OK" \
     fi
 done
 FAILED_UNITS=""
+
+UNITS=([ssh]=active [cron]=active [app]=active)
+FAILED_UNITS="partial.service"
+FAILED_QUERY_EXIT=1
+run_services
+[[ "${RESULT_METADATA[status]}:${RESULT_METRICS[failed_services]}:${RESULT_METRICS[failed_unit_names]:-}" == "WARNING:unavailable:" ]] &&
+    pass "Failed systemctl query discards partial output and reports unavailable" ||
+    fail "Failed systemctl query discards partial output and reports unavailable"
+unset FAILED_QUERY_EXIT FAILED_UNITS
 
 SERVICES='* cron'
 UNITS=([cron]=active)

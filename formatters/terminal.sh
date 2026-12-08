@@ -63,7 +63,10 @@ format_result() {
                     "$service" \
                     "${RESULT_METRICS["service_${service}"]:-UNKNOWN}"
             done < <(service_entries)
-            echo "Failed Services : ${RESULT_METRICS["failed_services"]}"
+            echo "Failed units     : ${RESULT_METRICS["failed_services"]:-unavailable}"
+            if [[ -n "${RESULT_METRICS["failed_unit_names"]:-}" ]]; then
+                echo "Failed unit names: ${RESULT_METRICS["failed_unit_names"]}"
+            fi
             ;;
 
         ports)
@@ -80,7 +83,7 @@ format_result() {
         connectivity)
             echo "Gateway          : ${RESULT_METRICS["gateway_status"]}"
             echo "DNS              : ${RESULT_METRICS["dns_status"]}"
-            echo "Internet         : ${RESULT_METRICS["internet_status"]}"
+            echo "HTTPS            : ${RESULT_METRICS["internet_status"]}"
             ;;
 
     esac
