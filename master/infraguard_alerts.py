@@ -12,15 +12,19 @@ Design: docs/architecture/alerting.md.
 """
 
 import getpass
+import http.client
 import json
 import os
+import ssl
 import sys
+from functools import partial
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import alert_config  # noqa: E402
 import alert_telegram  # noqa: E402
+import tls_config  # noqa: E402
 
 SERVICE_USER = "infraguard-master"
 
@@ -30,14 +34,65 @@ def fail(message, code=1):
     return code
 
 
-def health_url(bind_address, port):
-    """URL of the receiver's health endpoint, reached locally."""
-    host = {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(bind_address, bind_address)
+def health_host(bind_address):
+    return {"": "127.0.0.1", "0.0.0.0": "127.0.0.1", "::": "::1"}.get(bind_address, bind_address)
 
+
+def health_url(bind_address, port):
+    """URL of the legacy HTTP receiver's health endpoint."""
+    host = health_host(bind_address)
     if ":" in host:
         host = f"[{host}]"
 
     return f"http://{host}:{port}/api/v1/health"
+
+
+def tls_health(bind_address, port, cert_file):
+    """Probe the local listener, authenticating its configured leaf."""
+    try:
+        pem = Path(cert_file).read_text(encoding="ascii")
+        leaf = ssl.PEM_cert_to_DER_cert(
+            pem[pem.index("-----BEGIN CERTIFICATE-----"):
+                pem.index("-----END CERTIFICATE-----") + len("-----END CERTIFICATE-----")])
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        # The local socket need not share the certificate's public DNS name.
+        # Trust only the configured leaf.
+        context.check_hostname = False
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        partial_chain = getattr(ssl, "VERIFY_X509_PARTIAL_CHAIN", None)
+        if partial_chain is not None:
+            context.verify_flags |= partial_chain
+            context.load_verify_locations(cadata=ssl.DER_cert_to_PEM_cert(leaf))
+        else:
+            # Older Python cannot use an issued leaf as a trust anchor.
+            # Check local validity here and exact peer identity before HTTP.
+            tls_config.certificate_summary(cert_file)
+            context.verify_mode = ssl.CERT_NONE
+        connection = http.client.HTTPSConnection(
+            health_host(bind_address), port, timeout=5, context=context)
+        try:
+            connection.connect()
+            if connection.sock.getpeercert(binary_form=True) != leaf:
+                return False
+            connection.request("GET", "/api/v1/health")
+            with connection.getresponse() as response:
+                return response.status == 200
+        finally:
+            connection.close()
+    except (OSError, ValueError, http.client.HTTPException):
+        return False
+
+
+def receiver_health_options(bind_address, http_port, tls):
+    if any(tls[key] for key in tls_config.TLS_KEYS if key != "MASTER_PLAIN_HTTP"):
+        try:
+            port = int(tls["MASTER_TLS_PORT"] or tls_config.DEFAULT_TLS_PORT)
+            if not 1 <= port <= 65535 or not tls["MASTER_TLS_KEY_FILE"]:
+                raise ValueError("Invalid receiver TLS configuration")
+        except ValueError:
+            return {"health_check": lambda: False}
+        return {"health_check": partial(tls_health, bind_address, port, tls["MASTER_TLS_CERT_FILE"])}
+    return {"health_url": health_url(bind_address, http_port)}
 
 
 # ----------------------------------------------------------------------
@@ -64,7 +119,8 @@ def command_run():
     engine = alert_engine.AlertEngine(
         receiver.MASTER_STATE_DIR,
         settings,
-        health_url=health_url(receiver.MASTER_BIND_ADDRESS, receiver.MASTER_PORT),
+        **receiver_health_options(receiver.MASTER_BIND_ADDRESS, receiver.MASTER_PORT,
+                                  tls_config.settings(receiver.MASTER_CONFIG)),
     )
     return engine.run()
 

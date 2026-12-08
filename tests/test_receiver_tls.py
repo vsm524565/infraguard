@@ -14,10 +14,12 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "master"))
 
+import infraguard_alerts  # noqa: E402
 import tls_config  # noqa: E402
 
 
@@ -203,6 +205,36 @@ class LoopbackTests(unittest.TestCase):
     def test_untrusted_client_trust_fails(self):
         with self.assertRaises(ssl.SSLCertVerificationError):
             self.client(cafile=self.f.path("other.crt"))
+
+    def test_alerting_probes_configured_tls_with_dns_only_certificate(self):
+        cert, key = self.f.path("other.crt"), self.f.path("other.key")
+        server = tls_config.TLSHTTPServer(
+            ("127.0.0.1", 0), Ok, tls_config.server_context(cert, key))
+        # A rejected peer can close the TLS socket before sending HTTP.
+        error_handler = patch.object(server, "handle_error")
+        error_handler.start()
+        self.addCleanup(error_handler.stop)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        port = str(server.server_address[1])
+        options = infraguard_alerts.receiver_health_options(
+            "0.0.0.0", 8080, values(cert, key, port, plain="yes"))
+        self.assertTrue(options["health_check"]())
+        wrong_cert = infraguard_alerts.receiver_health_options(
+            "0.0.0.0", 8080, values(self.f.path("good.crt"), key, port))
+        self.assertFalse(wrong_cert["health_check"]())
+        with patch.object(ssl, "VERIFY_X509_PARTIAL_CHAIN", None, create=True):
+            self.assertTrue(options["health_check"]())
+            self.assertFalse(wrong_cert["health_check"]())
+
+    def test_alerting_legacy_listener_and_malformed_tls_configuration(self):
+        self.assertEqual(infraguard_alerts.receiver_health_options("::", 8080, values(plain="yes")),
+                         {"health_url": "http://[::1]:8080/api/v1/health"})
+        options = infraguard_alerts.receiver_health_options(
+            "0.0.0.0", 8080, values(cert=self.f.path("other.crt"), plain="yes"))
+        self.assertFalse(options["health_check"]())
 
     def test_tls_1_1_client_refused(self):
         with self.assertRaises((ssl.SSLError, OSError)):

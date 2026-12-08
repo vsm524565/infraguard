@@ -326,12 +326,13 @@ def conditions(component, status, metrics, recorded_items=None):
 
 class AlertEngine:
 
-    def __init__(self, state_dir, settings, now=None, health_url=None):
+    def __init__(self, state_dir, settings, now=None, health_url=None, *, health_check=None):
         self.state_dir = Path(state_dir)
         self.root = self.state_dir / "alerts"
         self.settings = settings
         self.now = time.time() if now is None else now
         self.health_url = health_url
+        self.health_check = health_check
         self.pending = []       # notifications queued in this run
         self.hostnames = {}
         self.incidents = {}     # id -> incident (open, or resolved < 30 min ago)
@@ -1070,12 +1071,15 @@ class AlertEngine:
     # -- receiver health --------------------------------------------------
 
     def _check_receiver(self, state):
-        if not self.health_url:
+        if self.health_check is None and not self.health_url:
             return
 
         try:
-            with urllib.request.urlopen(self.health_url, timeout=5) as response:
-                healthy = response.status == 200
+            if self.health_check is not None:
+                healthy = self.health_check()
+            else:
+                with urllib.request.urlopen(self.health_url, timeout=5) as response:
+                    healthy = response.status == 200
         except (urllib.error.URLError, OSError, ValueError):
             healthy = False
 
