@@ -139,6 +139,28 @@ installer show the first 16 hexadecimal characters of that SHA-256 digest.
   and type the confirmation. This removes the Agent service, software, configuration
   and keys. It retains logs, recovery data and time synchronization.
 
+### Serve onboarding packages over HTTPS
+
+Use a separate HTTPS hostname for Agent downloads. A static web server can serve
+the packages from the same machine as the Master and panel, or from a different
+machine. The download host only needs the public release files.
+
+1. Publish the verified `install-agent.sh` and `infraguard-agent-<version>.tar.gz`
+   together under a versioned path such as `/infraguard/agent/0.3.14/`. Serve both
+   files directly at their final URLs. The generated command does not follow
+   redirects when fetching the bootstrap script.
+2. From the network where new Agents run, verify the hostname and certificate,
+   fetch both files over HTTPS, and compare their SHA-256 checksums with the
+   release artifacts. Keep each versioned directory bound to the same files.
+3. In `/etc/infraguard-master/onboarding.conf`, set `AGENT_PACKAGE_URL` to the
+   versioned directory URL and set the matching `AGENT_VERSION`,
+   `AGENT_BOOTSTRAP_SHA256`, and `AGENT_ARCHIVE_SHA256` together. This changes the
+   generated install command. The receiver stays at `AGENT_ENDPOINT`, and existing
+   Agents continue sending to their stored endpoint.
+4. Create a fresh session and confirm that its command uses the new URL and that
+   an Agent can download, enroll, and send its first heartbeat. Keep the previous
+   onboarding configuration available to restore if the new download host fails.
+
 ### Agent installer options
 
 Pass these as environment variables on the same `sudo` line. Options marked *saved* are written to `/etc/infraguard/agent.conf` and kept by later upgrades that do not set them again.
