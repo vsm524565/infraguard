@@ -239,6 +239,7 @@ export function createDomainsController({ client, saveClient = null, el, pill, f
       ),
       el('div', { class: 'actions' },
         el('p', { class: 'muted' }, 'Freshness shown separately from Primary HTTPS'),
+        el('a', { class: 'btn', href: '#/domains/import' }, 'Import from inventory'),
         el('a', { class: 'btn primary', href: '#/domains/setup' }, hasSetupDraft() ? 'Continue domain draft' : 'Add domain')
       )
     );

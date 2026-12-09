@@ -35,6 +35,7 @@ sys.path.insert(0, str(HERE))
 
 import auth  # noqa: E402
 import domain_notifications_api  # noqa: E402
+import domain_import_api  # noqa: E402
 import domain_writes  # noqa: E402
 import isolation  # noqa: E402
 import panel_gateway  # noqa: E402
@@ -519,7 +520,8 @@ class PanelHandler(BaseHTTPRequestHandler):
             if notifications and self.command != "POST":
                 domain = domain_notifications_api.check_get(self.command, self.path, grouped)
                 return self.send_json(*domain_notifications_api.Notifications(writer, self.app.gateway).read(domain))
-            if not notifications and route not in (domain_writes.SAVE_PATH, domain_writes.UPDATE_PATH):
+            importing = domain_import_api.is_route(route)
+            if not notifications and not importing and route not in (domain_writes.SAVE_PATH, domain_writes.UPDATE_PATH):
                 raise panel_gateway.Refusal(404, "not_found", "No such panel endpoint.")
             if self.command == "POST":
                 if not self.same_origin():
@@ -534,6 +536,9 @@ class PanelHandler(BaseHTTPRequestHandler):
             if notifications:
                 domain, length = domain_notifications_api.check_post(self.command, self.path,
                                                                      grouped, origins)
+            elif importing:
+                length = domain_writes.check_save(self.command, self.path, grouped, origins,
+                                                  path=route, limit=domain_import_api.MAX_BODY_BYTES)
             else:
                 length = domain_writes.check_save(self.command, self.path, grouped, origins,
                                                   path=route)
@@ -543,6 +548,11 @@ class PanelHandler(BaseHTTPRequestHandler):
                 verb = "notifications"
                 status, body, headers = domain_notifications_api.Notifications(writer).save(
                     domain, raw, session.username)
+            elif importing:
+                verb = "import"
+                action = "preview" if route == domain_import_api.PREVIEW_PATH else "add"
+                status, body, headers = getattr(domain_import_api.Importer(writer), action)(
+                    raw, session.username)
             else:
                 verb = "save" if route == domain_writes.SAVE_PATH else "update"
                 status, body, headers = getattr(writer, verb)(raw, session.username)
@@ -551,7 +561,7 @@ class PanelHandler(BaseHTTPRequestHandler):
                 return self.json_error(408, "request_timeout", "The request body did not arrive in time.")
             allow = [("Allow", refusal.allow)] if refusal.status == 405 else []
             return self.json_error(refusal.status, refusal.code, refusal.message, allow)
-        result = body.get("save") or {}
+        result = body.get("save") or body.get("import") or {}
         self.log_message("domain %s %s for %s by %s", verb, result.get("status", status),
                          result.get("domain"), session.username)
         self.send_json(status, body, headers)

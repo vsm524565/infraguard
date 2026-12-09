@@ -471,9 +471,10 @@ def _locked(journal, records, preview, config_path, actor, request_id, expected_
 
 
 def _commit(journal, config_path, body, revision, actor, request_id, digest, name,
-            from_revision, now, errors, op=None):
+            from_revision, now, errors, op=None, extra=None):
     """Write, check, record intent, replace, record committed. op names a
-    non-create operation in both records; a create's records have none."""
+    non-create operation in both records; a create's records have none.
+    extra: more fields for both records (domain_import lists its domains)."""
     try:
         temp = _write_temp(config_path, body)
     except OSError as error:
@@ -490,6 +491,8 @@ def _commit(journal, config_path, body, revision, actor, request_id, digest, nam
                   "config_sha256": _sha256(body)}
         if op is not None:
             intent["op"] = op
+        if extra:
+            intent.update(extra)
         try:
             _append(journal, intent)
         except OSError as error:

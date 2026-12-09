@@ -623,6 +623,119 @@ def alerting_payload(scenario, now_s):
     }
 
 
+IMPORT_SUITE = r"""
+    async function runImportSuite() {
+      const PRE = '/api/v1/panel/domains/import/preview';
+      const ADD = '/api/v1/panel/domains/import/add';
+      const originalFetch = fetch.bind(window);
+      document.head.append(Object.assign(document.createElement('meta'), { name: 'infraguard-csrf', content: 'test-csrf' }));
+      const screen = document.getElementById('screen');
+      const byId = id => document.getElementById(id);
+      const text = () => screen.innerText;
+      const feedback = () => byId('import-feedback').textContent;
+      const inv = sites => JSON.stringify({ schema: 'infraguard.domain-inventory', schema_version: 1,
+        source: { kind: 'aapanel', label: 'dssa-lab-111' }, sites });
+      const EXAMPLE = inv([{ name: 'example.com', aliases: ['www.example.com'] }]);
+      const MIXED = inv([{ name: 'shop-lab.com' }, { name: 'igr-tenant.com', aliases: ['www.igr-tenant.com'] },
+        { name: 'igr-tenant.example.test', aliases: ['www.igr-tenant.example.test'] }]);
+      const saved = new Set();
+      const calls = [];
+      let down = false;
+      const reply = (status, body) => new Response(JSON.stringify({ api_version: '1', ...body }), { status });
+      const names = parsed => {
+        const out = new Map();
+        for (const site of parsed.sites) for (const host of [site.name, ...(site.aliases || [])]) {
+          const www = host.startsWith('www.'); const apex = www ? host.slice(4) : host;
+          out.set(apex, out.get(apex) || www);
+        }
+        return out;
+      };
+      const row = (domain, www) => {
+        const ok = /^[a-z0-9-]+\.com$/.test(domain);
+        return { domain, include_www: www, status: !ok ? 'invalid' : saved.has(domain) ? 'already_present' : 'new',
+          errors: ok ? [] : ['domain: must be a registered .com name such as example.com'] };
+      };
+      window.fetch = async (path, init = {}) => {
+        const p = String(path);
+        if (p !== PRE && p !== ADD) return originalFetch(path, init);
+        const body = JSON.parse(init.body);
+        calls.push({ path: p, body: init.body, csrf: init.headers ? init.headers['X-CSRF-Token'] : null });
+        if (down && p === ADD) throw new TypeError('network');
+        if (body.inventory.source && body.inventory.source.api_key) {
+          return reply(422, { import: { status: 'invalid', problems: ['source.api_key: unknown field'] }, error: { code: 'invalid_inventory', message: 'x' } });
+        }
+        const items = [...names(body.inventory)].map(([d, w]) => row(d, w));
+        if (p === PRE) return reply(200, { import: { status: 'preview', items, revision: saved.size ? 1 : 0, ignored_hostnames: 0 } });
+        const added = [];
+        for (const d of body.selected) {
+          const item = items.find(i => i.domain === d);
+          if (item && item.status === 'new') { saved.add(d); added.push({ ...item, status: 'added' }); }
+        }
+        return reply(200, { import: { status: added.length ? 'saved' : 'unchanged', items: added, revision: added.length ? 1 : 0 } });
+      };
+
+      await waitFor(() => Boolean(byId('servers-search')), 'initial servers');
+      await goHash('#/domains/import');
+      await waitFor(() => Boolean(byId('import-inventory')), 'import view');
+      check('heading, labelled textarea, hint without a credential field, no table yet',
+        Boolean(document.querySelector('label[for="import-inventory"]')) && text().includes('Import domains')
+        && text().includes('no credentials belong here') && !document.querySelector('table'));
+      checkNoOverflow('import view 375px');
+
+      const type = value => { const area = byId('import-inventory'); area.value = value; area.dispatchEvent(new Event('input', { bubbles: true })); };
+      type('{not json'); byId('import-preview').click(); await tick(40);
+      check('invalid JSON is refused locally and sends nothing', feedback().includes('not valid JSON') && calls.length === 0);
+
+      type(JSON.stringify({ ...JSON.parse(EXAMPLE), source: { kind: 'aapanel', label: 'x', api_key: 'SECRET-VALUE-XYZ' } }));
+      byId('import-preview').click();
+      await waitFor(() => feedback().includes('documented format'), 'refused preview');
+      check('refused inventory shows a code-chosen message and never echoes the value',
+        !text().includes('SECRET-VALUE') && !text().includes('api_key') && !document.querySelector('table'));
+
+      type(EXAMPLE); byId('import-preview').click();
+      await waitFor(() => Boolean(document.querySelector('table')), 'preview table');
+      const first = calls[calls.length - 1];
+      check('preview POST carries the CSRF header and only the inventory', first.path === PRE && first.csrf === 'test-csrf'
+        && Object.keys(JSON.parse(first.body)).join() === 'inventory');
+      check('example.com: one new row, www noted, selected, nothing added yet',
+        document.querySelectorAll('tbody tr').length === 1 && text().includes('example.com') && /also checks www/i.test(text())
+        && byId('import-example.com').checked && byId('import-add').textContent === 'Add 1 selected'
+        && feedback().includes('Nothing was added') && saved.size === 0);
+
+      down = true; byId('import-add').click();
+      await waitFor(() => byId('import-add') && byId('import-add').textContent === 'Retry add', 'unresolved add');
+      const firstAdd = calls.filter(c => c.path === ADD)[0];
+      check('a network failure keeps the selection and offers Retry add with the same request', feedback().includes('not confirmed') && saved.size === 0);
+      down = false; byId('import-add').click();
+      await waitFor(() => feedback().includes('1 domain added'), 'add done');
+      const adds = calls.filter(c => c.path === ADD);
+      const bodyOf = c => JSON.parse(c.body);
+      check('retry resent the identical body (same request ID); body is request_id, inventory, selected only',
+        adds.length === 2 && adds[0].body === adds[1].body && adds[1].csrf === 'test-csrf'
+        && Object.keys(bodyOf(adds[1])).sort().join() === 'inventory,request_id,selected' && bodyOf(adds[1]).selected.join() === 'example.com');
+      check('result: configuration revision, no crontab, no notification; list refreshed to Already monitored',
+        feedback().includes('revision 1') && feedback().includes('no notification was sent') && text().includes('Already monitored')
+        && !byId('import-example.com') && byId('import-add').disabled);
+
+      type(MIXED); byId('import-preview').click();
+      await waitFor(() => document.querySelectorAll('tbody tr').length === 3, 'mixed preview');
+      check('mixed inventory: new rows selectable, the .test site is Not accepted with the reason and no checkbox',
+        Boolean(byId('import-shop-lab.com')) && Boolean(byId('import-igr-tenant.com'))
+        && !byId('import-igr-tenant.example.test') && text().includes('Not accepted') && text().includes('registered .com name'));
+      byId('import-shop-lab.com').click();
+      check('unchecking changes the button count', byId('import-add').textContent === 'Add 1 selected');
+      byId('import-add').click();
+      await waitFor(() => feedback().includes('1 domain added'), 'second add');
+      const adds2 = calls.filter(c => c.path === ADD);
+      check('a different selection is a new request with a new request ID',
+        bodyOf(adds2[2]).request_id !== bodyOf(adds2[0]).request_id && bodyOf(adds2[2]).selected.join() === 'igr-tenant.com');
+      check('no markup injected from text (names are text nodes)', !screen.querySelector('script, img'));
+      checkNoOverflow('import preview 375px');
+    }
+"""
+
+
+
 class SyntheticMainHandler(http.server.BaseHTTPRequestHandler):
     """Serves only the harness page, master/panel/static assets, and synthetic
     GET Operator API v1 routes on loopback."""
@@ -660,6 +773,10 @@ class SyntheticMainHandler(http.server.BaseHTTPRequestHandler):
             elif qs.get("suite") == ["telegram"]:
                 page = page.replace("    try {\n      if (mode === 'desktop')", TELEGRAM_SUITE
                                     + "    try {\n      if (mode === 'telegram') await runTelegramSuite();\n"
+                                    + "      else if (mode === 'desktop')")
+            elif qs.get("suite") == ["import"]:
+                page = page.replace("    try {\n      if (mode === 'desktop')", IMPORT_SUITE
+                                    + "    try {\n      if (mode === 'import') await runImportSuite();\n"
                                     + "      else if (mode === 'desktop')")
             elif qs.get("suite") == ["notifications"]:
                 page = page.replace("    try {\n      if (mode === 'desktop')", NOTIFICATIONS_SUITE
@@ -832,6 +949,9 @@ class MainReadOnlyUIBrowserTests(unittest.TestCase):
 
     def test_telegram_settings_card_375px(self):
         self.assertEqual(self.run_suite("telegram", 375, 812, frame=True)["total"], 21)
+
+    def test_domain_import_view_375px(self):
+        self.assertEqual(self.run_suite("import", 375, 812, frame=True)["total"], 14)
 
     def test_mobile_390x844_responsive_and_split_failure(self):
         result = self.run_suite("mobile390", 390, 844, frame=True)

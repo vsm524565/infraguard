@@ -7,6 +7,8 @@ import { createServersController, parseServersQuery, parseAgentDetailQuery } fro
 import { createMasterStatusController } from './master-status.js';
 import { createDomainsController } from './domains.js';
 import { createDomainSetupController } from './domain-setup.js';
+import { createDomainImportController } from './domain-import.js';
+import { createImportClient } from './domain-import-client.js';
 import { createSetupPreviewClient } from './domain-setup-client.js';
 import { createSetupSaveClient } from './domain-save-client.js';
 import { createDomainEditClient } from './domain-edit-client.js';
@@ -189,6 +191,16 @@ function parseRoute() {
   if (section === 'domains' && parts.length === 1) {
     const q = rawQuery || (client.isFixtureMode ? 'limit=3' : '');
     return { view: 'domains_list', nav: 'domains', rawQuery: q };
+  }
+  if (section === 'domains' && parts[1] === 'import') {
+    // "import" can never be a monitored domain (not a .com name).
+    if (parts.length !== 2 || rawQuery) {
+      return {
+        view: 'invalid_route', nav: 'domains', status: 404, code: 'not_found',
+        message: 'Unknown Import domains route.', backHref: lastDomainsHash, backLabel: 'Back to Domains'
+      };
+    }
+    return { view: 'domain_import', nav: 'domains' };
   }
   if (section === 'domains' && parts[1] === 'setup') {
     // "setup" can never be a monitored domain (not a .com name).
@@ -462,6 +474,12 @@ const domainSetup = createDomainSetupController({
   getLastDomainsHash: () => lastDomainsHash
 });
 
+const domainImport = createDomainImportController({
+  importClient: createImportClient({ fixture: client.isFixtureMode }),
+  el, pill, announce, screen,
+  getLastDomainsHash: () => lastDomainsHash
+});
+
 const domains = createDomainsController({
   client, saveClient, el, pill, fmtTime, announce, screen,
   getLastDomainsHash: () => lastDomainsHash,
@@ -508,6 +526,9 @@ async function runRoute({ append = null } = {}) {
       if (outcome && outcome.focusTarget === 'heading') focusHeading();
     } else if (route.view === 'domain_setup') {
       const outcome = domainSetup.render(signal);
+      if (outcome && outcome.focusTarget === 'heading') focusHeading();
+    } else if (route.view === 'domain_import') {
+      const outcome = domainImport.render(signal);
       if (outcome && outcome.focusTarget === 'heading') focusHeading();
     } else if (route.view === 'domain_edit') {
       const outcome = await domainEdit.render(route.domain, signal);

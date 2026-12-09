@@ -114,7 +114,7 @@ def check_entry(method, target, headers):
     return domain
 
 
-def check_save(method, target, headers, origins, path=SAVE_PATH):
+def check_save(method, target, headers, origins, path=SAVE_PATH, limit=MAX_SAVE_BYTES):
     """Body length of an accepted save (or update, by path) request; the
     same rules as the preview (panel_gateway.check_preview) with this path
     and size."""
@@ -141,8 +141,8 @@ def check_save(method, target, headers, origins, path=SAVE_PATH):
     value = lengths[0].strip()
     if not value.isascii() or not value.isdigit() or len(value) > 9:
         raise Refusal(400, "invalid_request", "Content-Length is not a whole number.")
-    if int(value) > MAX_SAVE_BYTES:
-        raise Refusal(413, "invalid_request", f"Request body over {MAX_SAVE_BYTES} bytes.")
+    if int(value) > limit:
+        raise Refusal(413, "invalid_request", f"Request body over {limit} bytes.")
     if not json_media(headers.get("content-type") or []):
         raise Refusal(415, "unsupported_media_type", "Send the body as application/json.")
     return int(value)

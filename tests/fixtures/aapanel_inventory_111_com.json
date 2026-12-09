@@ -1,0 +1,11 @@
+{
+  "schema": "infraguard.domain-inventory",
+  "schema_version": 1,
+  "source": {"kind": "aapanel", "label": "dssa-lab-111"},
+  "sites": [
+    {"name": "igr-tenant.com", "aliases": ["www.igr-tenant.com"]},
+    {"name": "shop-lab.com"},
+    {"name": "app.shop-lab.com", "aliases": ["*.shop-lab.com"]},
+    {"name": "IGR-TENANT.com.", "aliases": []}
+  ]
+}
