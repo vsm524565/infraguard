@@ -41,6 +41,7 @@ from pathlib import Path
 
 import alert_domain_routing as routing
 import alert_telegram
+import alert_test_queue
 import operator_view
 
 OK, WARNING, CRITICAL = "OK", "WARNING", "CRITICAL"
@@ -1368,11 +1369,64 @@ class AlertDelivery:
 
     def send_all(self):
         scrub_failures(self.state)
+        self._credentials_changed()
         for channel in self.settings.channels:
             self._send_channel(channel)
 
         if "telegram" in self.settings.channels:
             routing.deliver(self)   # outbox/telegram-routes, per destination
+
+        alert_test_queue.deliver(self)   # explicit panel tests; works while disabled
+
+    def _credentials_changed(self):
+        """New credentials (ALERT_CREDENTIAL_REVISION changed since the last
+        run): a refusal or backoff earned with the old token or chat says
+        nothing about the new one, so forget it and let queued
+        notifications go at once instead of after their hourly retry."""
+        revision = getattr(self.settings, "credential_revision", 0)
+        # A digest of what is actually configured, kept only here: a token or
+        # chat edited by hand without adding 1 to the revision is noticed too.
+        digest = hashlib.sha256(
+            f"{self.settings.telegram_token}\0{self.settings.telegram_chat_id}".encode()).hexdigest()
+        previous = self.state.get("credential_digest")
+        edited = previous is not None and previous != digest
+        changed = self.state.get("credential_revision", 0) != revision
+
+        self.state["credential_digest"] = digest
+
+        if not changed and not edited:
+            return
+
+        self.state["credential_revision"] = revision
+
+        if edited and not changed:
+            ended = alert_test_queue.supersede_live(self.root, self.now)
+            log("WARN", "The Telegram token or chat was edited without a new ALERT_CREDENTIAL_REVISION"
+                f"{f'; {ended} waiting test(s) were not sent' if ended else ''}. "
+                "Use `infraguard-alerts setup` or the panel, or add 1 to the revision when editing by hand.")
+        channels = self.state.get("channels")
+        groups = [channels.get("telegram")] if isinstance(channels, dict) else []
+        routes = self.state.get("routes")
+        groups += list(routes.values()) if isinstance(routes, dict) else []
+
+        for entry in groups:
+            if isinstance(entry, dict):
+                entry.pop("config_error", None)
+                entry.pop("failing_since", None)
+
+        for name in ("telegram", routing.ROUTES_CHANNEL):
+            for path in sorted((self.root / "outbox" / name).glob("*.json")):
+                try:
+                    item = json.loads(path.read_text(encoding="utf-8"))
+                except (OSError, ValueError):
+                    continue
+
+                if isinstance(item, dict) and isinstance(item.get("next_attempt"), (int, float)) \
+                        and item["next_attempt"] > self.now:
+                    item["next_attempt"] = self.now
+                    atomic_write_json(path, item)
+
+        log("INFO", "Telegram credentials changed; queued notifications are tried again now.")
 
     def _send(self, channel, text):
         if channel == "telegram":

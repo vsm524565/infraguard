@@ -20,6 +20,8 @@ these routes exist:
     POST /api/v1/operator/onboarding/sessions
     GET  /api/v1/operator/onboarding/sessions/<session-id>
     POST /api/v1/operator/onboarding/sessions/<session-id>/cancel
+    GET  /api/v1/operator/alerting/telegram   (answer rebuilt from allowlisted keys)
+    POST /api/v1/operator/alerting/telegram/{credentials,enabled,test,clear}
 
 The preview (docs/architecture/domain-setup-api.md) checks a draft and
 saves nothing. Because it is a POST, the gateway accepts it only when the
@@ -82,6 +84,9 @@ JSON_MEDIA = "application/json"
 ALERTING_PATH = PREFIX + "/alerting/status"
 ONBOARDING_PATH = PREFIX + "/onboarding/sessions"
 MAX_ONBOARDING_BYTES = 1024
+TELEGRAM_PATH = PREFIX + "/alerting/telegram"
+TELEGRAM_KINDS = ("credentials", "enabled", "test", "clear")
+MAX_TELEGRAM_BYTES = 2048
 RUNTIME_TIMEOUT = 3.0               # the panel's own read of the alerting status
 
 # Query parameters per route, in the order they are sent upstream.
@@ -191,6 +196,10 @@ def upstream_target(method, target, headers):
         if parts.query:
             raise Refusal(400, "invalid_request", "This endpoint takes no query parameters.")
         return ONBOARDING_PATH + "/" + segments[2]
+    if segments == ["alerting", "telegram"]:
+        if parts.query:
+            raise Refusal(400, "invalid_request", "This endpoint takes no query parameters.")
+        return TELEGRAM_PATH
     if segments == ["alerting", "status"]:
         route, path = "alerting", ALERTING_PATH
     elif len(segments) == 1 and segments[0] in ID_ROUTES:
@@ -233,6 +242,19 @@ def onboarding_route(target):
         return "get"
     if len(parts) == 2 and parts[1] == "cancel":
         return "cancel"
+    return None
+
+
+def telegram_route(target):
+    """"get", one of TELEGRAM_KINDS, or None for exactly the Telegram
+    settings routes."""
+    path = target.split("#", 1)[0].split("?", 1)[0]
+    if path == TELEGRAM_PATH:
+        return "get"
+    if path.startswith(TELEGRAM_PATH + "/"):
+        kind = path[len(TELEGRAM_PATH) + 1:]
+        if kind in TELEGRAM_KINDS:
+            return kind
     return None
 
 
@@ -441,6 +463,82 @@ def _onboarding_answer(status, body, kind):
     return {**body, "os": family}
 
 
+TELEGRAM_ERROR_CODES = {
+    "invalid_request", "unsupported_media_type", "stale_revision", "not_configured",
+    "backlog_unacknowledged", "test_pending", "test_too_soon", "state_unavailable", "busy",
+    "helper_unavailable", "config_unavailable", "forbidden", "not_found", "method_not_allowed",
+}
+TELEGRAM_TEST_STATES = ("queued", "sent", "failed", "expired", "superseded")
+
+
+def _int(value, null=False):
+    return (null and value is None) or (type(value) is int and 0 <= value <= 999999999)
+
+
+def _telegram_credentials(value):
+    if (not isinstance(value, dict) or set(value) != {"state", "revision", "enabled", "masked"}
+            or value["state"] not in ("configured", "unset", "unavailable")
+            or not _int(value["revision"], null=True)
+            or not (value["enabled"] is None or isinstance(value["enabled"], bool))
+            or not (value["masked"] is None
+                    or (isinstance(value["masked"], str) and re.fullmatch(r"\*\*\*(?:[0-9]{4})?", value["masked"])))):
+        return None
+    return {key: value[key] for key in ("state", "revision", "enabled", "masked")}
+
+
+def _telegram_test(value, queued=False):
+    keys = {"id", "state", "revision", "requested_at"} if queued else \
+        {"id", "state", "code", "revision", "requested_at", "finished_at"}
+    if (not isinstance(value, dict) or set(value) != keys
+            or not isinstance(value["id"], str) or not re.fullmatch(r"[0-9a-f]{32}", value["id"])
+            or value["state"] not in TELEGRAM_TEST_STATES or not _int(value["revision"])
+            or not _number(value["requested_at"])):
+        return None
+    if not queued and (not (value["code"] is None or (isinstance(value["code"], str)
+                            and re.fullmatch(r"[a-z_]{1,32}", value["code"])))
+                       or not (value["finished_at"] is None or _number(value["finished_at"]))):
+        return None
+    return {key: value[key] for key in keys}
+
+
+def _telegram_answer(status, body, kind):
+    """The answer rebuilt from allowlisted, validated fields, or None.
+    No free text from upstream is passed on, so a token can never leak."""
+    if not isinstance(body, dict) or body.get("api_version") != API_VERSION:
+        return None
+    if status >= 400:
+        err = body.get("error")
+        if not isinstance(err, dict) or err.get("code") not in TELEGRAM_ERROR_CODES:
+            return None
+        clean = {"code": err["code"], "message": "The Telegram settings request could not be completed."}
+        extra = {field: body[field] for field in ("revision", "backlog", "retry_after") if field in body}
+        if any(not _int(value) for value in extra.values()):
+            return None
+        return {"api_version": API_VERSION, "error": clean, **extra}
+    if kind == "get":
+        telegram = body.get("telegram")
+        if status != 200 or set(body) != {"api_version", "telegram"} or not isinstance(telegram, dict) \
+                or set(telegram) != {"credentials", "test"}:
+            return None
+        credentials = _telegram_credentials(telegram["credentials"])
+        test = None if telegram["test"] is None else _telegram_test(telegram["test"])
+        if credentials is None or (telegram["test"] is not None and test is None):
+            return None
+        return {"api_version": API_VERSION, "telegram": {"credentials": credentials, "test": test}}
+    if kind == "test":
+        if status != 202 or set(body) != {"api_version", "test", "audit"} \
+                or body["audit"] not in ("recorded", "incomplete"):
+            return None
+        test = _telegram_test(body["test"], queued=True)
+        return None if test is None else {"api_version": API_VERSION, "test": test, "audit": body["audit"]}
+    if (status != 200 or set(body) != {"api_version", "credentials", "changed", "audit"}
+            or body["audit"] not in ("recorded", "incomplete") or not isinstance(body["changed"], bool)):
+        return None
+    credentials = _telegram_credentials(body["credentials"])
+    return None if credentials is None else {"api_version": API_VERSION, "credentials": credentials,
+                                             "changed": body["changed"], "audit": body["audit"]}
+
+
 def forward(socket_path, target, timeout=UPSTREAM_TIMEOUT, body=None):
     """(status, body) from the operator API for an already checked target:
     a GET, or with `body` (bytes) a POST of application/json. The gateway
@@ -517,6 +615,13 @@ def exchange(socket_path, target, timeout=UPSTREAM_TIMEOUT, body=None):
             expected_id = target[len(ONBOARDING_PATH) + 1:].split("/", 1)[0]
             if body.get("session_id") != expected_id:
                 return invalid
+    elif telegram_route(target):
+        try:
+            body = _telegram_answer(status, body, telegram_route(target))
+        except (TypeError, ValueError, KeyError):
+            body = None
+        if not 200 <= status <= 599 or body is None:
+            return invalid
     elif not 200 <= status <= 599 or not _valid_answer(status, body, preview=method == "POST"):
         return invalid
     if status == 200 and target == ALERTING_PATH:
@@ -569,6 +674,13 @@ class PanelGateway:
                 elif not valid_session_id(path[len(ONBOARDING_PATH) + 1:-len("/cancel")]):
                     raise Refusal(404, "unknown_session", "Session not found.")
                 length = check_preview(method, target, headers, self.origins, path=path, limit=MAX_ONBOARDING_BYTES)
+                body = read_request_body(read_body, length)
+                return (*forward(self.socket_path, path, self.timeout, body=body), None)
+            tkind = telegram_route(target)
+            if tkind in TELEGRAM_KINDS:
+                path = target.split("?", 1)[0]
+                length = check_preview(method, target, headers, self.origins, path=path,
+                                       limit=MAX_TELEGRAM_BYTES)
                 body = read_request_body(read_body, length)
                 return (*forward(self.socket_path, path, self.timeout, body=body), None)
             if is_preview(target):

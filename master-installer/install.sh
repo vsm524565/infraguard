@@ -90,6 +90,12 @@ MASTER_OPERATOR_COMMAND="${INFRAGUARD_OPERATOR_COMMAND_PATH:-/usr/bin/infraguard
 # state directory other than the default, this drop-in replaces those
 # paths; for the default one it is removed.
 MASTER_OPERATOR_STATE_DROPIN="${INFRAGUARD_OPERATOR_STATE_DROPIN_PATH:-$MASTER_OPERATOR_SERVICE_UNIT.d/state-paths.conf}"
+# Root-side writer of the Telegram settings (panel setup). A socket the
+# operator API service connects to; one root process per request.
+MASTER_ALERTS_CONFIG_SOCKET_UNIT="${INFRAGUARD_ALERTS_CONFIG_SOCKET_UNIT_PATH:-/etc/systemd/system/infraguard-alerts-config.socket}"
+MASTER_ALERTS_CONFIG_SERVICE_UNIT="${INFRAGUARD_ALERTS_CONFIG_SERVICE_UNIT_PATH:-/etc/systemd/system/infraguard-alerts-config@.service}"
+ALERTS_CONFIG_SOCKET_WAS_ENABLED="unknown"
+ALERTS_CONFIG_SOCKET_WAS_ACTIVE="unknown"
 DEFAULT_MASTER_STATE_DIR="/var/lib/infraguard-master"
 OPERATOR_GROUP="infraguard-operator"
 OPERATOR_SOCKET="${INFRAGUARD_OPERATOR_SOCKET:-/run/infraguard-operator/operator.sock}"
@@ -235,6 +241,8 @@ backup_external_runtime() {
         "$MASTER_CONFIG_DIR/master.conf"
         "$MASTER_CONFIG_DIR/tls/receiver.crt"
         "$MASTER_CONFIG_DIR/tls/receiver.key"
+        "$MASTER_ALERTS_CONFIG_SOCKET_UNIT"
+        "$MASTER_ALERTS_CONFIG_SERVICE_UNIT"
     )
 
     local file
@@ -302,6 +310,8 @@ restore_external_runtime() {
         "$MASTER_CONFIG_DIR/master.conf"
         "$MASTER_CONFIG_DIR/tls/receiver.crt"
         "$MASTER_CONFIG_DIR/tls/receiver.key"
+        "$MASTER_ALERTS_CONFIG_SOCKET_UNIT"
+        "$MASTER_ALERTS_CONFIG_SERVICE_UNIT"
     )
 
     local file
@@ -935,7 +945,7 @@ provision_operator_state() {
     local enrollment="$MASTER_STATE_DIR/enrollment"
     local path
 
-    for path in "$alerts" "$alerts/incidents" "$alerts/incidents/open" "$alerts/audit" "$enrollment" "$enrollment/sessions"; do
+    for path in "$alerts" "$alerts/incidents" "$alerts/incidents/open" "$alerts/audit" "$alerts/tests" "$enrollment" "$enrollment/sessions"; do
         if [[ -L "$path" ]] || [[ -e "$path" && ! -d "$path" ]]; then
             log_error "Unexpected file type at $path (expected a directory)."
             return 1
@@ -948,8 +958,8 @@ provision_operator_state() {
 
     runuser -u "$MASTER_USER" -- sh -c '
         umask 027
-        mkdir -p -- "$1/incidents/open" "$1/audit" &&
-        chmod 0750 -- "$1" "$1/incidents" "$1/incidents/open" "$1/audit" &&
+        mkdir -p -- "$1/incidents/open" "$1/audit" "$1/tests" &&
+        chmod 0750 -- "$1" "$1/incidents" "$1/incidents/open" "$1/audit" "$1/tests" &&
         { [ -e "$1/run.lock" ] || : > "$1/run.lock"; } &&
         mkdir -p -- "$2/sessions" && chmod 0750 -- "$2" && chmod 0700 -- "$2/sessions"' sh "$alerts" "$enrollment" || {
         log_error "Could not provision the operator API state in $alerts."
@@ -1237,6 +1247,18 @@ begin_master_transaction() {
         ALERTS_TIMER_WAS_ACTIVE="true"
     else
         ALERTS_TIMER_WAS_ACTIVE="false"
+    fi
+
+    if systemctl is-enabled --quiet infraguard-alerts-config.socket 2>/dev/null; then
+        ALERTS_CONFIG_SOCKET_WAS_ENABLED="true"
+    else
+        ALERTS_CONFIG_SOCKET_WAS_ENABLED="false"
+    fi
+
+    if systemctl is-active --quiet infraguard-alerts-config.socket 2>/dev/null; then
+        ALERTS_CONFIG_SOCKET_WAS_ACTIVE="true"
+    else
+        ALERTS_CONFIG_SOCKET_WAS_ACTIVE="false"
     fi
 
     # The operator API service (absent before Master 0.4.5).
@@ -1690,6 +1712,8 @@ ALERT_CRITICAL_HOLD=0
 ALERT_REMINDER_INTERVAL=86400
 # outside monitor pinged every run (https); empty = off
 ALERT_HEARTBEAT_URL=
+# counts credential changes; not a secret; add 1 if you edit the token or chat by hand
+ALERT_CREDENTIAL_REVISION=0
 ALERTING
     then
         rm -f -- "$staged"
@@ -2076,9 +2100,24 @@ install_operator_units() {
     install -o root -g root -m 0755 \
         "$command_source" "$MASTER_OPERATOR_COMMAND" || return 1
 
+    local helper_unit
+    for helper_unit in infraguard-alerts-config.socket 'infraguard-alerts-config@.service'; do
+        if [[ ! -f "$MASTER_INSTALL_DIR/systemd/$helper_unit" || -L "$MASTER_INSTALL_DIR/systemd/$helper_unit" ]]; then
+            log_error "Settings helper unit not found: $helper_unit"
+            return 1
+        fi
+    done
+
+    install -o root -g root -m 0644 \
+        "$MASTER_INSTALL_DIR/systemd/infraguard-alerts-config.socket" \
+        "$MASTER_ALERTS_CONFIG_SOCKET_UNIT" || return 1
+    install -o root -g root -m 0644 \
+        "$MASTER_INSTALL_DIR/systemd/infraguard-alerts-config@.service" \
+        "$MASTER_ALERTS_CONFIG_SERVICE_UNIT" || return 1
+
     install_operator_state_dropin || return 1
 
-    log_info "Operator API unit and command installed."
+    log_info "Operator API unit, settings helper units and command installed."
 }
 
 
@@ -2112,7 +2151,8 @@ install_operator_state_dropin() {
 ReadWritePaths=
 ReadWritePaths=$alerts/incidents/open
 ReadWritePaths=$alerts/audit
-ReadWritePaths=$MASTER_STATE_DIR/enrollment"
+ReadWritePaths=$MASTER_STATE_DIR/enrollment
+ReadWritePaths=$alerts/tests"
 
     install -d -o root -g root -m 0755 "$(dirname -- "$dropin")" || return 1
     printf '%s\n' "$content" > "$dropin.new.$$" || return 1
@@ -2430,6 +2470,10 @@ enable_operator_service() {
     # restart, not start: an upgrade must run the new code.
     systemctl restart "$service" || return 1
 
+    # The settings helper's socket (a process starts only per request).
+    systemctl enable infraguard-alerts-config.socket || return 1
+    systemctl restart infraguard-alerts-config.socket || return 1
+
     while [[ ! -S "$OPERATOR_SOCKET" ]]; do
         if (( waited >= OPERATOR_START_SECONDS )); then
             log_error "Operator API socket did not appear: $OPERATOR_SOCKET"
@@ -2462,6 +2506,14 @@ enable_operator_service() {
 stop_operator_service() {
     local result=0
 
+    if systemctl is-active --quiet infraguard-alerts-config.socket 2>/dev/null; then
+        systemctl stop infraguard-alerts-config.socket || result=1
+    fi
+
+    if systemctl is-enabled --quiet infraguard-alerts-config.socket 2>/dev/null; then
+        systemctl disable infraguard-alerts-config.socket || result=1
+    fi
+
     if systemctl is-active --quiet infraguard-operator.service; then
         systemctl stop infraguard-operator.service || result=1
     fi
@@ -2476,6 +2528,16 @@ stop_operator_service() {
 
 restore_operator_service_state() {
     local result=0
+
+    case "$ALERTS_CONFIG_SOCKET_WAS_ENABLED" in
+        true)  systemctl enable infraguard-alerts-config.socket || result=1 ;;
+        *) ;;
+    esac
+
+    case "$ALERTS_CONFIG_SOCKET_WAS_ACTIVE" in
+        true)  systemctl start infraguard-alerts-config.socket || result=1 ;;
+        *) ;;
+    esac
 
     case "$OPERATOR_SERVICE_WAS_ENABLED" in
         true)  systemctl enable infraguard-operator.service || result=1 ;;

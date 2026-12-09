@@ -183,6 +183,37 @@ def choose_chat(token, bot_username):
     return None, None
 
 
+def save_telegram_settings(token, chat_id, name, seen, path=None):
+    """The final change of `setup`, under the lock the panel's helper takes.
+    `seen` is (revision, token, chat ID) as setup read them before it asked
+    anything: if the file differs now (the panel, another setup or a hand edit
+    changed it while this one waited for an answer) nothing is written.
+    Returns ("saved", new revision), ("stale", None) or ("busy", None).
+    A credential change always adds 1 to ALERT_CREDENTIAL_REVISION, so a test
+    queued for the old credentials is never sent with the new ones."""
+    try:
+        with alert_config.locked(path):
+            values = alert_config.read_values(path)
+            current = (values["ALERT_CREDENTIAL_REVISION"], values["ALERT_TELEGRAM_TOKEN"],
+                       values["ALERT_TELEGRAM_CHAT_ID"])
+
+            if current != seen:
+                return "stale", None
+
+            revision = alert_config.AlertSettings(values).credential_revision + 1
+            values.update({
+                "ALERT_CHANNELS": "telegram",
+                "ALERT_TELEGRAM_TOKEN": token,
+                "ALERT_TELEGRAM_CHAT_ID": chat_id,
+                "ALERT_MASTER_NAME": name,
+                "ALERT_CREDENTIAL_REVISION": str(revision),
+            })
+            alert_config.save(values, path)
+            return "saved", revision
+    except TimeoutError:
+        return "busy", None
+
+
 def command_setup():
     if os.geteuid() != 0:
         return fail("run as root: sudo infraguard-alerts setup", 2)
@@ -191,6 +222,8 @@ def command_setup():
         return fail("setup is interactive; run it on a terminal.", 2)
 
     values = alert_config.read_values()
+    seen = (values["ALERT_CREDENTIAL_REVISION"], values["ALERT_TELEGRAM_TOKEN"],
+            values["ALERT_TELEGRAM_CHAT_ID"])
 
     print("InfraGuard alerts: Telegram setup")
     print("Nothing is saved until a test message has arrived.")
@@ -249,19 +282,19 @@ def command_setup():
         print("Nothing saved. Check the chat and run setup again.")
         return 1
 
-    values.update({
-        "ALERT_CHANNELS": "telegram",
-        "ALERT_TELEGRAM_TOKEN": token,
-        "ALERT_TELEGRAM_CHAT_ID": chat_id,
-        "ALERT_MASTER_NAME": name,
-    })
-
     try:
-        alert_config.save(values)
+        outcome, revision = save_telegram_settings(token, chat_id, name, seen)
     except (alert_config.ConfigError, OSError) as error:
         return fail(f"settings not saved: {error}")
 
-    print(f"Saved in {alert_config.CONFIG_FILE}. Alerts start within 30 seconds.")
+    if outcome == "stale":
+        return fail("the alerting settings were changed while you were confirming (the panel, another "
+                    "setup or a hand edit). Nothing was saved. Run setup again.")
+
+    if outcome == "busy":
+        return fail("the alerting settings are being changed right now. Nothing was saved. Run setup again.")
+
+    print(f"Saved in {alert_config.CONFIG_FILE} (settings revision {revision}). Alerts start within 30 seconds.")
     return 0
 
 

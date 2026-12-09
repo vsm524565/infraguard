@@ -8,11 +8,14 @@ only by `infraguard-alerts setup` (or by hand). The token is never logged.
 Design: docs/architecture/alerting.md.
 """
 
+import contextlib
+import fcntl
 import grp
 import os
 import re
 import socket
 import tempfile
+import time
 from pathlib import Path
 
 CONFIG_FILE = Path(
@@ -37,6 +40,7 @@ DEFAULTS = {
     "ALERT_CRITICAL_HOLD": "0",
     "ALERT_REMINDER_INTERVAL": "86400",
     "ALERT_HEARTBEAT_URL": "",
+    "ALERT_CREDENTIAL_REVISION": "0",
 }
 
 COMMENTS = {
@@ -48,6 +52,7 @@ COMMENTS = {
     "ALERT_CRITICAL_HOLD": "seconds a CRITICAL must last before it is sent",
     "ALERT_REMINDER_INTERVAL": "seconds between reminders of an open problem; 0 = none",
     "ALERT_HEARTBEAT_URL": "outside monitor pinged every run (https); empty = off",
+    "ALERT_CREDENTIAL_REVISION": "counts credential changes; not a secret; add 1 if you edit the token or chat by hand",
 }
 
 # Bot tokens look like 123456789:AAH0abc... (Telegram Bot API).
@@ -57,6 +62,39 @@ HEARTBEAT_URL_PATTERN = re.compile(r"^https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Z
 
 MAX_HOLD_SECONDS = 86400
 MAX_REMINDER_SECONDS = 30 * 86400
+
+
+LOCK_WAIT = 5.0
+
+
+def acquire_lock(path=None, wait=None):
+    """An exclusive lock on <config>.lock, shared by every writer: the
+    panel's root helper, `infraguard-alerts setup` and anything else that
+    changes the file. Returns the descriptor (close it to release);
+    TimeoutError after `wait` seconds (default LOCK_WAIT)."""
+    wait = LOCK_WAIT if wait is None else wait
+    fd = os.open(Path(f"{Path(path or CONFIG_FILE)}.lock"),
+                 os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    deadline = time.monotonic() + wait
+
+    while True:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fd
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                os.close(fd)
+                raise TimeoutError("alerting.conf is being changed") from None
+            time.sleep(0.05)
+
+
+@contextlib.contextmanager
+def locked(path=None, wait=None):
+    fd = acquire_lock(path, wait)
+    try:
+        yield
+    finally:
+        os.close(fd)
 
 
 class ConfigError(ValueError):
@@ -142,6 +180,13 @@ class AlertSettings:
 
         if self.heartbeat_url and not HEARTBEAT_URL_PATTERN.fullmatch(self.heartbeat_url):
             raise ConfigError("ALERT_HEARTBEAT_URL must be an https:// URL.")
+
+        revision = values.get("ALERT_CREDENTIAL_REVISION", DEFAULTS["ALERT_CREDENTIAL_REVISION"])
+
+        if not re.fullmatch(r"[0-9]{1,9}", revision):
+            raise ConfigError("ALERT_CREDENTIAL_REVISION must be a whole number.")
+
+        self.credential_revision = int(revision)
 
         self.values = {key: values.get(key, default) for key, default in DEFAULTS.items()}
 

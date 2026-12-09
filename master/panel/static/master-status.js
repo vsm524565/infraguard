@@ -1,9 +1,12 @@
-// Read-only Master alerting status view.
-// Consumes the existing Operator API v1 endpoint:
+// Master alerting status view (Notifications).
+// The status projection is read-only and consumes the existing Operator API v1 endpoint:
 //   GET /api/v1/operator/alerting/status
-// Strictly read-only: no writes, no token handling, no alerting.conf access.
+// No alerting.conf access here. The Telegram settings card (telegram-settings.js) is the only
+// writer: write-only credentials, enable/disable and an explicit test, through its own routes.
 // Mirrors master/alert_status_view.py fail-closed evidence rules: non-fresh
 // evidence never displays operational claims as healthy.
+
+import { createTelegramSettings } from './telegram-settings.js';
 
 export const ALERTING_STATUS_PATH = '/api/v1/operator/alerting/status';
 const MAX_AGE_SECONDS = 120;
@@ -254,7 +257,11 @@ export function createMasterStatusController({
   el, pill, fmtTime, announce, screen, renderShellError
 }) {
   let expiryTimer = null;
+  // One card for the lifetime of the controller: a repaint of the status (for example when its
+  // evidence expires) must not wipe what is being typed.
+  const telegram = createTelegramSettings({ el, pill, fmtTime, announce, fixture: isFixtureMode });
   function destroy() {
+    telegram.destroy();
     if (expiryTimer !== null) {
       window.clearTimeout(expiryTimer);
       expiryTimer = null;
@@ -379,6 +386,7 @@ export function createMasterStatusController({
         p = { ...p, age_seconds: Math.floor(exactAge) };
       }
     }
+    telegram.mount(signal);
     const meta = paint(p);
     if (p.evidence === 'fresh' && remainingMs > 0) {
       const startedMs = performance.now();
@@ -421,7 +429,7 @@ export function createMasterStatusController({
       )
     );
 
-    const cards = [];
+    const cards = [telegram.element];
     if (p.evidence === 'fresh') {
       const g = p.global;
       const prefs = p.preferences;
@@ -469,8 +477,8 @@ export function createMasterStatusController({
     }
 
     const isolationCard = el('section', { class: 'card placeholder-card', id: 'master-isolation-note' },
-      el('h2', {}, 'Read-only scope & token isolation'),
-      el('p', { class: 'muted' }, 'This view reads only the allowlisted operator API projection. Bot tokens and raw chat IDs are never readable by the panel process or shown here; Master alerting setup and credentials remain CLI-managed.')
+      el('h2', {}, 'Scope & token isolation'),
+      el('p', { class: 'muted' }, 'The delivery status reads only the allowlisted operator API projection. The bot token is write-only: the panel sends it once to the Master, which stores it where only the alerting service can read it. The token and raw chat IDs are never shown here and never readable by the panel. Domain notification routing is unchanged.')
     );
 
     screen.replaceChildren(heading, evidenceBanner, el('div', { class: 'stack' }, ...cards, isolationCard));

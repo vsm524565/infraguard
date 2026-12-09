@@ -575,3 +575,79 @@ The two SHA-256 values are lowercase hex. Missing or invalid configuration retur
 `503 onboarding_not_configured`. The command verifies the bootstrap and archive
 before running them; its token is entered separately on the Agent terminal.
 The local CLI exposes `onboarding-create`, `onboarding`, and `onboarding-cancel`.
+
+## Telegram settings (panel setup)
+
+Backend for setting up, rotating, enabling and testing the Telegram channel
+from the panel. The UI follows this contract; the CLI (`infraguard-alerts
+setup`, `test`, `status`) is unchanged and writes the same `alerting.conf`.
+
+```
+GET  /api/v1/operator/alerting/telegram
+POST /api/v1/operator/alerting/telegram/credentials  {revision, bot_token, chat_id, master_name?}
+POST /api/v1/operator/alerting/telegram/enabled      {revision, enabled, acknowledge_backlog?}
+POST /api/v1/operator/alerting/telegram/test         {revision}
+POST /api/v1/operator/alerting/telegram/clear        {revision}
+```
+
+**Who writes what.** `alerting.conf` stays `root:infraguard-master 0640`.
+The operator API service (no network, cannot write `/etc`) never touches it.
+It asks a root helper (`alert_config_helper.py`, started per request by
+`infraguard-alerts-config.socket`, owned by `infraguard-master`, mode 0600)
+that validates and writes through `alert_config.save()` (temporary file,
+fsync, rename) under a lock. The panel account cannot connect to that socket.
+
+**Revision.** `revision` is the number of credential changes
+(`ALERT_CREDENTIAL_REVISION`; a file without the key is 0; the panel helper and `infraguard-alerts setup` both add 1 under one
+lock, see "Changing the credentials" in alerting.md). A change must name
+the revision it saw: another one is `409 stale_revision` with the current
+number. Saving or clearing credentials adds 1; enabling or disabling does not.
+
+**Write-only credentials.** The bot token goes from the request to the helper
+and nowhere else: it is not echoed, logged, audited, stored in any state file,
+or part of an error. Answers show the state (`unset`, `configured`,
+`unavailable`), the revision, `enabled` and the chat ID masked (`***1234`).
+The gateway rebuilds every answer from allowlisted fields.
+
+**Save sends nothing** and does not change `enabled`. Rotation while enabled
+keeps it enabled. When credentials change, the engine forgets a refusal earned
+with the old token and queued alerts go out at once (instead of after their
+hourly retry).
+
+**Enabling.** The engine announces every open problem that was never notified
+(that is what a newly enabled channel does, bounded by the 20-notice burst
+summary). `enabled: true` is therefore refused with `409 backlog_unacknowledged`
+and the count in `backlog` until `acknowledge_backlog` is `true`.
+
+**Test.** `POST .../test` queues one test in `alerts/tests/`; the alert engine
+sends it on its next run (within 30 s) with the credentials it loaded, also
+while the channel is disabled, so the order can be: save, test, enable.
+- fixed message text, one live test (`409 test_pending`), 60 s between
+  requests (`429 test_too_soon`, `retry_after`), 10 minutes to expiry, at most
+  3 attempts, credential errors fail at once, newest 20 records or 7 days kept;
+- bound to the credential revision it was requested for: if the credentials
+  changed since, it ends `superseded` and is never sent; a test never reaches a
+  chat or bot it was not requested for;
+- states `queued`, `sent`, `failed` (with a redacted code from the engine's
+  failure codes), `expired`, `superseded`.
+
+Every change appends an audit line (`telegram_credentials`, `telegram_enabled`,
+`telegram_disabled`, `telegram_clear`, `telegram_test`) with the actor from the
+socket peer's user ID, the revision and the test ID, never a secret.
+
+### Panel UI (Notifications view)
+
+The Notifications view carries a "Telegram settings" card (`telegram-settings.js`, `telegram-client.js`) that uses
+the routes above. It is the only place in the panel that takes a token.
+- **Write-only form.** The token goes in a password field and is cleared from the field before the request is
+  awaited. It is sent once in the POST body, with the panel's session, Origin and CSRF checks, and never shown,
+  announced, stored or put in a URL. After a failed save the token is cleared and must be entered again.
+- **Messages.** Every message is chosen from a code. No text from the server is displayed, and answers are
+  validated against the gateway's exact shapes.
+- **Save and rotate** send no message and leave alerts as they were.
+- **Enable** first asks without acknowledgement. If open problems were never sent, the card shows an inline
+  confirmation with their number ("Enable and announce" or "Cancel") and only then repeats the request with
+  `acknowledge_backlog: true`. Disable needs no confirmation.
+- **Test** is an explicit button. The card then polls every 5 s (at most 3 minutes) and shows the redacted state:
+  queued, sent, failed (a fixed wording for the code), expired, or superseded ("nothing was sent").
+- Removing credentials (`/clear`) exists in the backend but has no control yet.

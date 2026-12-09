@@ -26,6 +26,9 @@ domain-monitor/schedule.sh
 domain-monitor/spool.sh
 master/operator_view.py
 master/operator_api.py
+master/operator_alerting.py
+master/alert_config_helper.py
+master/alert_test_queue.py
 master/operator_onboarding.py
 master/onboarding_os.py
 master/onboarding.conf.example
@@ -51,6 +54,8 @@ master/panel/static/domain-setup.js
 master/panel/static/domains.js
 master/panel/static/index.html
 master/panel/static/master-status.js
+master/panel/static/telegram-client.js
+master/panel/static/telegram-settings.js
 master/panel/static/operator-client.js
 master/panel/static/panel.css
 master/panel/static/panel.js
@@ -66,6 +71,8 @@ packaging/systemd/infraguard-alerts.service -> systemd/infraguard-alerts.service
 packaging/systemd/infraguard-alerts.timer -> systemd/infraguard-alerts.timer
 packaging/infraguard-alerts -> bin/infraguard-alerts
 packaging/systemd/infraguard-operator.service -> systemd/infraguard-operator.service
+packaging/systemd/infraguard-alerts-config.socket -> systemd/infraguard-alerts-config.socket
+packaging/systemd/infraguard-alerts-config@.service -> systemd/infraguard-alerts-config@.service
 packaging/infraguard-operator -> bin/infraguard-operator
 packaging/panel/infraguard-panel.service -> systemd/infraguard-panel.service
 packaging/panel/infraguard-alerts.service.d/notifications.conf -> systemd/infraguard-alerts.service.d/notifications.conf

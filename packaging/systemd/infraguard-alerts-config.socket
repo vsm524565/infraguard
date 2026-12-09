@@ -1,0 +1,18 @@
+[Unit]
+Description=InfraGuard alerting settings helper socket (operator API only)
+Documentation=file:///usr/local/lib/infraguard-master/master/alert_config_helper.py
+
+[Socket]
+# Owned by the Master account, mode 0600: only the operator API service
+# (and the alerting engine, the same account) can connect. The panel
+# account cannot. Each connection starts one helper process as root.
+ListenStream=/run/infraguard-alerts-config.sock
+SocketUser=infraguard-master
+SocketGroup=infraguard-master
+SocketMode=0600
+Accept=yes
+MaxConnections=4
+MaxConnectionsPerSource=4
+
+[Install]
+WantedBy=sockets.target

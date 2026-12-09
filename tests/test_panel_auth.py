@@ -618,6 +618,48 @@ class OnboardingSecurity(PanelCase):
                                        (panel_app.CSRF_HEADER, csrf)], 403, path)
 
 
+class TelegramSettingsSecurity(PanelCase):
+    PREFIX = '/api/v1/operator/alerting/telegram/'
+    KINDS = ('credentials', 'enabled', 'test', 'clear')
+
+    def test_authorized_post_forwards_body_without_cookies_or_csrf(self):
+        token, csrf = self.session()
+        body = b'{"revision":0,"bot_token":"123456789:' + b'S' * 35 + b'","chat_id":"-1009998887776"}'
+        status, _, _ = self.call('POST', self.PREFIX + 'credentials', body,
+            [('Origin', ORIGIN), ('Sec-Fetch-Site', 'same-origin'), ('Content-Type', 'application/json'),
+             (panel_app.CSRF_HEADER, csrf)], token=token)
+        # The fixture's upstream answers a preview shape, which the gateway refuses after forwarding.
+        self.assertEqual(status, 502)
+        head, sent = self.upstream.requests[0]
+        self.assertEqual(sent, body)
+        for value in (token, csrf, 'Cookie', panel_app.CSRF_HEADER, 'Origin'):
+            self.assertNotIn(value, head)
+
+    def test_every_write_requires_session_origin_and_csrf_before_the_body(self):
+        for kind in self.KINDS:
+            path = self.PREFIX + kind
+            with self.subTest(kind=kind):
+                self.refused_without_body([('Origin', ORIGIN)], 401, path)
+                token, csrf = self.session()
+                cookie = ('Cookie', f'{panel_app.COOKIE}={token}')
+                self.refused_without_body([cookie, ('Origin', 'https://evil.example'),
+                                           (panel_app.CSRF_HEADER, csrf)], 403, path)
+                self.refused_without_body([cookie, ('Origin', ORIGIN)], 403, path)
+                self.refused_without_body([cookie, ('Origin', ORIGIN), ('Sec-Fetch-Site', 'same-site'),
+                                           (panel_app.CSRF_HEADER, csrf)], 403, path)
+        self.assertEqual(self.upstream.requests, [])
+
+    def test_unknown_telegram_routes_and_oversized_bodies_are_refused(self):
+        token, csrf = self.session()
+        headers = [('Origin', ORIGIN), ('Sec-Fetch-Site', 'same-origin'),
+                   ('Content-Type', 'application/json'), (panel_app.CSRF_HEADER, csrf)]
+        status, _, _ = self.call('POST', self.PREFIX + 'rotate', b'{}', headers, token=token)
+        self.assertEqual(status, 405)
+        status, _, _ = self.call('POST', self.PREFIX + 'credentials', b'x' * 5000, headers, token=token)
+        self.assertEqual(status, 413)
+        self.assertEqual(self.upstream.requests, [])
+
+
 class ReadDeadline(PanelCase):
 
     body_deadline = 0.6

@@ -43,6 +43,7 @@ RestartSec=5
 ReadWritePaths=/var/lib/infraguard-master/alerts/incidents/open
 ReadWritePaths=/var/lib/infraguard-master/alerts/audit
 ReadWritePaths=/var/lib/infraguard-master/enrollment
+ReadWritePaths=/var/lib/infraguard-master/alerts/tests
 ProtectSystem=strict
 ProtectHome=true
 PrivateTmp=true

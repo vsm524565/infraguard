@@ -28,6 +28,172 @@ STATIC = ROOT / "master" / "panel" / "static"
 HARNESS = ROOT / "tests" / "fixtures" / "panel_main_ui.html"
 PAGE = "/panel_main_ui.html"
 
+
+TELEGRAM_SUITE = r"""
+    async function runTelegramSuite() {
+      const prefix = '/api/v1/operator/alerting/telegram';
+      const TOKEN = '123456789:' + 'S'.repeat(35);        // synthetic, never a real bot
+      const TOKEN2 = '987654321:' + 'R'.repeat(35);
+      const CHAT = '-1009998887776';
+      const originalFetch = fetch.bind(window);
+      const originalTimeout = setTimeout.bind(window);
+      window.setTimeout = (callback, delay, ...args) => originalTimeout(callback, delay === 5000 ? 60 : delay, ...args);
+      document.head.append(Object.assign(document.createElement('meta'), { name: 'infraguard-csrf', content: 'test-csrf' }));
+      const screen = document.getElementById('screen');
+      const byId = id => document.getElementById(id);
+      const set = (id, value) => { const input = byId(id); input.value = value; input.dispatchEvent(new Event('input', { bubbles: true })); };
+      const text = () => screen.innerText;
+      const feedback = () => byId('telegram-feedback').textContent;
+      const server = { revision: 0, configured: false, enabled: false, backlog: 2, test: null, down: false };
+      const calls = [];
+      const reply = (status, body) => new Response(JSON.stringify({ api_version: '1', ...body }), { status });
+      const credentials = () => ({ state: server.configured ? 'configured' : 'unset', revision: server.revision,
+        enabled: server.enabled, masked: server.configured ? '***7776' : null });
+      const testId = n => String(n).repeat(32).slice(0, 32);
+      window.fetch = async (path, init = {}) => {
+        const p = String(path);
+        if (!p.startsWith(prefix)) return originalFetch(path, init);
+        const method = (init.method || 'GET').toUpperCase();
+        const action = p.slice(prefix.length + 1);
+        calls.push({ method, path: p, action, body: init.body ? String(init.body) : null,
+          csrf: init.headers ? init.headers['X-CSRF-Token'] : null });
+        if (method === 'GET') return reply(200, { telegram: { credentials: credentials(), test: server.test } });
+        if (server.down) return reply(503, { error: { code: 'helper_unavailable', message: 'unreachable detail' } });
+        const data = JSON.parse(init.body);
+        if (data.revision !== server.revision) return reply(409, { error: { code: 'stale_revision', message: 'x' }, revision: server.revision });
+        if (action === 'credentials') {
+          server.configured = true; server.revision += 1;
+          return reply(200, { credentials: credentials(), changed: true, audit: 'recorded' });
+        }
+        if (action === 'enabled') {
+          if (data.enabled && server.backlog && !data.acknowledge_backlog) {
+            return reply(409, { error: { code: 'backlog_unacknowledged', message: 'x' }, backlog: server.backlog });
+          }
+          server.enabled = data.enabled;
+          return reply(200, { credentials: credentials(), changed: true, audit: 'recorded' });
+        }
+        if (server.test && server.test.state === 'queued') return reply(409, { error: { code: 'test_pending', message: 'x' } });
+        const at = Date.now() / 1000;
+        server.test = { id: testId(server.revision), state: 'queued', code: null, revision: server.revision, requested_at: at, finished_at: null };
+        return reply(202, { test: { id: server.test.id, state: 'queued', revision: server.revision, requested_at: at }, audit: 'recorded' });
+      };
+
+      await waitFor(() => Boolean(byId('servers-search')), 'initial servers');
+      await setScenario('alerting_notifications_expiring');
+      await goHash('#/notifications');
+      await waitFor(() => Boolean(byId('telegram-settings')) && byId('telegram-save') && !byId('telegram-save').disabled, 'telegram card');
+
+      const token = byId('telegram-token');
+      check('token field is a write-only password field with a label, autocomplete off',
+        token.type === 'password' && token.autocomplete === 'off' && Boolean(document.querySelector('label[for="telegram-token"]'))
+        && Boolean(document.querySelector('label[for="telegram-chat"]')) && Boolean(document.querySelector('label[for="telegram-name"]')));
+      check('not configured: pill, no masked chat, test and enable unavailable',
+        text().includes('Not configured') && byId('telegram-test').disabled && byId('telegram-enable').disabled
+        && byId('telegram-save').textContent === 'Save credentials' && text().includes('Saving sends no message'));
+      checkNoOverflow('telegram card 375px');
+
+      set('telegram-token', 'not-a-token'); set('telegram-chat', CHAT);
+      byId('telegram-form').requestSubmit();
+      await tick(40);
+      check('bad token refused locally: names the field, echoes nothing, sends nothing',
+        feedback().includes('bot token') && !feedback().includes('not-a-token') && calls.filter(c => c.method === 'POST').length === 0);
+
+      set('telegram-token', TOKEN); set('telegram-chat', CHAT);
+      byId('telegram-form').requestSubmit();
+      await waitFor(() => byId('telegram-save').textContent === 'Rotate credentials', 'saved');
+      const saves = calls.filter(c => c.action === 'credentials');
+      check('one credentials POST with revision 0 and the CSRF header; token only in that body',
+        saves.length === 1 && saves[0].csrf === 'test-csrf' && JSON.parse(saves[0].body).revision === 0
+        && JSON.parse(saves[0].body).bot_token === TOKEN && calls.filter(c => c.body && c.body.includes(TOKEN)).length === 1);
+      check('after save: token field cleared, saved pill, masked chat, revision, "no message was sent"',
+        byId('telegram-token').value === '' && text().includes('Credentials saved') && text().includes('***7776')
+        && feedback().includes('No message was sent') && feedback().includes('stay disabled') && !server.enabled);
+      check('token appears nowhere: page HTML, text, attributes, storage, URLs',
+        !document.documentElement.outerHTML.includes(TOKEN) && !text().includes(TOKEN)
+        && !JSON.stringify({ ...localStorage }).includes(TOKEN) && !JSON.stringify({ ...sessionStorage }).includes(TOKEN)
+        && !calls.some(c => c.path.includes(TOKEN) || c.path.includes('?')) && !window.location.href.includes(TOKEN));
+
+      set('telegram-token', TOKEN2); set('telegram-chat', CHAT);
+      byId('telegram-form').requestSubmit();
+      await waitFor(() => /Settings revision\s*2/i.test(text()), 'rotated');
+      check('rotation sends the current revision and leaves alerts disabled',
+        JSON.parse(calls.filter(c => c.action === 'credentials')[1].body).revision === 1 && !server.enabled
+        && !document.documentElement.outerHTML.includes(TOKEN2));
+
+      byId('telegram-enable').click();
+      await waitFor(() => !byId('telegram-confirm').hidden, 'backlog confirmation');
+      const confirmCalls = calls.filter(c => c.action === 'enabled');
+      check('enabling asks first without acknowledgement; the confirmation names the backlog and takes focus',
+        confirmCalls.length === 1 && !('acknowledge_backlog' in JSON.parse(confirmCalls[0].body))
+        && byId('telegram-confirm').textContent.includes('2 open problems were never sent')
+        && document.activeElement.id === 'telegram-confirm-heading' && !server.enabled);
+      byId('telegram-confirm-no').click();
+      await tick(30);
+      check('cancel sends nothing and returns focus to Enable',
+        byId('telegram-confirm').hidden && document.activeElement.id === 'telegram-enable'
+        && calls.filter(c => c.action === 'enabled').length === 1 && !server.enabled);
+      byId('telegram-enable').click();
+      await waitFor(() => !byId('telegram-confirm').hidden, 'backlog confirmation again');
+      byId('telegram-confirm-yes').click();
+      await waitFor(() => server.enabled && byId('telegram-enable').textContent === 'Disable alerts', 'enabled');
+      const acked = calls.filter(c => c.action === 'enabled').at(-1);
+      check('confirming sends acknowledge_backlog true; alerts enabled',
+        JSON.parse(acked.body).acknowledge_backlog === true && text().includes('Alerts enabled') && byId('telegram-confirm').hidden);
+
+      byId('telegram-test').click();
+      await waitFor(() => feedback().includes('Test queued') && byId('telegram-test').disabled, 'test queued');
+      check('test request is explicit, carries the revision, shows queued and cannot be repeated meanwhile',
+        JSON.parse(calls.find(c => c.action === 'test').body).revision === 2 && text().includes('Queued')
+        && byId('telegram-test').disabled && feedback().includes('queued'));
+      originalTimeout(() => { server.test = { ...server.test, state: 'sent', finished_at: Date.now() / 1000 }; }, 150);
+      await waitFor(() => text().includes('Telegram accepted the message'), 'sent result');
+      check('polling shows the redacted result; the test can be queued again',
+        text().includes('Sent') && !byId('telegram-test').disabled && !text().includes(CHAT) && !text().includes(TOKEN2)
+        && feedback().includes('Test sent'));
+
+      byId('telegram-test').click();
+      await waitFor(() => server.test && server.test.state === 'queued' && byId('telegram-test').disabled, 'second test');
+      originalTimeout(() => { server.test = { ...server.test, state: 'failed', code: 'unauthorized', finished_at: Date.now() / 1000 }; }, 100);
+      await waitFor(() => text().includes('Failed:'), 'failed result');
+      check('a failed test shows only a code and fixed wording',
+        text().includes('Telegram refused the bot token (unauthorized)') && !text().includes('unreachable detail'));
+
+      byId('telegram-test').click();
+      await waitFor(() => server.test && server.test.state === 'queued' && byId('telegram-test').disabled, 'third test');
+      originalTimeout(() => { server.test = { ...server.test, state: 'superseded', finished_at: Date.now() / 1000 }; }, 100);
+      await waitFor(() => text().includes('credentials changed before this test was sent'), 'superseded result');
+      check('a superseded test says nothing was sent', text().includes('nothing was sent'));
+
+      server.revision += 1;                                  // changed elsewhere
+      byId('telegram-test').click();
+      await waitFor(() => feedback().includes('changed elsewhere') && /Settings revision\s*3/i.test(text()), 'stale revision');
+      check('a stale revision reloads the settings and says so', !server.test || server.test.state !== 'queued');
+
+      server.down = true;
+      set('telegram-token', TOKEN); set('telegram-chat', CHAT);
+      byId('telegram-form').requestSubmit();
+      await waitFor(() => feedback().includes('helper cannot be reached'), 'helper down');
+      check('a failed save clears the token, claims nothing and never shows server text',
+        byId('telegram-token').value === '' && feedback().includes('Enter the token again')
+        && !feedback().includes('unreachable detail') && !document.documentElement.outerHTML.includes(TOKEN));
+      server.down = false;
+
+      const client = await import('/static/telegram-client.js');
+      const good = { api_version: '1', telegram: { credentials: { state: 'configured', revision: 1, enabled: false, masked: '***7776' }, test: null } };
+      const secretMask = JSON.parse(JSON.stringify(good)); secretMask.telegram.credentials.masked = TOKEN;
+      const extra = JSON.parse(JSON.stringify(good)); extra.telegram.credentials.bot_token = TOKEN;
+      check('client accepts the exact shape and rejects a token-looking mask',
+        client.readState(200, good).kind === 'state' && client.readState(200, secretMask).kind === 'unavailable');
+      check('client keeps only allowlisted fields',
+        !JSON.stringify(client.readState(200, extra)).includes(TOKEN)
+        && client.readAction(409, { api_version: '1', error: { code: 'test_too_soon', message: 'x' }, retry_after: 31 }, 'test').retryAfter === 31
+        && client.readAction(200, { api_version: '1', credentials: good.telegram.credentials, changed: 'yes', audit: 'recorded' }, 'enabled').kind === 'invalid');
+      check('writes are never sent as GET and never carry the token in a query',
+        calls.every(c => (c.method === 'GET') === (c.path === prefix)));
+      checkNoOverflow('telegram flow 375px');
+    }
+"""
+
 NOTIFICATIONS_SUITE = r"""
     async function runNotificationsSuite() {
       const screen = document.getElementById('screen');
@@ -58,8 +224,9 @@ NOTIFICATIONS_SUITE = r"""
         deliveryEl.textContent.includes('***4321') && deliveryEl.textContent.includes('chat_migrated')
         && Boolean(deliveryEl.querySelector('a[href="#/domains/billing.com/notifications"]'))
         && !screen.querySelector('.stats')
-        && screen.querySelectorAll('form, input, select, textarea').length === 0 && nonGet === 0);
-      checkReadOnly('notifications');
+        && [...screen.querySelectorAll('form, input, select, textarea')].every(node => node.closest('#telegram-settings'))
+        && nonGet === 0);
+      checkMasterScope('notifications');
       checkNoOverflow('notifications 375px');
 
       const nowS = Math.floor(Date.now() / 1000);
@@ -490,6 +657,10 @@ class SyntheticMainHandler(http.server.BaseHTTPRequestHandler):
                 page = page.replace("    try {\n      if (mode === 'desktop')", ONBOARDING_SUITE
                                     + "    try {\n      if (mode === 'onboarding') await runOnboardingSuite();\n"
                                     + "      else if (mode === 'desktop')")
+            elif qs.get("suite") == ["telegram"]:
+                page = page.replace("    try {\n      if (mode === 'desktop')", TELEGRAM_SUITE
+                                    + "    try {\n      if (mode === 'telegram') await runTelegramSuite();\n"
+                                    + "      else if (mode === 'desktop')")
             elif qs.get("suite") == ["notifications"]:
                 page = page.replace("    try {\n      if (mode === 'desktop')", NOTIFICATIONS_SUITE
                                     + "    try {\n      if (mode === 'notifications') await runNotificationsSuite();\n"
@@ -533,6 +704,11 @@ class SyntheticMainHandler(http.server.BaseHTTPRequestHandler):
         if scenario == "timeout":
             return self.send_json(504, {"api_version": "1", "error": {
                 "code": "upstream_timeout", "message": "The operator API did not answer in time."}})
+
+        if path == "/api/v1/operator/alerting/telegram":
+            return self.send_json(200, {"api_version": "1", "telegram": {
+                "credentials": {"state": "unset", "revision": 0, "enabled": False, "masked": None},
+                "test": None}})
 
         if path == "/api/v1/operator/alerting/status":
             status, body = alerting_payload(scenario, int(time.time()))
@@ -653,6 +829,9 @@ class MainReadOnlyUIBrowserTests(unittest.TestCase):
 
     def test_notifications_delivery_view_375px(self):
         self.assertEqual(self.run_suite("notifications", 375, 812, frame=True)["total"], 8)
+
+    def test_telegram_settings_card_375px(self):
+        self.assertEqual(self.run_suite("telegram", 375, 812, frame=True)["total"], 21)
 
     def test_mobile_390x844_responsive_and_split_failure(self):
         result = self.run_suite("mobile390", 390, 844, frame=True)

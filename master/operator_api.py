@@ -14,6 +14,9 @@ The Agent receiver keeps its own listener; this is a separate process.
     GET /api/v1/operator/domains                 ?limit=&cursor=
     GET /api/v1/operator/domains/<domain>
     GET /api/v1/operator/alerting/status         alerts/channel-status.json, projected
+    GET /api/v1/operator/alerting/telegram       credentials state (no token) and latest test
+    POST /api/v1/operator/alerting/telegram/{credentials,enabled,test,clear}
+                                                  operator_alerting.py
     POST /api/v1/operator/incidents/<incident-id>/acknowledge
                                                   {"revision": "..."}
     POST /api/v1/operator/incidents/<incident-id>/close
@@ -45,6 +48,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import alert_status_view  # noqa: E402
 import domain_bridge  # noqa: E402
 import domain_setup  # noqa: E402
+import operator_alerting  # noqa: E402
 import operator_actions  # noqa: E402
 import operator_onboarding  # noqa: E402
 import operator_view  # noqa: E402
@@ -81,6 +85,8 @@ PREVIEW_RE = re.compile(re.escape(PREFIX) + r"/domains/setup/preview/?")
 PREVIEW = "preview"
 ONBOARD_CREATE = "onboarding_create"
 ONBOARD_CANCEL = "onboarding_cancel"
+ALERTING_RE = re.compile(re.escape(operator_alerting.PREFIX) + r"/(credentials|enabled|test|clear)/?")
+ALERTING_ACTION = "alerting:"
 
 
 def peer_uid(connection):
@@ -143,6 +149,10 @@ def route(view, target):
         if query:
             return error(400, "invalid_request", "This endpoint takes no query parameters.")
         return operator_onboarding.get(view.state_dir, segments[2])
+    if segments == ["alerting", "telegram"]:
+        if query:
+            return error(400, "invalid_request", "This endpoint takes no query parameters.")
+        return operator_alerting.get(view.state_dir, view.now)
     if segments == ["agents"]:
         name, call = "agents", lambda q: view.agents(q.get("limit"), q.get("cursor"))
     elif len(segments) == 2 and segments[0] == "agents":
@@ -223,6 +233,11 @@ def action_target(target):
         if parts.query:
             return match.group(1), ONBOARD_CANCEL, error(400, "invalid_request", "This action takes no query parameters.")
         return match.group(1), ONBOARD_CANCEL, None
+    match = ALERTING_RE.fullmatch(parts.path)
+    if match:
+        if parts.query:
+            return None, ALERTING_ACTION + match.group(1), error(400, "invalid_request", "This action takes no query parameters.")
+        return None, ALERTING_ACTION + match.group(1), None
     if PREVIEW_RE.fullmatch(parts.path):
         if parts.query:
             return None, PREVIEW, error(400, "invalid_request", "The preview takes no query parameters.")
@@ -360,7 +375,8 @@ class OperatorHandler(BaseHTTPRequestHandler):
         self.close_connection = True
         self.send_body(*error(405, "method_not_allowed",
                               "Only GET, and POST to an incident's acknowledge, close or silence "
-                              "action or to the domain setup preview, are accepted."))
+                              "action, the domain setup preview, onboarding or the Telegram "
+                              "settings, are accepted."))
 
     def do_POST(self):
         incident_id, action, refusal = action_target(self.path)
@@ -372,6 +388,8 @@ class OperatorHandler(BaseHTTPRequestHandler):
             limit = domain_setup.MAX_DRAFT_BYTES
         elif action in (ONBOARD_CREATE, ONBOARD_CANCEL):
             limit = operator_onboarding.MAX_BODY_BYTES
+        elif (action or "").startswith(ALERTING_ACTION):
+            limit = operator_alerting.MAX_BODY_BYTES
         else:
             limit = operator_actions.MAX_BODY_BYTES.get(action, operator_actions.MAX_ACTION_BYTES)
         length, framing = self.body_framing()
@@ -395,6 +413,14 @@ class OperatorHandler(BaseHTTPRequestHandler):
         content_type, body = self.headers.get("Content-Type"), b"".join(chunks)
         if action == PREVIEW:
             self.send_body(*preview(content_type, body))
+            return
+        if (action or "").startswith(ALERTING_ACTION):
+            kind = action[len(ALERTING_ACTION):]
+            data, refusal = operator_alerting.parse_body(content_type, body, kind)
+            if refusal:
+                self.send_body(*refusal)
+            else:
+                self.send_body(*operator_alerting.act(self.server.state_dir, kind, data, self.peer))
             return
         if action in (ONBOARD_CREATE, ONBOARD_CANCEL):
             data, refusal = operator_onboarding.parse_body(content_type, body, cancel=action == ONBOARD_CANCEL)

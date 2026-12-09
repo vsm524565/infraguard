@@ -105,6 +105,19 @@
       check(`${label}: zero write/token controls`, forbidden.length === 0, `found=${forbidden.length}`);
     }
 
+    // The Notifications screen holds exactly one write control set: the Telegram settings card
+    // (one write-only token field). Nothing else on any screen may write or take a token.
+    function checkMasterScope(label) {
+      const screen = document.getElementById('screen');
+      const card = screen.querySelector('#telegram-settings');
+      const outside = [...screen.querySelectorAll('input, select, textarea, form')].filter(node => !node.closest('#telegram-settings'));
+      const forbidden = screen.querySelectorAll('button[data-action="acknowledge"], button[data-action="close"], button[data-action="silence"], button[data-action="enroll"], button[data-action="remove"]');
+      const token = screen.querySelectorAll('input[type="password"]');
+      check(`${label}: one write-only token field, only in the Telegram card, no other write controls`,
+        Boolean(card) && token.length === 1 && card.contains(token[0]) && outside.length === 0 && forbidden.length === 0,
+        `card=${Boolean(card)} password=${token.length} outside=${outside.length} forbidden=${forbidden.length}`);
+    }
+
     const params = new URLSearchParams(window.location.search);
     const frameSpec = params.get('frame');
     if (frameSpec) {
@@ -353,7 +366,7 @@
         mText.includes('Enabled') && mText.includes('telegram') && mText.includes('***7890') && mText.includes('No recent failure') && mText.includes('never readable by the panel'));
       check('master status never exposes raw token or chat ID', !mText.includes('123456789:') && !mText.includes('-1001234567890'));
       checkNoOverflow('desktop master status');
-      checkReadOnly('desktop master status');
+      checkMasterScope('desktop master status');
 
       await setScenario('alerting_config_error');
       await goHash('#/servers');
@@ -440,7 +453,7 @@
       await goHash('#/master');
       await waitFor(() => Boolean(document.getElementById('master-global-channel')), 'mobile master status');
       checkNoOverflow(`mobile-${mode} master status`);
-      checkReadOnly(`mobile-${mode} master status`);
+      checkMasterScope(`mobile-${mode} master status`);
 
       await setScenario('incidents_503');
       await goHash(`#/servers/${AGENT_DB02}`);

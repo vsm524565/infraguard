@@ -445,6 +445,26 @@ Lab (the roadmap's "done when"), with a Telegram test group:
    REPORTED LATE.
 6. No duplicate notification in any test; nothing left in any outbox.
 
+## Telegram settings from the panel
+
+The panel can save, rotate, enable and test the Telegram channel through the
+operator API ([Telegram settings](operator-api.md#telegram-settings-panel-setup)).
+`alerting.conf` keeps its owner, group and mode; only a small root helper writes
+it, and `ALERT_CREDENTIAL_REVISION` (not a secret) counts credential changes.
+`infraguard-alerts setup` still sends its test message before saving; the
+panel's save sends nothing and a test is an explicit, queued request.
+
+**Changing the credentials.** Three ways, all safe for a test queued meanwhile:
+- the panel (through the root helper) and `sudo infraguard-alerts setup` both change the file under the same lock
+  (`alerting.conf.lock`) and add 1 to `ALERT_CREDENTIAL_REVISION`. `setup` re-reads the file under the lock before its
+  final write and refuses, writing nothing, if the panel, another setup or a hand edit changed the revision, token or
+  chat while it waited for the confirmation ("Run setup again"); if the lock is held it says so and writes nothing;
+- a hand edit of the token or chat is supported only if you also add 1 to `ALERT_CREDENTIAL_REVISION` (and hold the
+  lock, for example `flock alerting.conf.lock -c '...'`, if the panel might write at the same moment). As a safety net,
+  the engine keeps a digest of the configured token and chat in its own state: if they change without a new
+  revision it logs a warning and ends every waiting test as `superseded`, so a test requested for the old chat is not
+  sent to the new one. Queued alerts are not affected beyond the usual retry reset.
+
 ## Not in this design
 
 - Channels other than Telegram and email.

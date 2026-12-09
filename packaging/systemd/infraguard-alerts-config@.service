@@ -1,0 +1,40 @@
+[Unit]
+Description=InfraGuard alerting settings helper (one request)
+Documentation=file:///usr/local/lib/infraguard-master/master/alert_config_helper.py
+
+[Service]
+# Root only to keep alerting.conf root:infraguard-master 0640 (the
+# alerting service reads it but cannot change it). It writes nothing but
+# /etc/infraguard-master and has no network.
+User=root
+ExecStart=/usr/bin/python3 /usr/local/lib/infraguard-master/master/alert_config_helper.py
+StandardInput=socket
+StandardOutput=journal
+StandardError=journal
+TimeoutStartSec=20
+Environment=PYTHONUNBUFFERED=1
+UMask=0077
+NoNewPrivileges=true
+CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE
+AmbientCapabilities=
+ProtectSystem=strict
+ReadWritePaths=/etc/infraguard-master
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+PrivateNetwork=true
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service

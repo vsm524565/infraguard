@@ -12,6 +12,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 INSTALLER="$ROOT/master-installer/install.sh"
 UNIT="$ROOT/packaging/systemd/infraguard-operator.service"
 LAUNCHER="$ROOT/packaging/infraguard-operator"
+HELPER_SOCKET_UNIT="$ROOT/packaging/systemd/infraguard-alerts-config.socket"
+HELPER_SERVICE_UNIT="$ROOT/packaging/systemd/infraguard-alerts-config@.service"
 MANIFEST="$ROOT/packaging/manifests/master.files"
 
 WORK_DIR="$(mktemp -d)"
@@ -76,7 +78,7 @@ for line in 'ProtectSystem=strict' 'ProtectHome=true' 'PrivateTmp=true' 'Private
 done
 write_paths="$(grep '^ReadWritePaths=' "$UNIT" | paste -sd'|')"
 if [[ -z "$missing" ]] &&
-   [[ "$write_paths" == "ReadWritePaths=/var/lib/infraguard-master/alerts/incidents/open|ReadWritePaths=/var/lib/infraguard-master/alerts/audit|ReadWritePaths=/var/lib/infraguard-master/enrollment" ]]; then
+   [[ "$write_paths" == "ReadWritePaths=/var/lib/infraguard-master/alerts/incidents/open|ReadWritePaths=/var/lib/infraguard-master/alerts/audit|ReadWritePaths=/var/lib/infraguard-master/enrollment|ReadWritePaths=/var/lib/infraguard-master/alerts/tests" ]]; then
     pass "Unit: read-only file system except the open incidents and audit directories, Unix sockets only"
 else
     fail "Unit sandbox missing:$missing; write paths: $write_paths"
@@ -210,6 +212,10 @@ MASTER_INSTALL_DIR="$WORK_DIR/lib"
 MASTER_OPERATOR_SERVICE_UNIT="$WORK_DIR/systemd/infraguard-operator.service"
 MASTER_OPERATOR_COMMAND="$WORK_DIR/bin/infraguard-operator"
 MASTER_OPERATOR_STATE_DROPIN="$WORK_DIR/systemd/infraguard-operator.service.d/state-paths.conf"
+MASTER_ALERTS_CONFIG_SOCKET_UNIT="$WORK_DIR/systemd/infraguard-alerts-config.socket"
+MASTER_ALERTS_CONFIG_SERVICE_UNIT="$WORK_DIR/systemd/infraguard-alerts-config@.service"
+ALERTS_CONFIG_SOCKET_WAS_ENABLED="false"
+ALERTS_CONFIG_SOCKET_WAS_ACTIVE="false"
 DEFAULT_MASTER_STATE_DIR="/var/lib/infraguard-master"
 OPERATOR_SOCKET="$WORK_DIR/run/operator.sock"
 OPERATOR_START_SECONDS=3
@@ -317,7 +323,7 @@ fi
 
 # 13 — Unit 0644, command 0755, both byte-identical to the package.
 mkdir -p "$MASTER_INSTALL_DIR/systemd" "$MASTER_INSTALL_DIR/bin"
-cp "$UNIT" "$MASTER_INSTALL_DIR/systemd/"
+cp "$UNIT" "$HELPER_SOCKET_UNIT" "$HELPER_SERVICE_UNIT" "$MASTER_INSTALL_DIR/systemd/"
 cp "$LAUNCHER" "$MASTER_INSTALL_DIR/bin/"
 if install_operator_units &&
    [[ "$(stat -c %a "$MASTER_OPERATOR_SERVICE_UNIT")" == "644" ]] &&
@@ -338,6 +344,47 @@ else
 fi
 
 echo
+echo "=== SETTINGS HELPER UNITS (panel Telegram setup) ==="
+
+rm -f "$MASTER_INSTALL_DIR/bin/infraguard-operator"
+cp "$LAUNCHER" "$MASTER_INSTALL_DIR/bin/"
+
+if install_operator_units &&
+   [[ "$(stat -c %a "$MASTER_ALERTS_CONFIG_SOCKET_UNIT") $(stat -c %a "$MASTER_ALERTS_CONFIG_SERVICE_UNIT")" == "644 644" ]] &&
+   cmp -s "$HELPER_SOCKET_UNIT" "$MASTER_ALERTS_CONFIG_SOCKET_UNIT" &&
+   cmp -s "$HELPER_SERVICE_UNIT" "$MASTER_ALERTS_CONFIG_SERVICE_UNIT"; then
+    pass "Settings helper socket and service units installed 0644, unchanged"
+else
+    fail "Settings helper units installed"
+fi
+
+socket_lines="$(grep -E '^(ListenStream|SocketUser|SocketGroup|SocketMode|Accept)=' "$HELPER_SOCKET_UNIT" | paste -sd'|')"
+if [[ "$socket_lines" == "ListenStream=/run/infraguard-alerts-config.sock|SocketUser=infraguard-master|SocketGroup=infraguard-master|SocketMode=0600|Accept=yes" ]]; then
+    pass "Helper socket: owned by infraguard-master, mode 0600 (the panel account cannot connect)"
+else
+    fail "Helper socket access: $socket_lines"
+fi
+
+missing=""
+for line in User=root StandardInput=socket NoNewPrivileges=true PrivateNetwork=true PrivateTmp=true \
+            ProtectSystem=strict ReadWritePaths=/etc/infraguard-master RestrictAddressFamilies=AF_UNIX \
+            "CapabilityBoundingSet=CAP_CHOWN CAP_FOWNER CAP_DAC_OVERRIDE" MemoryDenyWriteExecute=true; do
+    grep -qxF "$line" "$HELPER_SERVICE_UNIT" || missing+=" $line"
+done
+if [[ -z "$missing" && "$(grep -c '^ReadWritePaths=' "$HELPER_SERVICE_UNIT")" == 1 ]]; then
+    pass "Helper service: root, no network, writes only /etc/infraguard-master"
+else
+    fail "Helper service sandbox missing:$missing"
+fi
+
+if grep -qx 'ReadWritePaths=/var/lib/infraguard-master/alerts/tests' "$UNIT" &&
+   ! grep -qE 'infraguard-alerts-config|/etc/infraguard-master' "$UNIT"; then
+    pass "Operator unit may write the test queue, and never /etc/infraguard-master"
+else
+    fail "Operator unit write paths for the test queue"
+fi
+
+echo
 echo "=== OPERATOR WRITE PATHS ==="
 
 # 15 — A custom state directory gets a drop-in that resets the write
@@ -351,7 +398,8 @@ expected_dropin="$(printf '%s\n' \
     "[Service]" "ReadWritePaths=" \
     "ReadWritePaths=$MASTER_STATE_DIR/alerts/incidents/open" \
     "ReadWritePaths=$MASTER_STATE_DIR/alerts/audit" \
-    "ReadWritePaths=$MASTER_STATE_DIR/enrollment")"
+    "ReadWritePaths=$MASTER_STATE_DIR/enrollment" \
+    "ReadWritePaths=$MASTER_STATE_DIR/alerts/tests")"
 if install_operator_units &&
    [[ "$(cat "$MASTER_OPERATOR_STATE_DROPIN")" == "$expected_dropin" ]] &&
    [[ "$(stat -c %a "$MASTER_OPERATOR_STATE_DROPIN")" == "644" ]] &&
@@ -405,7 +453,7 @@ lock_inode="$(stat -c %i "$alerts/run.lock")"
 if provision_operator_state &&
    [[ -d "$alerts/incidents/open" && -d "$alerts/audit" && -d "$MASTER_STATE_DIR/enrollment/sessions" ]] &&
    [[ "$(stat -c %a "$MASTER_STATE_DIR/enrollment") $(stat -c %a "$MASTER_STATE_DIR/enrollment/sessions")" == "750 700" ]] &&
-   [[ "$(stat -c %a "$alerts/incidents/open") $(stat -c %a "$alerts/audit")" == "750 750" ]] &&
+   [[ "$(stat -c %a "$alerts/incidents/open") $(stat -c %a "$alerts/audit") $(stat -c %a "$alerts/tests")" == "750 750 750" ]] &&
    [[ "$(stat -c %i "$alerts/run.lock")" == "$lock_inode" ]] &&
    [[ "$(cat "$RUNUSER_LOG")" == "infraguard-master" ]]; then
     pass "Alert state provisioned as infraguard-master; existing lock inode kept"
@@ -584,6 +632,9 @@ systemctl() {
     case "$action:$unit" in
         is-enabled:infraguard-operator.service) [[ "$SERVICE_ENABLED" == "true" ]] ;;
         is-active:infraguard-operator.service) [[ "$SERVICE_ACTIVE" == "true" ]] ;;
+        is-enabled:infraguard-alerts-config.socket|is-active:infraguard-alerts-config.socket) return 1 ;;
+        enable:infraguard-alerts-config.socket|restart:infraguard-alerts-config.socket) ;;
+        disable:infraguard-alerts-config.socket|stop:infraguard-alerts-config.socket) ;;
         enable:infraguard-operator.service) SERVICE_ENABLED="true" ;;
         disable:infraguard-operator.service) SERVICE_ENABLED="false" ;;
         start:infraguard-operator.service|restart:infraguard-operator.service)
@@ -620,6 +671,8 @@ reset_service_mock
 if enable_operator_service > /dev/null &&
    [[ "$SERVICE_ENABLED:$SERVICE_ACTIVE" == "true:true" ]] &&
    grep -Fxq "restart infraguard-operator.service" "$SYSTEMCTL_LOG" &&
+   grep -Fxq "enable infraguard-alerts-config.socket" "$SYSTEMCTL_LOG" &&
+   grep -Fxq "restart infraguard-alerts-config.socket" "$SYSTEMCTL_LOG" &&
    [[ "$(cat "$COMMAND_LOG")" == "--socket $OPERATOR_SOCKET agents --limit 1" ]] &&
    grep -q "Operator API enabled; socket 660 $OPERATOR_GROUP; first request answered." "$INSTALL_LOG"; then
     pass "Operator API enabled, restarted, socket checked, first request answered"

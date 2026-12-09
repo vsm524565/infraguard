@@ -563,7 +563,8 @@ class PanelHandler(BaseHTTPRequestHandler):
         never read (the connection is closed instead)."""
         if session is None:
             return self.json_error(401, "unauthenticated", "Sign in to use the panel.")
-        if (panel_gateway.is_preview(self.path) or panel_gateway.onboarding_route(self.path) in ("create", "cancel")) and self.command == "POST":
+        if (panel_gateway.is_preview(self.path) or panel_gateway.onboarding_route(self.path) in ("create", "cancel")
+                or panel_gateway.telegram_route(self.path) in panel_gateway.TELEGRAM_KINDS) and self.command == "POST":
             if not self.same_origin():
                 return self.json_error(403, "forbidden", "The request did not come from the panel.")
             tokens = self.header_list(CSRF_HEADER)
