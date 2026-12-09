@@ -28,6 +28,78 @@ STATIC = ROOT / "master" / "panel" / "static"
 HARNESS = ROOT / "tests" / "fixtures" / "panel_main_ui.html"
 PAGE = "/panel_main_ui.html"
 
+NOTIFICATIONS_SUITE = r"""
+    async function runNotificationsSuite() {
+      const screen = document.getElementById('screen');
+      const origFetch = window.fetch.bind(window);
+      let nonGet = 0;
+      window.fetch = async (u, init) => {
+        if (init && init.method && String(init.method).toUpperCase() !== 'GET') nonGet += 1;
+        const res = await origFetch(u, init);
+        if (String(u).endsWith('/api/v1/operator/alerting/status') && res.status === 200) {
+          const body = await res.json();
+          if (body.alerting && body.alerting.evidence === 'fresh' && body.alerting.age_seconds === 118) {
+            body.alerting.generated_at = Date.now() / 1000 - 118;
+          }
+          return new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        }
+        return res;
+      };
+      await waitFor(() => Boolean(document.getElementById('servers-search')), 'initial servers');
+      const nav = [...document.querySelectorAll('nav[aria-label="Master panel"] a[data-nav="master"]')];
+      check('nav link points to #/notifications',
+        nav.length === 1 && nav[0].getAttribute('href') === '#/notifications' && nav[0].textContent === 'Notifications');
+
+      await setScenario('alerting_notifications_expiring');
+      await goHash('#/notifications');
+      await waitFor(() => Boolean(document.getElementById('notifications-delivery')), 'notifications view');
+      const deliveryEl = document.getElementById('notifications-delivery');
+      check('masked route, domain link, no duplicate stats, read-only',
+        deliveryEl.textContent.includes('***4321') && deliveryEl.textContent.includes('chat_migrated')
+        && Boolean(deliveryEl.querySelector('a[href="#/domains/billing.com/notifications"]'))
+        && !screen.querySelector('.stats')
+        && screen.querySelectorAll('form, input, select, textarea').length === 0 && nonGet === 0);
+      checkReadOnly('notifications');
+      checkNoOverflow('notifications 375px');
+
+      const nowS = Math.floor(Date.now() / 1000);
+      const base = { evidence: 'fresh', generated_at: nowS - 10, age_seconds: 10, max_age_seconds: 120, run_interval_seconds: 30,
+        alerting_enabled: true, channels: ['telegram'],
+        global: { destination_configured: true, masked: '***7890', delivery: 'no_recent_failure', reason: null, failing_since: null, dropped_at: null, queued: 0 },
+        routes: [], preferences: { state: 'ok', hold: null, held_notes: 0, suppressed: 0, legacy: 0, unattributed_queued: 0 }, domains: {} };
+      const badRoute = validateAlertingProjection({ api_version: '1', alerting: { ...base, routes: [{ masked: '-1001234567890', delivery: 'failing', reason: null, queued: 1 }] } }, nowS);
+      const badReason = validateAlertingProjection({ api_version: '1', alerting: { ...base, global: { ...base.global, delivery: 'config_error', reason: 'token 123456789:ABC' } } }, nowS);
+      const badDomain = validateAlertingProjection({ api_version: '1', alerting: { ...base, domains: { 'bad domain': { destination: 'global', current: null, earlier_queued: 0 } } } }, nowS);
+      check('rejects raw chat ID, raw reason, and invalid domain',
+        badRoute.evidence === 'invalid' && badReason.evidence === 'invalid' && badDomain.evidence === 'invalid'
+        && badRoute.routes === null && badDomain.domains === null);
+
+      await waitFor(() => !document.getElementById('master-global-channel')
+        && !document.getElementById('notifications-delivery')
+        && Boolean(document.getElementById('master-evidence-banner')?.textContent.includes('Evidence stale')),
+        'in-place stale expiry', 3500);
+      const staleBanner = document.getElementById('master-evidence-banner');
+      check('degrades to stale in place and withdraws claims',
+        Boolean(staleBanner) && staleBanner.textContent.includes('Evidence stale') && staleBanner.textContent.includes('not healthy')
+        && !document.getElementById('master-global-channel') && !document.getElementById('notifications-delivery'));
+
+      await setScenario('normal');
+      await goHash('#/master');
+      await waitFor(() => Boolean(document.getElementById('master-global-channel')), 'legacy master alias');
+      check('legacy #/master alias loads Notifications view',
+        nav[0].getAttribute('aria-current') === 'page' && document.getElementById('page-title').textContent === 'Notifications');
+
+      await setScenario('alerting_notifications_expiring');
+      await goHash('#/notifications');
+      await waitFor(() => Boolean(document.getElementById('notifications-delivery')?.textContent.includes('***4321')), 'expiring before leave');
+      await goHash('#/servers');
+      await waitFor(() => Boolean(document.getElementById('servers-search')), 'servers after leave');
+      await tick(2200);
+      check('route switch cancels expiry timer without overwriting Servers',
+        Boolean(document.getElementById('servers-search')) && !document.getElementById('master-evidence-banner'));
+    }
+"""
+
 ONBOARDING_SUITE = r"""
     async function runOnboardingSuite() {
       const id = '4af00940-16d5-4845-a677-71e57710cc40';
@@ -330,6 +402,31 @@ def alerting_payload(scenario, now_s):
     if scenario == "alerting_504":
         return 504, {"api_version": "1", "error": {
             "code": "upstream_timeout", "message": "The operator API did not answer in time."}}
+    if scenario == "alerting_notifications_expiring":
+        return 200, {
+            "api_version": "1",
+            "alerting": {
+                "evidence": "fresh", "generated_at": now_s - 118, "age_seconds": 118,
+                "max_age_seconds": 120, "run_interval_seconds": 30,
+                "alerting_enabled": True, "channels": ["telegram"],
+                "global": {
+                    "destination_configured": True, "masked": "***7890",
+                    "delivery": "no_recent_failure", "reason": None,
+                    "failing_since": None, "dropped_at": None, "queued": 0,
+                },
+                "routes": [{"masked": "***4321", "delivery": "config_error", "reason": "chat_migrated",
+                            "failing_since": now_s - 900, "dropped_at": None, "queued": 2}],
+                "preferences": {"state": "ok", "hold": None, "held_notes": 0,
+                                "adopted": {"billing.com": 2, "example.com": 1},
+                                "suppressed": 0, "legacy": 0, "unattributed_queued": 3},
+                "domains": {
+                    "billing.com": {"destination": "chat", "current": {
+                        "delivery": "config_error", "reason": "chat_migrated",
+                        "failing_since": now_s - 900, "dropped_at": None, "queued": 2}, "earlier_queued": 1},
+                    "example.com": {"destination": "global", "current": None, "earlier_queued": 0},
+                },
+            },
+        }
 
     gen = now_s - 250 if scenario == "alerting_client_stale" else now_s - 12
     is_ce = scenario == "alerting_config_error"
@@ -392,6 +489,10 @@ class SyntheticMainHandler(http.server.BaseHTTPRequestHandler):
             if qs.get("suite") == ["onboarding"]:
                 page = page.replace("    try {\n      if (mode === 'desktop')", ONBOARDING_SUITE
                                     + "    try {\n      if (mode === 'onboarding') await runOnboardingSuite();\n"
+                                    + "      else if (mode === 'desktop')")
+            elif qs.get("suite") == ["notifications"]:
+                page = page.replace("    try {\n      if (mode === 'desktop')", NOTIFICATIONS_SUITE
+                                    + "    try {\n      if (mode === 'notifications') await runNotificationsSuite();\n"
                                     + "      else if (mode === 'desktop')")
             return self.send_bytes(200, page.encode("utf-8"), "text/html; charset=utf-8")
 
@@ -549,6 +650,9 @@ class MainReadOnlyUIBrowserTests(unittest.TestCase):
 
     def test_add_server_at_375px_with_synthetic_enrollment_states(self):
         self.assertEqual(self.run_suite("onboarding", 375, 812, frame=True)["total"], 29)
+
+    def test_notifications_delivery_view_375px(self):
+        self.assertEqual(self.run_suite("notifications", 375, 812, frame=True)["total"], 8)
 
     def test_mobile_390x844_responsive_and_split_failure(self):
         result = self.run_suite("mobile390", 390, 844, frame=True)

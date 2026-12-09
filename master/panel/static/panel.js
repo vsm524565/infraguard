@@ -116,14 +116,14 @@ function parseRoute() {
     if (!dec.ok) {
       const nav = rawParts[0] === 'domains' ? 'domains'
         : (rawParts[0] === 'incidents' ? 'incidents'
-          : (rawParts[0] === 'master' ? 'master' : 'servers'));
+          : ((rawParts[0] === 'notifications' || rawParts[0] === 'master') ? 'master' : 'servers'));
       return {
         view: 'invalid_route', nav, status: 400, code: 'invalid_request',
         message: `Malformed URL encoding in route segment "${seg}".`,
         backHref: nav === 'domains' ? lastDomainsHash
-          : (nav === 'incidents' ? lastIncidentsHash : (nav === 'master' ? '#/master' : lastServersHash)),
+          : (nav === 'incidents' ? lastIncidentsHash : (nav === 'master' ? '#/notifications' : lastServersHash)),
         backLabel: nav === 'domains' ? 'Back to Domains'
-          : (nav === 'incidents' ? 'Back to Incidents' : (nav === 'master' ? 'Open Master status' : 'Back to Servers'))
+          : (nav === 'incidents' ? 'Back to Incidents' : (nav === 'master' ? 'Open Notifications' : 'Back to Servers'))
       };
     }
     parts.push(dec.value);
@@ -165,17 +165,17 @@ function parseRoute() {
       message: 'Unknown Server route.', backHref: lastServersHash, backLabel: 'Back to Servers'
     };
   }
-  if (section === 'master') {
+  if (section === 'notifications' || section === 'master') {
     if (parts.length !== 1) {
       return {
         view: 'invalid_route', nav: 'master', status: 404, code: 'not_found',
-        message: 'Unknown Master status route.', backHref: '#/master', backLabel: 'Open Master status'
+        message: 'Unknown Notifications route.', backHref: '#/notifications', backLabel: 'Open Notifications'
       };
     }
     if (rawQuery) {
       return {
         view: 'invalid_route', nav: 'master', status: 400, code: 'invalid_request',
-        message: 'Master status takes no query parameters.', backHref: '#/master', backLabel: 'Open Master status'
+        message: 'Notifications takes no query parameters.', backHref: '#/notifications', backLabel: 'Open Notifications'
       };
     }
     return { view: 'master_status', nav: 'master' };
@@ -532,7 +532,7 @@ async function runRoute({ append = null } = {}) {
 
 const navEl = document.querySelector('nav[aria-label="Master panel"]');
 if (navEl && !navEl.querySelector('a[data-nav="master"]')) {
-  navEl.append(el('a', { href: '#/master', dataset: { nav: 'master' } }, 'Master status'));
+  navEl.append(el('a', { href: '#/notifications', dataset: { nav: 'master' } }, 'Notifications'));
 }
 
 const skipLink = document.querySelector('.skip-link');
@@ -569,12 +569,15 @@ if (client.isFixtureMode) {
 }
 
 window.addEventListener('hashchange', () => runRoute());
-// The back-forward cache must not restore an enrollment token.
+// The back-forward cache must not restore an enrollment token or stale delivery claims.
 window.addEventListener('pagehide', () => {
-  if (currentView === 'add_server') activeController?.abort();
+  if (currentView === 'add_server' || currentView === 'master_status') {
+    activeController?.abort();
+    masterStatus.destroy();
+  }
 });
 window.addEventListener('pageshow', event => {
-  if (event.persisted && currentView === 'add_server') runRoute();
+  if (event.persisted && (currentView === 'add_server' || currentView === 'master_status')) runRoute();
 });
 document.getElementById('refresh-btn').addEventListener('click', () => runRoute());
 document.addEventListener('click', ev => {
