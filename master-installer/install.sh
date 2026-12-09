@@ -16,7 +16,7 @@ source "$SCRIPT_DIR/time_sync.sh"
 # Opt-in panel provisioning (--with-panel). Sourcing defines functions only.
 source "$SCRIPT_DIR/panel_setup.sh"
 
-MASTER_VERSION="${MASTER_VERSION:-0.4.10}"
+MASTER_VERSION="${MASTER_VERSION:-0.4.11}"
 
 MASTER_USER="infraguard-master"
 MASTER_GROUP="infraguard-master"
