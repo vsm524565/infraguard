@@ -1,6 +1,7 @@
 # Roadmap
 
-Updated November 22, 2026.
+The Version 1.0 sequence below was agreed on November 22, 2026. The
+InfraGuard next-phase work is tracked separately below.
 
 ## Where InfraGuard stands
 
@@ -12,10 +13,29 @@ sequences, tracks online/stale/offline, and records every status change.
 All 24 findings of the November 15 lab test are resolved.
 
 Since Master 0.4.0 the Master alerts on Telegram, and since 0.4.2 it
-also runs on AlmaLinux (firewall opened by the installer). It is still a
-pilot: traffic between Agent and Master is not encrypted, and the fleet
-can only be managed from the Master's command line. Version 1.0 closes
-those gaps.
+also runs on AlmaLinux (firewall opened by the installer). The current
+pilot has pinned Agent-to-Master TLS and a web panel with Add Server.
+Signed release verification and Agent revocation remain production
+prerequisites.
+
+## InfraGuard next phase
+
+| Order | Target | Status |
+|---|---|---|
+| 1. Next minor | Include the TLS receiver health check in the next package. | Fixed and verified on the live Master. The `9bd7abf` package passed the TLS-only health check after installation on the lab Master. Master 0.4.11 from `b9dd168` is published with verified HTTPS downloads. The installed live Master remains on 0.4.10. |
+| 2. Next minor | Show failed systemd unit names separately from explicitly monitored services. Show gateway, DNS and HTTPS results separately, and make a gateway-only ping failure a warning when DNS and HTTPS pass. | All three lab Agents delivered signed diagnostics over pinned TLS. The installed Ubuntu package passed isolated checks for failed-unit reporting and gateway-only warning. Agent 0.3.15 from `b9dd168` is published with verified HTTPS downloads and is selected by the live Add Server catalog. Existing Agent upgrades and fresh production enrollment verification are pending. |
+| 3. Next minor | Add panel Telegram setup, credential rotation, enable/disable, explicit test queueing and redacted delivery status. Use Domain Manager's workflow as a reference. | Implemented in local checkpoint `3273303`. The packaged Telegram flow passed 57 checks on the local Master VM using simulated delivery. The installed Notifications preview remains on its earlier build. |
+| 4. aaPanel pilot | Reuse DSSA's read-only server analysis to identify aaPanel, active listeners, services and domains. Preview, select and bulk-add domains discovered on the server into InfraGuard. Repeated imports must preserve existing settings and history. | In progress. Import existing aaPanel inventory from the DSSA lab into InfraGuard. Lab VM .111 runs aaPanel-managed Nginx on port 80. The empty site list was verified before adding a static lab site with primary and alias hostnames. Both bindings returned HTTP 200 against .111. Verified in local checkpoint `27e42a5`: 24 packaged checks passed, including repeat import with existing settings, notification preferences and history preserved. Full discovery ran 1,069 tests with 20 skips and no failures. |
+| 5. Next major | Use panel and listener ownership to distinguish the active web server from an unused distro unit. Extend discovery and server inventory import panel by panel against the DSSA lab. Keep manual Add Server and add a DSSA installer path with analyzer preflight, review and explicit execution. Both paths share enrollment and first-heartbeat verification and preserve Agent identity on ambiguous retries. | Local checkpoint `e54e6db` verified the InfraGuard analysis review and existing enrollment flow through the first accepted heartbeat. Listener ownership without process evidence is shown as inferred or unknown. Direct execution through DSSA remains pending. |
+| 6. Final integration | Review what Domain Manager data can be imported into InfraGuard after the preceding implementation is complete. Confirm field mapping, duplicates and how schedules, notification preferences and history are handled before building the importer. Include domain removal here, retaining history by default. Keep purge and probe revocation separate. | The separate Domain Manager project is complete. InfraGuard integration is deferred until the earlier work is complete and the import scope is reviewed. |
+
+Develop and verify on local servers first. Test the actual packaged builds,
+including a TLS-only Master, aaPanel with its own Nginx, and DNS/HTTPS
+success when the gateway ignores ping. Verify that repeating a server
+inventory import preserves existing schedules, notifications and history.
+Verify both installation paths on the local DSSA lab using simulated internet
+access. Give Vivek the verified packages and evidence so he can carry out any
+live server steps himself.
 
 ## Completed (0.3.x)
 
@@ -38,8 +58,8 @@ those gaps.
 ## Version 1.0
 
 The smallest release someone could rely on to know when a server needs
-attention and to manage the fleet. Until it is reached, InfraGuard is a
-**pilot**, not production-ready: Agent and Master talk plain HTTP.
+attention and to manage the fleet. Until the remaining production gates
+are met, InfraGuard is a **pilot**.
 
 Order decided November 22, 2026, "security first" (the reference build
 in `infraguard-complete` is brought in one reviewed step at a time).
