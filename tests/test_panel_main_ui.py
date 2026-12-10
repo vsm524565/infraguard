@@ -736,6 +736,123 @@ IMPORT_SUITE = r"""
 
 
 
+REVIEW_SUITE = r"""
+    async function runReviewSuite() {
+      const PRE = '/api/v1/panel/onboarding/analysis/preview';
+      const SESSIONS = '/api/v1/operator/onboarding/sessions';
+      const id = '4af00940-16d5-4845-a677-71e57710cc40';
+      const originalFetch = fetch.bind(window);
+      document.head.append(Object.assign(document.createElement('meta'), { name: 'infraguard-csrf', content: 'test-csrf' }));
+      const screen = document.getElementById('screen');
+      const byId = i => document.getElementById(i);
+      const text = () => screen.innerText;
+      const calls = [];
+      const row = (port, role, owner, confidence, bind = '0.0.0.0') => ({ port, bind, role, owner, confidence, verified: false });
+      const readyReview = { label: 'dssa-lab-111', os: { id: 'ubuntu', version_id: '22.04', family: 'ubuntu' }, package_manager: 'apt-get',
+        init_system: 'systemd', panels: ['aapanel'],
+        web_server: { name: 'nginx', version: 'nginx/1.28.3', unit: 'nginx.service', exe: '/www/server/nginx/sbin/nginx', service_state: 'active', confidence: 'inferred',
+          attribution: 'inferred_from_unit_and_port', verified: false, ports: [80] },
+        listeners: [row(22, 'other', null, 'unknown'), row(80, 'web', null, 'unknown'), row(28760, 'other', null, 'unknown')],
+        blockers: [], warnings: [{ code: 'release_not_exercised', message: 'x' }, { code: 'ownership_unverified', message: 'x' }],
+        ready: true, enrollment: { os: 'ubuntu' } };
+      const blockedReview = { ...readyReview, os: { id: 'alpine', version_id: null, family: null }, package_manager: 'apk', init_system: 'openrc', web_server: null,
+        blockers: [{ code: 'unsupported_os', message: 'x' }, { code: 'unsupported_package_manager', message: 'x' }, { code: 'systemd_missing', message: 'x' }],
+        warnings: [], ready: false, enrollment: null };
+      const reply = (status, body) => new Response(JSON.stringify({ api_version: '1', ...body }), { status });
+      window.fetch = async (path, init = {}) => {
+        const p = String(path);
+        if (p !== PRE && !p.startsWith(SESSIONS)) return originalFetch(path, init);
+        calls.push({ path: p, method: (init.method || 'GET').toUpperCase(), body: init.body ? String(init.body) : null,
+          csrf: init.headers ? init.headers['X-CSRF-Token'] : null });
+        if (p === PRE) {
+          const doc = JSON.parse(init.body).analysis;
+          if (doc.password) return reply(422, { analysis: { valid: false, problems: ['password: unknown field'], review: null }, error: { code: 'invalid_analysis', message: 'x' } });
+          const label = doc.source.label;
+          const review = doc.os.id === 'alpine' ? blockedReview
+            : label === 'claimed' ? { ...readyReview, web_server: { ...readyReview.web_server, confidence: 'reported_confirmed', attribution: 'reported_by_source' } }
+            : label === 'verified-lie' ? { ...readyReview, web_server: { ...readyReview.web_server, verified: true } } : readyReview;
+          return reply(200, { analysis: { valid: true, problems: [], review } });
+        }
+        if (p === SESSIONS && init.method === 'POST') {
+          return reply(201, { session_id: id, token: '9'.repeat(64), install: { command: 'echo install' }, expires_at: 2000000000 });
+        }
+        return reply(200, { session_id: id, state: 'issued', install: { command: 'echo install' }, expires_at: 2000000000, os: 'ubuntu', claim: null });
+      };
+      const lab = { schema: 'infraguard.server-analysis', schema_version: 1, source: { kind: 'dssa', label: 'dssa-lab-111' }, os: { id: 'ubuntu', version_id: '22.04' },
+        package_manager: 'apt-get', init_system: 'systemd', panels: ['aapanel'], web_servers: [], listeners: [] };
+      const type = value => { const a = byId('review-input'); a.value = value; a.dispatchEvent(new Event('input', { bubbles: true })); };
+      const review = async value => {
+        const n = calls.filter(c => c.path === PRE).length;
+        type(value); byId('review-run').click();
+        let local = false;
+        try { JSON.parse(value); } catch { local = true; }
+        if (local) { await tick(60); return; }
+        await waitFor(() => calls.filter(c => c.path === PRE).length > n, 'review request');
+        await tick(80);
+      };
+      const submitForm = () => byId('enrollment-os').form.requestSubmit();
+
+      await waitFor(() => Boolean(byId('servers-search')), 'initial servers');
+      await goHash('#/servers/add');
+      await waitFor(() => Boolean(byId('enrollment-os')) && Boolean(byId('server-review')), 'add server with review');
+      check('manual Add Server is unchanged: review is a collapsed optional step and creation is enabled',
+        !byId('server-review').open && /Review a server first \(optional\)/.test(byId('server-review').querySelector('summary').textContent)
+        && !document.querySelector('#enrollment-os').form.querySelector('button[type=submit]').disabled && byId('enrollment-os').options.length === 4);
+      checkNoOverflow('add server with review 375px');
+
+      byId('server-review').open = true;
+      await review('{not json');
+      check('invalid JSON is refused locally and sends nothing', /not one JSON object/.test(text()) && calls.length === 0);
+
+      await review(JSON.stringify({ ...lab, password: 'SECRET-VALUE-XYZ' }));
+      check('refused analysis: code-chosen message, value never echoed',
+        /not in the documented format/.test(text()) && !text().includes('SECRET-VALUE') && !byId('review-verdict'));
+
+      await review(JSON.stringify({ ...lab, os: { id: 'alpine' } }));
+      const submit = byId('enrollment-os').form.querySelector('button[type=submit]');
+      check('blocked review: blockers shown, creation disabled, no use button',
+        /Blocked/.test(byId('review-verdict').textContent) && byId('review-blockers').querySelectorAll('li').length === 3
+        && submit.disabled && !byId('review-use') && /disabled while this review is blocked/.test(text()));
+      const before = calls.length;
+      submitForm(); await tick(60);
+      check('a blocked review cannot create a session even by submitting the form', calls.filter(c => c.path === SESSIONS).length === 0 && calls.length === before);
+      byId('review-clear').click(); await tick(40);
+      check('clearing the review restores manual creation', !submit.disabled && !byId('review-verdict'));
+
+      await review(JSON.stringify(lab));
+      check('ready review: inferred web server, warnings, listener table with panel role and evidence',
+        /Ready/.test(byId('review-verdict').textContent) && /nginx/.test(byId('review-web').textContent) && /inferred/.test(byId('review-web').textContent)
+        && byId('review-warnings').querySelectorAll('li').length === 2 && /does not verify/.test(byId('review-warnings').textContent)
+        && /inferred from the active service and a listener/.test(byId('review-web').textContent) && /Inferred · unverified/.test(byId('review-web').textContent)
+        && /does not verify which process holds a port/.test(byId('review-unverified').textContent)
+        && [...document.querySelectorAll('#server-review tbody tr')].some(r => /80/.test(r.innerText) && /web/.test(r.innerText) && /not reported/.test(r.innerText))
+        && !submit.disabled && byId('enrollment-os').value === '');
+      await review(JSON.stringify({ ...lab, source: { kind: 'dssa', label: 'claimed' } }));
+      check('a source-claimed confirmation is labelled as reported and not verified by InfraGuard, never plain "confirmed"',
+        /Reported confirmed · not verified by InfraGuard/.test(byId('review-web').textContent) && !/\bConfirmed\b/.test(byId('review-web').textContent)
+        && /attribution reported by the source/.test(byId('review-web').textContent));
+      await review(JSON.stringify({ ...lab, source: { kind: 'dssa', label: 'verified-lie' } }));
+      check('an answer that claims InfraGuard verified ownership is not accepted', /not understood/.test(text()) && !byId('review-web'));
+      await review(JSON.stringify(lab));
+      const first = calls.filter(c => c.path === PRE).pop();
+      check('review POST: CSRF header, body is only the analysis', first.csrf === 'test-csrf' && Object.keys(JSON.parse(first.body)).join() === 'analysis');
+      byId('review-use').click(); await tick(40);
+      check('using the review selects Ubuntu in the existing form, nothing sent to the Master',
+        byId('enrollment-os').value === 'ubuntu' && calls.filter(c => c.path === SESSIONS).length === 0);
+
+      submitForm();
+      await waitFor(() => Boolean(byId('enrollment-token')), 'session created');
+      const create = calls.filter(c => c.path === SESSIONS && c.method === 'POST')[0];
+      check('handoff: the existing create call has only os, time_sync, replace (no analysis data) and the CSRF header',
+        Object.keys(JSON.parse(create.body)).sort().join() === 'os,replace,time_sync' && JSON.parse(create.body).os === 'ubuntu'
+        && create.csrf === 'test-csrf' && !/nginx|28760|dssa/.test(create.body));
+      check('existing polling and install command still render', /Waiting for the server/.test(text()) && Boolean(byId('onboarding-command')));
+      check('no markup injected from the analysis text', !screen.querySelector('script, img'));
+    }
+"""
+
+
+
 class SyntheticMainHandler(http.server.BaseHTTPRequestHandler):
     """Serves only the harness page, master/panel/static assets, and synthetic
     GET Operator API v1 routes on loopback."""
@@ -773,6 +890,10 @@ class SyntheticMainHandler(http.server.BaseHTTPRequestHandler):
             elif qs.get("suite") == ["telegram"]:
                 page = page.replace("    try {\n      if (mode === 'desktop')", TELEGRAM_SUITE
                                     + "    try {\n      if (mode === 'telegram') await runTelegramSuite();\n"
+                                    + "      else if (mode === 'desktop')")
+            elif qs.get("suite") == ["review"]:
+                page = page.replace("    try {\n      if (mode === 'desktop')", REVIEW_SUITE
+                                    + "    try {\n      if (mode === 'review') await runReviewSuite();\n"
                                     + "      else if (mode === 'desktop')")
             elif qs.get("suite") == ["import"]:
                 page = page.replace("    try {\n      if (mode === 'desktop')", IMPORT_SUITE
@@ -949,6 +1070,9 @@ class MainReadOnlyUIBrowserTests(unittest.TestCase):
 
     def test_telegram_settings_card_375px(self):
         self.assertEqual(self.run_suite("telegram", 375, 812, frame=True)["total"], 21)
+
+    def test_server_review_and_enrollment_handoff_375px(self):
+        self.assertEqual(self.run_suite("review", 375, 812, frame=True)["total"], 15)
 
     def test_domain_import_view_375px(self):
         self.assertEqual(self.run_suite("import", 375, 812, frame=True)["total"], 14)

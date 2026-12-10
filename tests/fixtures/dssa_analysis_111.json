@@ -1,0 +1,69 @@
+{
+  "schema": "infraguard.server-analysis",
+  "schema_version": 1,
+  "source": {
+    "kind": "dssa",
+    "label": "dssa-lab-111"
+  },
+  "os": {
+    "id": "ubuntu",
+    "version_id": "22.04"
+  },
+  "package_manager": "apt-get",
+  "init_system": "systemd",
+  "panels": [
+    "aapanel"
+  ],
+  "web_servers": [
+    {
+      "name": "nginx",
+      "path": "/usr/bin/nginx",
+      "version": "nginx/1.28.3",
+      "service_name": "nginx.service",
+      "service_state": "active",
+      "exec_path": "/www/server/nginx/sbin/nginx"
+    },
+    {
+      "name": "apache",
+      "service_state": "inactive"
+    },
+    {
+      "name": "openlitespeed",
+      "service_state": "inactive"
+    },
+    {
+      "name": "litespeed",
+      "service_state": "inactive"
+    }
+  ],
+  "listeners": [
+    {
+      "port": 22,
+      "bind": "0.0.0.0"
+    },
+    {
+      "port": 53,
+      "bind": "127.0.0.53%lo"
+    },
+    {
+      "port": 80,
+      "bind": "0.0.0.0"
+    },
+    {
+      "port": 888,
+      "bind": "0.0.0.0"
+    },
+    {
+      "port": 28760,
+      "bind": "0.0.0.0"
+    },
+    {
+      "port": 18443,
+      "bind": "192.168.56.111"
+    },
+    {
+      "port": 19443,
+      "bind": "127.0.0.1"
+    }
+  ]
+}

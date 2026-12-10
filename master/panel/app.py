@@ -39,6 +39,7 @@ import domain_import_api  # noqa: E402
 import domain_writes  # noqa: E402
 import isolation  # noqa: E402
 import panel_gateway  # noqa: E402
+import server_analysis_api  # noqa: E402
 
 STATIC = HERE / "static"
 COOKIE = "__Host-infraguard-session"
@@ -521,7 +522,8 @@ class PanelHandler(BaseHTTPRequestHandler):
                 domain = domain_notifications_api.check_get(self.command, self.path, grouped)
                 return self.send_json(*domain_notifications_api.Notifications(writer, self.app.gateway).read(domain))
             importing = domain_import_api.is_route(route)
-            if not notifications and not importing and route not in (domain_writes.SAVE_PATH, domain_writes.UPDATE_PATH):
+            analysing = server_analysis_api.is_route(route)
+            if not notifications and not importing and not analysing and route not in (domain_writes.SAVE_PATH, domain_writes.UPDATE_PATH):
                 raise panel_gateway.Refusal(404, "not_found", "No such panel endpoint.")
             if self.command == "POST":
                 if not self.same_origin():
@@ -529,16 +531,17 @@ class PanelHandler(BaseHTTPRequestHandler):
                 tokens = self.header_list(CSRF_HEADER)
                 if len(tokens) != 1 or not session.csrf_matches(tokens[0]):
                     return self.json_error(403, "csrf_failed", "The panel form token is not valid.")
-                if not writer.enabled:
+                if not writer.enabled and not analysing:
                     return self.json_error(403, "saving_disabled",
                                            "Saving is not enabled on this Master.")
             origins = frozenset({self.app.origin})
             if notifications:
                 domain, length = domain_notifications_api.check_post(self.command, self.path,
                                                                      grouped, origins)
-            elif importing:
+            elif importing or analysing:
                 length = domain_writes.check_save(self.command, self.path, grouped, origins,
-                                                  path=route, limit=domain_import_api.MAX_BODY_BYTES)
+                                                  path=route, limit=(server_analysis_api.MAX_BODY_BYTES
+                                                                     if analysing else domain_import_api.MAX_BODY_BYTES))
             else:
                 length = domain_writes.check_save(self.command, self.path, grouped, origins,
                                                   path=route)
@@ -548,6 +551,9 @@ class PanelHandler(BaseHTTPRequestHandler):
                 verb = "notifications"
                 status, body, headers = domain_notifications_api.Notifications(writer).save(
                     domain, raw, session.username)
+            elif analysing:
+                verb = "analysis"
+                status, body, headers = server_analysis_api.preview(raw, session.username)
             elif importing:
                 verb = "import"
                 action = "preview" if route == domain_import_api.PREVIEW_PATH else "add"

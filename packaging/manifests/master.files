@@ -20,6 +20,7 @@ master/domain-probes.sh
 master/domain_setup.py
 master/domain_setup_save.py
 master/domain_import.py
+master/server_analysis.py
 master/domain_setup_update.py
 master/domain_notifications.py
 domain-monitor/domain-dispatch.sh
@@ -43,6 +44,7 @@ master/panel/app.py
 master/panel/auth.py
 master/panel/domain_notifications_api.py
 master/panel/domain_import_api.py
+master/panel/server_analysis_api.py
 master/panel/domain_writes.py
 master/panel/isolation.py
 master/panel/static/add-server.js
@@ -52,6 +54,7 @@ master/panel/static/domain-notifications-client.js
 master/panel/static/domain-notifications.js
 master/panel/static/domain-import-client.js
 master/panel/static/domain-import.js
+master/panel/static/server-analysis.js
 master/panel/static/domain-save-client.js
 master/panel/static/domain-setup-client.js
 master/panel/static/domain-setup.js

@@ -451,7 +451,7 @@ const domainNotifications = createDomainNotificationsController({
 });
 
 const addServer = createAddServerController({
-  el, screen, getLastServersHash: () => lastServersHash, fixture: client.isFixtureMode
+  el, screen, pill, announce, getLastServersHash: () => lastServersHash, fixture: client.isFixtureMode
 });
 
 const domainSetup = createDomainSetupController({

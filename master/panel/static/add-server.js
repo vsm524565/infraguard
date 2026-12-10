@@ -1,4 +1,5 @@
 import { csrfHeaders } from './domain-setup-client.js';
+import { createServerReview } from './server-analysis.js';
 
 const SESSIONS = '/api/v1/operator/onboarding/sessions';
 const TERMINAL = new Set(['reporting', 'expired', 'cancelled', 'replaced', 'failed']);
@@ -46,7 +47,7 @@ async function exchange(path, signal, payload) {
   }
 }
 
-export function createAddServerController({ el, screen, getLastServersHash, fixture }) {
+export function createAddServerController({ el, screen, getLastServersHash, fixture, pill = (label) => el('span', {}, label), announce = () => {} }) {
   function render(sessionId, signal) {
     screen.removeAttribute('aria-busy');
     const title = el('h1', { id: 'page-title' }, 'Add Server');
@@ -260,8 +261,20 @@ export function createAddServerController({ el, screen, getLastServersHash, fixt
       ].filter(Boolean).join(' ');
     }
 
+    // A blocked server review disables creation until it is cleared; manual Add Server is unchanged otherwise.
+    let blocked = false;
+    const review = createServerReview({
+      el, pill, announce, signal,
+      onChange: state => {
+        blocked = state.kind === 'blocked';
+        submit.disabled = blocked;
+        if (state.kind === 'ready' && Object.hasOwn(OS, state.family)) { os.value = state.family; notes(); }
+        feedback.textContent = blocked ? 'The server review is blocked, so creating a session is disabled.' : '';
+      }
+    });
+
     async function create(replace = false) {
-      if (writing || !os.value) return;
+      if (writing || !os.value || blocked) return;
       const selection = { os: os.value, time_sync: time.value, replace };
       writing = true;
       submit.disabled = os.disabled = time.disabled = true;
@@ -304,7 +317,7 @@ export function createAddServerController({ el, screen, getLastServersHash, fixt
     form.addEventListener('submit', event => { event.preventDefault(); void create(); });
     form.append(el('label', { for: 'enrollment-os' }, 'Operating system'), os,
       el('label', { for: 'enrollment-time' }, 'Time synchronization'), time, note, submit, feedback, actions);
-    setup.append(el('p', {}, 'Use this internal pilot on trusted local VMs.'), form);
+    setup.append(el('p', {}, 'Use this internal pilot on trusted local VMs.'), review.element, form);
     notes();
   }
   return { render };
